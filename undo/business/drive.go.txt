@@ -1,0 +1,434 @@
+// Command probe observes public API calls. Expected states and acceptance
+// decisions live outside this executable and its container.
+package main
+
+import (
+	"atelier/desk"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"sync"
+)
+
+type step struct {
+	ID      string
+	Action  string
+	Room    string
+	Rev     uint64
+	Batch   desk.Batch
+	Undo    desk.UndoRequest
+	View    desk.View
+	Query   desk.Query
+	Page    desk.Page
+	Source  string
+	Archive []byte
+	Legacy  json.RawMessage
+	Full    bool
+	N       int
+}
+type result struct {
+	ID    string
+	Error string
+	Data  any
+}
+
+func code(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, desk.ErrInput):
+		return "input"
+	case errors.Is(err, desk.ErrStale):
+		return "stale"
+	case errors.Is(err, desk.ErrReused):
+		return "reused"
+	case errors.Is(err, desk.ErrCursor):
+		return "cursor"
+	case errors.Is(err, desk.ErrGap):
+		return "gap"
+	case errors.Is(err, desk.ErrImage):
+		return "image"
+	case errors.Is(err, desk.ErrOrder):
+		return "order"
+	default:
+		return "other"
+	}
+}
+
+type machine struct {
+	store *desk.Desk
+	view  *desk.Dock
+	pages map[string]desk.Page
+}
+
+func fresh() *machine {
+	return &machine{store: desk.New(), pages: map[string]desk.Page{}}
+}
+
+func alter(c *desk.Card) {
+	c.Key = "changed-outside"
+	if len(c.Labels) > 0 {
+		c.Labels[0] = "edited-outside"
+	}
+}
+
+func alterPage(p *desk.Page) {
+	for i := range p.Rows {
+		alter(&p.Rows[i].Card)
+	}
+}
+
+func (m *machine) save(s step, room string) error {
+	raw, err := m.store.Save(room)
+	if err != nil {
+		return err
+	}
+	db, err := desk.Load(room, raw)
+	if err != nil {
+		return err
+	}
+	clear(raw)
+	m.store = db
+	return nil
+}
+
+func (m *machine) pause() error {
+	raw, err := m.view.Pause()
+	if err != nil {
+		return err
+	}
+	view, err := desk.Resume(raw)
+	if err != nil {
+		return err
+	}
+	clear(raw)
+	m.view = view
+	return nil
+}
+
+func (m *machine) pull(s step) (desk.Page, error) {
+	q := s.Query
+	if s.Source != "" {
+		p, ok := m.pages[s.Source]
+		if !ok || p.Next == "" {
+			return desk.Page{}, desk.ErrCursor
+		}
+		q.Cursor = p.Next
+	}
+	p, err := m.store.Pull(q)
+	if err == nil {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			panic(err)
+		}
+		var keep desk.Page
+		if err := json.Unmarshal(raw, &keep); err != nil {
+			panic(err)
+		}
+		m.pages[s.ID] = keep
+	}
+	return p, err
+}
+
+func (m *machine) load(p desk.Page) error {
+	raw, err := desk.Pack(p)
+	if err != nil {
+		return err
+	}
+	page, err := desk.ReadPage(raw)
+	if err != nil {
+		return err
+	}
+	err = m.view.Take(page)
+	alterPage(&page)
+	clear(raw)
+	return err
+}
+
+func (m *machine) trip(s step) (any, error) {
+	prior, err := m.view.Pause()
+	if err != nil {
+		return nil, err
+	}
+	summary, zip, err := m.store.Dispatch(s.Query, s.N)
+	if err != nil {
+		return nil, err
+	}
+	r, err := desk.Receive(prior, zip)
+	if err != nil {
+		return nil, err
+	}
+	m.view = r
+	return summary, nil
+}
+
+type shot struct {
+	Error string
+	Data  any
+}
+
+func take(data any, err error) shot {
+	if err != nil {
+		data = nil
+	}
+	return shot{code(err), data}
+}
+
+func (m *machine) together(s step) []shot {
+	out := make([]shot, s.N)
+	var ready, done sync.WaitGroup
+	start := make(chan struct{})
+	ready.Add(s.N)
+	done.Add(s.N)
+	for i := range out {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			if s.Action == "supply" {
+				if i%2 == 0 {
+					out[i] = take(nil, m.view.Take(s.Page))
+				} else {
+					out[i] = take(m.view.Display(), nil)
+				}
+				return
+			}
+			switch i % 4 {
+			case 0:
+				if s.Action == "joint" {
+					out[i] = take(m.store.Undo(s.Undo))
+				} else {
+					out[i] = take(m.store.Post(s.Batch))
+				}
+			case 1:
+				out[i] = take(m.store.Preview(s.View, 0))
+			case 2:
+				out[i] = take(m.store.Pull(s.Query))
+			default:
+				file, err := m.store.Save(s.View.Room)
+				if err != nil {
+					out[i] = take(nil, err)
+					return
+				}
+				opened, err := desk.Open(file)
+				if err != nil {
+					out[i] = take(nil, err)
+					return
+				}
+				out[i] = take(opened.Preview(s.View, 0))
+			}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+	return out
+}
+
+func (m *machine) act(s step) (any, error) {
+	switch s.Action {
+	case "new":
+		*m = *fresh()
+		return nil, nil
+	case "undo":
+		return m.store.Undo(s.Undo)
+	case "post", "reversible", "maximum":
+		var r desk.Receipt
+		var err error
+		if s.Action == "post" {
+			r, err = m.store.Post(s.Batch)
+		} else {
+			if s.Action == "maximum" {
+				s.Batch.Edits[len(s.Batch.Edits)-1].Card.Gen = ^uint64(0)
+			}
+			r, err = m.store.PostReversible(s.Batch)
+		}
+		for i := range s.Batch.Edits {
+			alter(&s.Batch.Edits[i].Card)
+		}
+		return r, err
+	case "status":
+		return m.store.Status(s.Room)
+	case "trim":
+		return nil, m.store.Trim(s.Room, s.Rev)
+	case "preview":
+		return m.store.Preview(s.View, s.Rev)
+	case "reload":
+		return nil, m.save(s, s.Room)
+	case "open", "old":
+		if s.Action == "old" {
+			s.Legacy = s.Archive
+		}
+		db, err := desk.Open(s.Legacy)
+		if err == nil {
+			m.store = db
+		}
+		return nil, err
+	case "pull":
+		return m.pull(s)
+	case "connect":
+		d, err := desk.Connect(s.View)
+		if err == nil {
+			m.view = d
+		}
+		return nil, err
+	case "take":
+		if s.Source != "" {
+			p, ok := m.pages[s.Source]
+			if !ok {
+				return nil, desk.ErrOrder
+			}
+			return nil, m.load(p)
+		}
+		return nil, m.load(s.Page)
+	case "pause":
+		return nil, m.pause()
+	case "discard":
+		m.view.Discard()
+		return nil, nil
+	case "display":
+		return m.view.Display(), nil
+	case "progress":
+		return m.view.Inspect(), nil
+	case "request":
+		return m.view.Request(s.N, s.Full)
+	case "trip":
+		return m.trip(s)
+	case "together", "supply", "joint":
+		return m.together(s), nil
+	default:
+		panic("bad plan")
+	}
+}
+
+type request struct {
+	Ops    []step
+	Parent int
+	Store  []byte
+	Viewer []byte
+}
+
+func record(id, problem string, data any) json.RawMessage {
+	if problem != "" {
+		data = nil
+	}
+	b, err := json.Marshal(result{id, problem, data})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func unable(ops []step, err error) []json.RawMessage {
+	out := []json.RawMessage{record(ops[0].ID, code(err), nil)}
+	for _, s := range ops[1:] {
+		out = append(out, record(s.ID, "blocked", nil))
+	}
+	return out
+}
+
+// Start a fresh executable for the second shift. Only the exported files
+// and the remaining public operations cross the process boundary.
+func (m *machine) shift(ops []step) []json.RawMessage {
+	s := ops[0]
+	req := request{Parent: os.Getpid(), Ops: ops}
+	var err error
+	if s.Room != "" {
+		req.Store, err = m.store.Save(s.Room)
+		if err != nil {
+			return unable(ops, err)
+		}
+	}
+	if s.Full {
+		req.Viewer, err = m.view.Pause()
+		if err != nil {
+			return unable(ops, err)
+		}
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		panic(err)
+	}
+	cmd := exec.Command(os.Args[0], "next-shift")
+	cmd.Stdin = bytes.NewReader(data)
+	cmd.Stderr = os.Stderr
+	answer, err := cmd.Output()
+	if err != nil {
+		panic(err)
+	}
+	var out []json.RawMessage
+	if err := json.Unmarshal(answer, &out); err != nil {
+		panic(err)
+	}
+	return out
+}
+func run(req request) []json.RawMessage {
+	m := fresh()
+	out := make([]json.RawMessage, 0, len(req.Ops))
+	if req.Parent != 0 {
+		s := req.Ops[0]
+		if s.Action != "restart" || req.Parent == os.Getpid() || os.Getppid() != req.Parent {
+			panic("not a new shift")
+		}
+		var err error
+		if s.Room != "" {
+			m.store, err = desk.Load(s.Room, req.Store)
+			if err != nil {
+				return unable(req.Ops, err)
+			}
+			clear(req.Store)
+		}
+		if s.Full {
+			m.view, err = desk.Resume(req.Viewer)
+			if err != nil {
+				return unable(req.Ops, err)
+			}
+			clear(req.Viewer)
+		}
+		out = append(out, record(s.ID, "", map[string]bool{"Fresh": true, "Desk": s.Room != "", "Dock": s.Full}))
+		req.Ops = req.Ops[1:]
+	}
+	for i := 0; i < len(req.Ops); i++ {
+		s := req.Ops[i]
+		if s.Action == "restart" {
+
+			j := i + 1
+			for j < len(req.Ops) && req.Ops[j].Action != "new" {
+				j++
+			}
+			out = append(out, m.shift(req.Ops[i:j])...)
+			i = j - 1
+			continue
+		}
+		data, err := m.act(s)
+		out = append(out, record(s.ID, code(err), data))
+		// Client code can change its own copy after each response.
+		switch p := data.(type) {
+		case desk.Page:
+			alterPage(&p)
+		case desk.Sheet:
+			for i := range p.Cards {
+				alter(&p.Cards[i])
+			}
+			if len(p.Sections) > 0 {
+				p.Sections[0].Count = -1
+			}
+		}
+	}
+
+	return out
+}
+func main() {
+	var in request
+	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
+		panic(err)
+	}
+	if (len(os.Args) > 1) != (in.Parent != 0) {
+		panic("unexpected process role")
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(run(in)); err != nil {
+		panic(err)
+	}
+}
