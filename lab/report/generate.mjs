@@ -27,11 +27,11 @@ export function generate(mode){
  const {d,main,docs}=build(input)
  const outputs={'README.md':main,...Object.fromEntries(Object.entries(docs).map(([k,v])=>[join(report,k),v]))}
  for(const [file,bytes] of Object.entries(outputs)){
+  if(file==='README.md'){
+   assert.equal(sha(read('history/v1.5.0-sources.json.gz')[file]),sha(bytes),'original v1.5 README')
+   continue
+  }
   if(mode==='write'){
-   if(file==='README.md'){
-    const prev=read('history/v1.4.0-sources.json.gz')['README.md']
-    assert(txt(file)===prev||txt(file)===bytes||txt(file).startsWith('# 后端模型评测\n\n## v1.5.0'))
-   }
    fs.writeFileSync(file,bytes)
   }else if(mode==='check'&&!fs.existsSync(file)&&file===report+'/index.html')continue
   else assert.equal(sha(txt(file)),sha(bytes),'report no longer reproducible: '+file)
