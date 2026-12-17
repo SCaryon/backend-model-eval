@@ -1,0 +1,479 @@
+package main
+
+import (
+	"atelier/stream"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type run struct{ Repeat, GuardMS int }
+type Sample struct {
+	Key   string
+	Value any
+}
+type Probe struct {
+	run
+	limit        time.Duration
+	observations []Sample
+}
+
+var bg = context.Background()
+var renderError = errors.New("renderer")
+
+func label(err error) string {
+	for _, kv := range []struct {
+		code error
+		text string
+	}{
+		{nil, "ok"}, {context.Canceled, "canceled"}, {context.DeadlineExceeded, "deadline"},
+		{stream.ErrInput, "input"}, {stream.ErrUnknown, "unknown"}, {stream.ErrTaken, "taken"},
+		{stream.ErrStopped, "stopped"}, {stream.ErrClosed, "closed"}, {renderError, "renderer"},
+	} {
+		if errors.Is(err, kv.code) {
+			return kv.text
+		}
+	}
+	return "unexpected"
+}
+func canceled() context.Context {
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	return ctx
+}
+func msg(user, id string) stream.Message {
+	return stream.Message{Tenant: user, ID: id, Text: "通知 " + user + "/" + id}
+}
+func ready(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+func (p *Probe) add(k string, v any) { p.observations = append(p.observations, Sample{k, v}) }
+func (p *Probe) wait(fn func(context.Context) error) string {
+	ctx, cancel := context.WithTimeout(bg, p.limit)
+	defer cancel()
+	return label(fn(ctx))
+}
+func (p *Probe) result(t *stream.Receipt) string {
+	if t == nil {
+		return "no-receipt"
+	}
+	return p.wait(t.Wait)
+}
+func (p *Probe) send(b *stream.Board, route string, m stream.Message) *stream.Receipt {
+	ctx, cancel := context.WithTimeout(bg, p.limit)
+	defer cancel()
+	t, err := b.Send(ctx, route, m)
+	if err != nil {
+		return nil
+	}
+	return t
+}
+func (p *Probe) until(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(p.limit):
+		return false
+	}
+}
+func ok(context.Context, stream.Message) error { return nil }
+
+// Report facts only. Expected values are computed by the external verifier.
+func (p *Probe) basics() {
+	b := stream.New(2, 3)
+	_, e := b.Subscribe("", ok)
+	p.add("registration.invalid", label(e))
+	_, e = b.Subscribe("room", nil)
+	p.add("registration.handler", label(e))
+	s, e := b.Subscribe("room", ok)
+	if e != nil {
+		p.add("registration.setup", label(e))
+		return
+	}
+	_, e = b.Subscribe("room", ok)
+	p.add("registration.duplicate", label(e))
+	_, e = b.Send(bg, "missing", msg("a", "x"))
+	p.add("registration.missing", label(e))
+	_, e = b.Send(bg, "room", msg("", "x"))
+	p.add("registration.invalidMessage", label(e))
+	_, e = b.Send(canceled(), "room", msg("a", "x"))
+	p.add("registration.rejected", label(e))
+	p.add("registration.stats", s.Snapshot())
+	p.add("registration.stop", p.wait(s.Stop))
+	p.add("registration.join", label(s.Stop(canceled())))
+	p.add("registration.close", p.wait(b.Close))
+	p.add("registration.again", label(b.Close(canceled())))
+}
+func (p *Probe) fairness() {
+	b := stream.New(2, 4)
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var order []string
+	var active, peak int
+	var repeated atomic.Int32
+	var life atomic.Bool
+	var data atomic.Bool
+	data.Store(true)
+	s, e := b.Subscribe("mail", func(ctx context.Context, m stream.Message) error {
+		if m.Text != msg(m.Tenant, m.ID).Text {
+			data.Store(false)
+		}
+		if m.Tenant == "q" {
+			repeated.Add(1)
+			return nil
+		}
+		mu.Lock()
+		active++
+		peak = max(peak, active)
+		order = append(order, m.ID)
+		mu.Unlock()
+		if m.ID == "A" {
+			started <- struct{}{}
+			<-gate
+			life.Store(ctx.Err() == nil)
+		}
+		mu.Lock()
+		active--
+		mu.Unlock()
+		if m.ID == "B" {
+			return renderError
+		}
+		return nil
+	})
+	if e != nil {
+		p.add("fifo.setup", label(e))
+		return
+	}
+	a := p.send(b, "mail", msg("p", "A"))
+	p.add("fifo.first", p.until(started))
+	c := p.send(b, "mail", msg("p", "B"))
+	d := p.send(b, "mail", msg("p", "C"))
+	z := p.send(b, "mail", msg("q", "D"))
+	z2 := p.send(b, "mail", msg("q", "D"))
+	p.add("fifo.bypass", []string{p.result(z), p.result(z2)})
+	p.add("fifo.duplicate", repeated.Load())
+	p.add("fifo.middle", s.Snapshot())
+	if a != nil {
+		p.add("fifo.early", label(a.Wait(canceled())))
+	}
+	close(gate)
+	p.add("fifo.receipts", []string{p.result(a), p.result(c), p.result(d)})
+	if c != nil {
+		p.add("fifo.again", label(c.Wait(canceled())))
+	}
+	p.add("fifo.end", p.wait(s.Stop))
+	p.add("fifo.stats", s.Snapshot())
+	p.add("fifo.survives", life.Load())
+	p.add("fifo.content", data.Load())
+	mu.Lock()
+	p.add("fifo.order", append([]string{}, order...))
+	p.add("fifo.peak", peak)
+	mu.Unlock()
+	p.add("fifo.close", p.wait(b.Close))
+}
+
+// Tells the controller when a blocked caller has begun observing its context.
+type tracked struct {
+	context.Context
+	watching chan struct{}
+	once     sync.Once
+}
+
+func (t *tracked) Done() <-chan struct{} {
+	t.once.Do(func() { close(t.watching) })
+	return t.Context.Done()
+}
+
+func (p *Probe) switchRoute(key string, n int) {
+	b := stream.New(n, 1)
+	gate := make(chan struct{})
+	start := make(chan struct{}, n)
+	canceledWork := make(chan struct{}, n)
+	var calls atomic.Int32
+	s, e := b.Subscribe("route", func(ctx context.Context, m stream.Message) error {
+		calls.Add(1)
+		if m.ID == "work" {
+			start <- struct{}{}
+			select {
+			case <-ctx.Done():
+				canceledWork <- struct{}{}
+			case <-gate:
+				return nil
+			}
+			<-gate
+		}
+		return renderError
+	})
+	if e != nil {
+		p.add(key+".setup", label(e))
+		return
+	}
+	var live []*stream.Receipt
+	for i := range n {
+		live = append(live, p.send(b, "route", msg(fmt.Sprint(i), "work")))
+	}
+	arrivals := 0
+	for range n {
+		if !p.until(start) {
+			break
+		}
+		arrivals++
+	}
+	p.add(key+".started", arrivals)
+	q := p.send(b, "route", msg("0", "queued"))
+	expired, cancel := context.WithTimeout(bg, 25*time.Millisecond)
+	_, e = b.Send(expired, "route", msg("0", "too-many"))
+	cancel()
+	p.add(key+".capacity", label(e))
+	response := make(chan string, 1)
+	block, finish := context.WithTimeout(bg, 4*p.limit)
+	defer finish()
+	track := &tracked{Context: block, watching: make(chan struct{})}
+	go func() { _, err := b.Send(track, "route", msg("next", "late")); response <- label(err) }()
+	select {
+	case <-track.watching:
+	case <-time.After(50 * time.Millisecond):
+	}
+	p.add(key+".initial", s.Snapshot())
+	p.add(key+".interrupted", label(s.Stop(canceled())))
+	select {
+	case v := <-response:
+		p.add(key+".admission", v)
+	case <-time.After(p.limit):
+		p.add(key+".admission", "blocked")
+	}
+	hits := 0
+	for range n {
+		if !p.until(canceledWork) {
+			break
+		}
+		hits++
+	}
+	p.add(key+".cancel", hits)
+	if q != nil {
+		p.add(key+".pending", p.result(q))
+		p.add(key+".resolved", ready(q.Done()))
+	}
+	blocked := 0
+	for _, r := range live {
+		if r != nil && !ready(r.Done()) {
+			blocked++
+		}
+	}
+	p.add(key+".waiting", blocked)
+	p.add(key+".draining", s.Snapshot())
+	p.add(key+".notdone", ready(s.Done()))
+	_, e = b.Send(bg, "route", msg("x", "detached"))
+	p.add(key+".vacant", label(e))
+	replacement, e := b.Subscribe("route", ok)
+	p.add(key+".replace", label(e))
+	if replacement != nil {
+		p.add(key+".first", p.result(p.send(b, "route", msg("0", "work"))))
+	}
+	waiters := make(chan string, 6)
+	for range 6 {
+		go func() { waiters <- p.wait(s.Stop) }()
+	}
+	close(gate)
+	values := []string{}
+	for _, r := range live {
+		values = append(values, p.result(r))
+	}
+	p.add(key+".receipts", values)
+	joined := 0
+	for range 6 {
+		select {
+		case v := <-waiters:
+			if v == "ok" {
+				joined++
+			}
+		case <-time.After(p.limit):
+		}
+	}
+	p.add(key+".joined", joined)
+	p.add(key+".done", ready(s.Done()))
+	p.add(key+".count", calls.Load())
+	p.add(key+".stats", s.Snapshot())
+	p.add(key+".old", p.wait(s.Stop))
+	p.add(key+".second", p.result(p.send(b, "route", msg("0", "work"))))
+	if replacement != nil {
+		p.add(key+".fresh", replacement.Snapshot())
+		_ = p.wait(replacement.Stop)
+	}
+	p.add(key+".exit", p.wait(b.Close))
+}
+
+type waiting struct {
+	gate    chan struct{}
+	start   chan struct{}
+	signal  chan struct{}
+	session *stream.Session
+	receipt *stream.Receipt
+}
+
+func (p *Probe) hold(b *stream.Board, route string) *waiting {
+	h := &waiting{gate: make(chan struct{}), start: make(chan struct{}), signal: make(chan struct{})}
+	s, err := b.Subscribe(route, func(ctx context.Context, m stream.Message) error {
+		close(h.start)
+		select {
+		case <-ctx.Done():
+			close(h.signal)
+			<-h.gate
+		case <-h.gate:
+		}
+		return nil
+	})
+	if err != nil {
+		return nil
+	}
+	h.session = s
+	h.receipt = p.send(b, route, msg("tenant", "thumbnail"))
+	if !p.until(h.start) {
+		close(h.gate)
+		return nil
+	}
+	return h
+}
+func (p *Probe) shutdown() {
+	b := stream.New(2, 1)
+	old := p.hold(b, "main")
+	if old == nil {
+		p.add("board.registration", "old")
+		return
+	}
+	p.add("board.retiring", label(old.session.Stop(canceled())))
+	fresh := p.hold(b, "main")
+	other := p.hold(b, "backup")
+	if fresh == nil || other == nil {
+		close(old.gate)
+		if fresh != nil {
+			close(fresh.gate)
+		}
+		if other != nil {
+			close(other.gate)
+		}
+		p.add("board.registration", "new")
+		return
+	}
+	p.add("board.begin", label(b.Close(canceled())))
+	c := 0
+	for _, h := range []*waiting{old, fresh, other} {
+		if p.until(h.signal) {
+			c++
+		}
+	}
+	p.add("board.broadcast", c)
+	_, err := b.Send(bg, "main", msg("x", "f"))
+	p.add("board.send", label(err))
+	_, err = b.Subscribe("another", ok)
+	p.add("board.open", label(err))
+	close(fresh.gate)
+	close(other.gate)
+	p.add("board.partial", []string{p.wait(fresh.session.Stop), p.wait(other.session.Stop)})
+	p.add("board.partialReceipts", []string{p.result(fresh.receipt), p.result(other.receipt)})
+	timeboxed, cancel := context.WithTimeout(bg, 65*time.Millisecond)
+	p.add("board.oldPending", label(b.Close(timeboxed)))
+	cancel()
+	p.add("board.still", ready(old.session.Done()))
+	close(old.gate)
+	p.add("board.complete", p.wait(b.Close))
+	p.add("board.settled", ready(old.session.Done()))
+	p.add("board.final", p.result(old.receipt))
+	p.add("board.repeated", label(b.Close(canceled())))
+}
+func (p *Probe) mass() {
+	start := runtime.NumGoroutine()
+	cycles := 8 + p.Repeat
+	good, delivered, completed := 0, 0, 0
+	for step := range cycles {
+		b := stream.New(4, 8)
+		route := fmt.Sprintf("x:%d", step)
+		var current atomic.Pointer[stream.Session]
+		var invalid atomic.Bool
+		s, err := b.Subscribe(route, func(c context.Context, m stream.Message) error {
+			r := current.Load().Snapshot()
+			if r.Accepted != r.Queued+r.Active+r.Failed+r.Canceled+r.Succeeded || r.Active > 4 {
+				invalid.Store(true)
+			}
+			runtime.Gosched()
+			return nil
+		})
+		if err != nil {
+			continue
+		}
+		current.Store(s)
+		var senders sync.WaitGroup
+		var okCount atomic.Int32
+		for k := range 16 {
+			senders.Add(1)
+			go func() {
+				defer senders.Done()
+				r := p.send(b, route, msg(fmt.Sprint(k%5), "same"))
+				if p.result(r) == "ok" {
+					okCount.Add(1)
+				}
+			}()
+		}
+		senders.Wait()
+		delivered += int(okCount.Load())
+		var group sync.WaitGroup
+		var calls atomic.Int32
+		for k := range 10 {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				fn := b.Close
+				if k%2 == 0 {
+					fn = s.Stop
+				}
+				if p.wait(fn) == "ok" && ready(s.Done()) {
+					calls.Add(1)
+				}
+			}()
+		}
+		group.Wait()
+		completed += int(calls.Load())
+		snapshot := s.Snapshot()
+		if !invalid.Load() && snapshot.Succeeded == 16 && snapshot.Active == 0 && snapshot.Queued == 0 && snapshot.Started == 16 {
+			good++
+		}
+	}
+	p.add("churn.success", delivered)
+	p.add("churn.stopped", completed)
+	p.add("churn.stats", good)
+	until := time.Now().Add(p.limit)
+	for runtime.NumGoroutine() > start+6 && time.Now().Before(until) {
+		runtime.Gosched()
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.add("churn.residual", runtime.NumGoroutine()-start)
+}
+
+func main() {
+	var p Probe
+	if err := json.NewDecoder(os.Stdin).Decode(&p.run); err != nil {
+		panic(err)
+	}
+	p.limit = time.Duration(p.GuardMS) * time.Millisecond
+	p.basics()
+	p.fairness()
+	p.switchRoute("single", 1)
+	p.switchRoute("pool", 2+p.Repeat%3)
+	p.shutdown()
+	p.mass()
+	if err := json.NewEncoder(os.Stdout).Encode(p.observations); err != nil {
+		panic(err)
+	}
+}
