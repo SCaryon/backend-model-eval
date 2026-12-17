@@ -1,6 +1,7 @@
 import {spawnSync} from 'node:child_process'
 import {openSync,writeFileSync,closeSync,unlinkSync,existsSync} from 'node:fs'
 import {read,hash} from './catalog.mjs'
+import {reviewedLaunch} from './audit.mjs'
 import assert from 'node:assert/strict'
 const [batch,...ids]=process.argv.slice(2)
 assert.match(batch||'',/^[a-z0-9-]+$/)
@@ -22,7 +23,7 @@ try{
   console.log('begin verification',id,new Date().toISOString())
   if(!existsSync(out+'build.json')&&!run('build',id)){process.exitCode=1;continue}
   if(!read(out+'build.json').image){process.exitCode=1;continue}
-  if(!existsSync(root+round+'/index.json')&&!run('launch',round,'full',id))process.exitCode=2
+  if(!existsSync(root+round+'/index.json')&&!run('launch',round,'full',id)&&!reviewedLaunch(root,round,id))process.exitCode=2
   if(!existsSync(out+'probes.json')&&!run('build',id,'probes'))process.exitCode=2
   console.log('end verification',id,new Date().toISOString())
  }

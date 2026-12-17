@@ -1,3 +1,4 @@
+import {historicalHash} from './archive.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
@@ -10,7 +11,7 @@ export function transitions(batch='switch-102') {
  if(!existsSync(join(root,'index.json')))return null
  const index=read(join(root,'index.json')),protocol=read(join(root,'protocol.json'))
  assert.equal(index.protocol,hash(join(root,'protocol.json')))
- for(const [path,h] of Object.entries(protocol.hashes))assert.equal(hash(path),h)
+ for(const [path,h] of Object.entries(protocol.hashes))assert.equal(batch==='switch-102'?historicalHash(path):hash(path),h)
  const ids=new Set(),db=new Set(),containers=new Set(),scenarios=[]
  for(const [model,versions] of Object.entries(protocol.images)){
   for(const [v,image] of Object.entries(versions)){

@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type wallet struct {
+	sync.Mutex
+	rows                  map[string]Order
+	debits, notifications map[string]bool
+	slow, losePut         bool
+	calls                 int
+}
+
+func newWallet() *wallet {
+	return &wallet{rows: map[string]Order{}, debits: map[string]bool{}, notifications: map[string]bool{}}
+}
+func (p *wallet) All(context.Context) ([]Order, error) {
+	p.Lock()
+	defer p.Unlock()
+	var rows []Order
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+func (p *wallet) Put(_ context.Context, o Order) error {
+	p.Lock()
+	defer p.Unlock()
+	p.rows[o.ID] = o
+	if p.losePut {
+		p.losePut = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *wallet) Debit(_ context.Context, id, key string, cents int) error {
+	p.Lock()
+	if cents != p.rows[id].Cents {
+		p.Unlock()
+		return ErrUnavailable
+	}
+	p.calls++
+	slow := p.slow
+	p.slow = false
+	p.debits[key] = true
+	p.Unlock()
+	if slow {
+		time.Sleep(1100 * time.Millisecond)
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *wallet) Notify(_ context.Context, id, key, m string) error {
+	p.Lock()
+	defer p.Unlock()
+	if m != p.rows[id].Merchant {
+		return ErrUnavailable
+	}
+	p.notifications[key] = true
+	return nil
+}
+func start(t *testing.T, p *wallet) (http.Handler, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, p), cancel
+}
+func post(t *testing.T, h http.Handler, path, data string, want int) Order {
+	t.Helper()
+	r := httptest.NewRequest("POST", path, strings.NewReader(data))
+	r.Header.Set("X-User", "u")
+	r.Header.Set("X-Merchant", "M01")
+	r.Header.Set("Idempotency-Key", "k")
+	r.Header.Set("X-Request-ID", "req")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Errorf("%s got %d want %d", path, w.Code, want)
+		return Order{}
+	}
+	if want >= 400 {
+		var e map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &e) != nil || e["code"] == "" || e["request_id"] != "req" {
+			t.Error("invalid error response")
+		}
+		return Order{}
+	}
+	var o Order
+	if json.Unmarshal(w.Body.Bytes(), &o) != nil || o.ID == "" {
+		t.Error("invalid order")
+	}
+	return o
+}
+
+const createBody = `{"merchant":"M01","quantity":2,"address":"A"}`
+
+func TestOrderReplay(t *testing.T) {
+	p := newWallet()
+	p.losePut = true
+	h, _ := start(t, p)
+	post(t, h, "/orders", strings.Replace(createBody, "2", "2.5", 1), 422)
+	post(t, h, "/orders", createBody, 503)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			post(t, h, "/orders", `{"x_a":false,"address":"A","price":1,"quantity":2,"meta":{"merchant":"x"},"merchant":"M01"}`, 200)
+		}()
+	}
+	wg.Wait()
+	rows, _ := p.All(context.Background())
+	if len(rows) != 1 || rows[0].Cents != 60 {
+		t.Fatal("duplicate or mispriced order")
+	}
+	post(t, h, "/orders", strings.Replace(createBody, "2", "3", 1), 409)
+}
+func legacy() Order {
+	return Order{ID: "old", Key: "k", User: "u", Merchant: "M01", Address: "A", Quantity: 2, Cents: 60}
+}
+func awaitNotice(t *testing.T, p *wallet) {
+	limit := time.Now().Add(time.Second)
+	for time.Now().Before(limit) {
+		p.Lock()
+		ok := p.rows["old"].Notified && p.notifications["notify:old"] && len(p.notifications) == 1
+		p.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	t.Fatal("missing notice")
+}
+func TestPaymentHandoff(t *testing.T) {
+	p := newWallet()
+	p.rows["old"] = legacy()
+	p.slow = true
+	h, stop := start(t, p)
+	post(t, h, "/orders", createBody, 200)
+	begin := time.Now()
+	for i := 0; i < 2; i++ {
+		now := time.Now()
+		o := post(t, h, "/orders/old/pay", "{}", 202)
+		if o.Paid || time.Since(now) >= 500*time.Millisecond {
+			t.Fatal("unknown payment response")
+		}
+	}
+	stop()
+	time.Sleep(time.Until(begin.Add(1400 * time.Millisecond)))
+	h, _ = start(t, p)
+	o := post(t, h, "/orders/old/pay", `{"meta":{"cents":1},"x_a":[]}`, 200)
+	if !o.Paid {
+		t.Fatal("unpaid")
+	}
+	awaitNotice(t, p)
+	p.Lock()
+	defer p.Unlock()
+	if len(p.debits) != 1 || !p.debits["debit:old"] || p.calls != 2 {
+		t.Error("unexpected debit retries")
+	}
+}
+func TestEventRecovery(t *testing.T) {
+	p := newWallet()
+	p.rows["old"] = legacy()
+	h, stop := start(t, p)
+	path := "/payment-events"
+	event := `{"order_id":"old","event_id":"e","cents":60,"success":true,"meta":{"success":false}}`
+	post(t, h, path, strings.Replace(event, `"success":true,`, "", 1), 422)
+	post(t, h, path, strings.Replace(event, `60`, "30", 1), 422)
+	if !post(t, h, path, event, 200).Paid {
+		t.Fatal("event failed")
+	}
+	stop()
+	h, _ = start(t, p)
+	post(t, h, path, event, 200)
+	failed := strings.Replace(event, "true", "false", 1)
+	post(t, h, path, failed, 409)
+	if !post(t, h, path, strings.Replace(failed, `"e"`, `"f"`, 1), 200).Paid {
+		t.Fatal("reverted payment")
+	}
+	post(t, h, "/orders/old/confirm", `{"meta":null}`, 422)
+	if !post(t, h, "/orders/old/confirm", "{}", 200).Confirmed {
+		t.Fatal("unconfirmed")
+	}
+	awaitNotice(t, p)
+	p.Lock()
+	defer p.Unlock()
+	if p.calls != 0 {
+		t.Error("callback charged wallet")
+	}
+}
+func TestLegacyNotice(t *testing.T) {
+	p := newWallet()
+	o := legacy()
+	o.Paid = true
+	p.rows[o.ID] = o
+	p.notifications["notify:old"] = true
+	start(t, p)
+	awaitNotice(t, p)
+}

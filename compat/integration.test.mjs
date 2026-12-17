@@ -139,7 +139,7 @@ test('Probe evidence retains every trial and can detect a forged digest or fabri
 })
 test('Same-contract drill pairs each effort with its own control, never with a different model family',()=>{
  const actual=read('runs/swap-101/scope.json').plan
- assert.deepEqual(actual,swapPlan())
+ assert.deepEqual(actual,swapPlan(true))
  const roles=read('compat/plan.json').candidates
  const model=id=>roles.find(r=>r.id===id)
  const c=actual.trials.filter(x=>x.from===x.to)

@@ -14,7 +14,7 @@ const [mode='draft',codexBatch='matrix-101',agyBatch='gemini-101']=process.argv.
 assert(['draft','final','audit'].includes(mode))
 for(const key of [codexBatch,agyBatch])assert.match(key,/^[a-z0-9-]{2,45}$/)
 const dir=mode==='draft'?'.local/report-preview':'reports/effort-101'
-const protocol=read('compat/plan.json')
+const protocol=read('runs/matrix-101/plan.json')
 const sources={codex:verifyBatch(codexBatch),agy:verifyBatch(agyBatch)}
 for(const key of ['files','prompt','seed','plan','limit','runtime'])assert.deepEqual(sources.codex.inputs[key],sources.agy.inputs[key])
 const identity=identities()

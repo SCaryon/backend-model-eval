@@ -97,7 +97,9 @@ export async function execute(job,fn) {
   if(job.seedRow) {
    d.put.run(job.seedRow.id,JSON.stringify(job.seedRow))
    d.event('historicalOrder',{id:job.seedRow.id,legacy:true})
+   for(const record of job.seedEffects??[])assert.equal(d.record(...record),'')
   }
+  job.beforeStart?.(d)
   await d.start()
   await fn(d,check,result.metrics,model)
   assert(result.checks.length,'no completed assertions')

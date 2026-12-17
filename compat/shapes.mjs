@@ -43,15 +43,16 @@ function run(job){
  })
 }
 const lock='.local/current-docker-evaluation.lock'
-const fd=fs.openSync(lock,'wx')
+const owner=fs.existsSync(lock)?read(lock):null
+const parent=owner?.pid===process.ppid&&owner.shapeBatch===folder
+const fd=parent?null:fs.openSync(lock,'wx')
 try{
- fs.writeFileSync(fd,JSON.stringify({pid:process.pid,batch:folder,models}))
+ if(!parent)fs.writeFileSync(fd,JSON.stringify({pid:process.pid,batch:folder,models}))
  const path=join(root,'protocol.json')
  if(!fs.existsSync(root)){fs.mkdirSync(root);write(path,protocol)}
  assert.deepEqual(read(path),protocol)
  for(const model of models){
-  const c=plan.candidates.find(x=>x.id===model)
-  const batch=c.tool==='agy'?'gemini-101':'matrix-101',source=join('runs',batch,model)
+  const batch=parent?owner.batch:'matrix-102',source=join('runs',batch,model)
   const input=read(join('runs',batch,'inputs.json'))
   const build=read(join(source,'build.json')),att=read(join(source,'attempt.json'))
   const ref=read(join('runs',batch,'check-'+model,'protocol.json')).candidates.find(x=>x.model===model)
@@ -70,4 +71,4 @@ try{
   write(join(dir,'index.json'),{records,protocol:hash(path),image:build.image,model,batch})
   console.log(model,'paired type checks',records.filter(x=>x.status==='pass').length,'/',records.length,'exceptions',records.filter(x=>x.status!=='pass').map(x=>x.id))
  }
-}finally{fs.closeSync(fd);fs.unlinkSync(lock)}
+}finally{if(!parent){fs.closeSync(fd);fs.unlinkSync(lock)}}

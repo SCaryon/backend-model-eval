@@ -1,3 +1,4 @@
+import {historicalHash} from './archive.mjs'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {existsSync} from 'node:fs'
@@ -9,7 +10,7 @@ export function verifyShapes(models,batch='shapes-101'){
  const root=join('runs',batch),src=join(root,'protocol.json')
  if(!existsSync(src))return null
  const protocol=read(src)
- for(const [file,sha] of Object.entries(protocol.hashes))assert.equal(hash(file),sha)
+ for(const [file,sha] of Object.entries(protocol.hashes))assert.equal(batch==='shapes-101'?historicalHash(file):hash(file),sha)
  assert.equal(protocol.cases.length,12)
  const ids=new Set(),dbs=new Set(),containers=new Set(),rows=[]
  for(const m of models){

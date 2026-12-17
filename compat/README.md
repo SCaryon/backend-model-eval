@@ -1,5 +1,54 @@
 # 本机后端模型评测使用说明
 
+## v1.2.0 复核
+
+[报告](../reports/effort-102/README.md)　[本轮题面](../runs/matrix-102/task/TASK.md)　[旧版勘误](../reports/effort-102/errata.md)　[发布附件](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.2.0)
+
+在项目根目录运行以下命令。实测 Bash、Node.js 23.11、Go 1.24.3、unzip 与 shasum。仅查看报告无需这些工具。`check` 不启动模型或 Docker。
+
+```sh
+bash compat/local.sh check
+```
+
+| 材料 | 能复核什么 |
+| --- | --- |
+| Git 仓库 | 旧版归档、回归测试、题包、19 次提交记录和源文件摘要。再从本轮汇总数据重建并逐字节核对 Markdown、8 份 CSV 和离线 HTML。 |
+| 发布页的 `backend-model-eval-v1.2.0.zip` | 除上述内容，还会检查逐场景判定、数据库、容器记录和测试输出，从原始记录重算报告，并复核 v1.1.0 的 756 次历史测试。GitHub 自动生成的源码压缩包只含 Git 材料。 |
+
+完整包解压到独立目录即可。`reports/effort-102/sha256.txt` 覆盖仓库文件，`evidence.sha256` 是原始附件清单。旧版程序按 v1.1.0 包中的原始字节检查。已发布的历史结果和题面保留原始判分规则。
+
+每份代码分别运行 28 项业务验收、7 项环境检查、4 项接管和回切、12 项类型对照。测试诊断含正常对照、统一改名和 8 种预置缺陷，各 3 次。正常对照不稳定时不计检出数。原始框架单次测试限时 25 秒。凡触及时限，用相同镜像将限时放宽至 120 秒，在 `extended.csv` 单列结果。所有测量只针对这一次开发。
+
+## 重做多档实验
+
+以下为新批次示例。需要本机已登录的 Codex 和 agy、Docker 引擎以及 Go。`CODEX_BIN` 与 `AGY_BIN` 可指定已登录 CLI 的绝对路径。准备步骤检查可见型号并固定题面、程序摘要和交接场景。请使用从未占用的新批次名。
+
+```sh
+bash compat/local.sh discover
+node compat/prepare.mjs matrix-sample
+node compat/swaps.mjs freeze swap-sample matrix-sample
+```
+
+下面第一条命令会消耗模型额度，最多 19 次新会话。每个档位只启动一次，已创建的提交目录不会重试，单个工具有两次失败时暂停其余队列。第二条命令可在另一终端并行启动，也可以等第一条结束再运行。每份验收均使用独立目录。
+
+```sh
+node compat/campaign.mjs matrix-sample --live-once
+node compat/round.mjs matrix-sample shapes-sample
+```
+
+待主验收完成并保留原镜像，再运行同题切换。仅在 98 项均已执行且 38 项同版对照全部通过时运行平台复用键的对照。
+
+```sh
+node compat/swaps.mjs run swap-sample matrix-sample
+node compat/retained.mjs retained-sample swap-sample
+```
+
+每次运行写入 `runs/` 下对应批次的新目录。发布报告工具固定读取这次的 `matrix-102`、`shapes-102`、`swap-102` 和 `retained-102`。在完整包中运行 `node --disable-warning=ExperimentalWarning compat/results.mjs audit` 可独立复算本次报告。`compat/edition-pdf.cjs` 用 Playwright 和本机 Chrome 离线检查交互及打印布局。添加新 Codex 模型时可单独使用[双模型入口](#新模型出现后)。
+
+## v1.1.0 历史报告导读
+
+下列报告、可选测试、35 项场景和旧版阈值均描述 v1.1.0。新批次使用上方口径。
+
 [交互报告](../reports/effort-101/index.html)　[七页 PDF](../output/pdf/后端模型多档实测.pdf)　[档位结果](../reports/effort-101/comparison.csv)　[方案原文](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL)
 
 ## 从哪里看
@@ -90,7 +139,7 @@ node compat/manifest.mjs check
 node --disable-warning=ExperimentalWarning compat/aggregate.mjs audit
 ```
 
-如本机仍保留原镜像和 Docker 引擎，可使用新的轮次名重新运行一份提交的 35 个场景。不可与其他验收同时发起，避免资源竞争。新结果保存在新目录，原报告不会变化。完整包不含本机 Docker 镜像、账号信息或 CLI 二进制。
+如需运行旧版 35 个场景，先在单独目录使用 v1.1.0 源码、原镜像和 Docker 引擎，使用新的轮次名。新结果保存在新目录，原报告不会变化。完整包不含本机 Docker 镜像、账号信息或 CLI 二进制。
 
 ```sh
 node compat/launch.mjs matrix-101 replay-astra63-medium full astra63-medium
@@ -111,4 +160,4 @@ bash compat/local.sh plan gpt-6.2-astra gpt-6.3-astra low,medium,high
 bash compat/local.sh live release-sample gpt-6.2-astra gpt-6.3-astra low,medium,high
 ```
 
-新批次复制独立规则目录，在 `followups/<批次名>/` 输出 `comparison.md`、`summary.json` 与各项证据。该入口面向 Codex 双模型同档复测，沿用本期 28 项、7 项隔离、自测诊断、类型和延后重试。原题升级演练属于本轮专项，不随下一批自动执行。当前批次由两套真实 CLI 分批采集。新入口另做了离线预演、参数校验和实际旧提交的报表测试。
+新批次复制独立规则目录，在 `followups/<批次名>/` 输出 `comparison.md`、`summary.json` 与各项证据。该入口面向 Codex 双模型同档复测，使用 v1.2.0 的业务、隔离、交接、自测、类型和延后重试。19 档同题双向替换只用于完整矩阵。

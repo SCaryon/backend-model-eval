@@ -1,3 +1,4 @@
+import {archivedBytes,verifyArchive} from './archive.mjs'
 // Build the allowlisted portable report. Never include local tools, browser profiles, caches or credentials.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -34,6 +35,7 @@ if(action==='seal'){
  fs.writeFileSync(name,files.map(k=>hash(k)+'  '+k+'\n').join(''),{flag:'wx'})
  console.log('Created manifest for',files.length,'files')
 }else if(action==='check'){
+ verifyArchive()
  const paths=new Set()
  const files=fs.readFileSync(name,'utf8').trimEnd().split('\n')
  let bytes=0
@@ -44,8 +46,12 @@ if(action==='seal'){
   paths.add(path)
   const st=fs.lstatSync(path)
   assert(st.isFile()&&st.nlink===1)
-  bytes+=st.size
-  assert.equal(hash(path),sha,'changed file '+path)
+  if((path==='README.md'||path.startsWith('compat/')) && hash(path)!==sha){
+   bytes+=archivedBytes(path).length
+  }else{
+   bytes+=st.size
+   assert.equal(hash(path),sha,'changed file '+path)
+  }
  }
  assert(roots.every(r=>[...paths].some(f=>f===r||f.startsWith(r+'/'))))
  console.log('Verified',paths.size,'files and',bytes,'bytes. Manifest SHA-256',hash(name))

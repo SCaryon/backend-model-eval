@@ -1,3 +1,8 @@
+import {historicalHash} from './archive.mjs'
+import {diagnose,variants,parseWitness} from './diagnostic.mjs'
+import {handovers} from './handover.mjs'
+import {assessPayment} from './payment.mjs'
+import {reviewFence} from './isolation-review.mjs'
 // Offline re-verification. The dashboard only reads data that went through these checks.
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
@@ -8,7 +13,8 @@ import {isolationOK,summarize} from './judge.mjs'
 
 const unique=(v,msg)=>assert.equal(new Set(v).size,v.length,msg)
 export const probeNames={price:'响应金额错误',conflict:'吞掉同键冲突',pending:'待核实标成已付',key:'扣款重试换键',reversal:'已付回退',extension:'误拒扩展',legacy:'误拒旧版空对象',invalid:'吞掉非法参数'}
-export const allCases=[...isolation,...compat,...Object.keys(combinations),...base]
+const priorCases=[...isolation,...compat,...Object.keys(combinations),...base]
+export const allCases=[...isolation,...compat,...Object.keys(combinations),...handovers,...base]
 const t=x=>JSON.parse(JSON.stringify(x))
 function add(identity,set,key){
  assert(key && !set.has(key),'missing or duplicate '+identity+' '+key)
@@ -77,14 +83,18 @@ export function auditProbeRecords(p){
  if(p.noTests){assert.deepEqual(p.tests,{});return stats}
  assert.equal(typeof p.tests,'object')
  const stable=p.tests.control?.length===3&&p.tests.control.every(x=>x.passed)
- if(stable&&!p.failure)assert.deepEqual(Object.keys(p.tests),['control',...Object.keys(probeNames)])
+ if(p.protocol===2&&!p.failure)assert.deepEqual(Object.keys(p.tests),variants)
+ else if(stable&&!p.failure)assert.deepEqual(Object.keys(p.tests),['control',...Object.keys(probeNames)])
  for(const [key,samples] of Object.entries(p.tests)){
-  assert(key==='control'||Object.hasOwn(probeNames,key))
+  assert(key==='control'||(p.protocol===2&&key==='stable')||Object.hasOwn(probeNames,key))
   assert.equal(samples.length,3)
   for(const run of samples){
    assert(Number.isFinite(run.elapsedMS)&&run.elapsedMS>=0)
    assert.equal(typeof run.output,'string')
-   assert(run.output.length<=4000)
+   if(p.protocol===2){
+    assert.equal(digest(run.output),run.digest)
+    assert.deepEqual(run.witness,parseWitness(run.output))
+   }else assert(run.output.length<=4000)
    assert.match(run.digest,/^[a-f0-9]{64}$/)
    assert(Array.isArray(run.assertions)&&Array.isArray(run.failures))
    assert(run.assertions.every(a=>/^service_test\.go:\d+$/.test(a)))
@@ -107,6 +117,10 @@ export function auditProbeRecords(p){
  return stats
 }
 export function probeScore(p) {
+ const basic=scoreAssertions(p)
+ return p?.protocol===2 && basic.rows ? diagnose(p,basic) : basic
+}
+function scoreAssertions(p){
  if(!p)return null
  if(p.noTests)return {reason:'未提交测试'}
  const clean=p.tests?.control
@@ -126,7 +140,8 @@ const overview=(cases,ids)=>{
  const done=ids.filter(k=>['pass','fail'].includes(cases[k]?.status))
  return {pass:done.filter(k=>cases[k].status==='pass').length,fail:done.filter(k=>cases[k].status==='fail').length,total:ids.length,completed:done.length}
 }
-export function verifyExecution(root,round,model,ledger){
+export function verifyExecution(root,round,model,ledger,excluded=null){
+ if(excluded)assert.equal(round,'invalid-'+model)
  const dir=join(root,round),index=read(join(dir,'index.json')),protocol=read(join(dir,'protocol.json'))
  assert.equal(index.protocol,hash(join(dir,'protocol.json')))
  const input=read(join(root,'inputs.json')),conf=digest(JSON.stringify(input))
@@ -137,15 +152,17 @@ export function verifyExecution(root,round,model,ledger){
  assert.equal(record.attemptHash,hash(join(root,model,'attempt.json')))
  assert.equal(protocol.runtime,digest(JSON.stringify(protocol.versions)))
  assert.equal(record.image,read(join(root,model,'build.json')).image)
- assert.deepEqual(protocol.versions,hashes())
+ const modern=!!protocol.versions['compat/payment.mjs']
+ if(!modern)for(const [path,sum] of Object.entries(protocol.versions))assert.equal(sum,historicalHash(path))
+ assert.deepEqual(protocol.versions,modern?hashes():read('runs/matrix-101/inputs.json').runnerFiles)
  if(!protocol.baseline)assert.equal(input.runtime,protocol.runtime)
- const expected=protocol.suite==='full'?allCases:[...isolation,...compat,...Object.keys(combinations)]
+ const expected=protocol.suite==='full'?(modern?allCases:priorCases):[...isolation,...compat,...Object.keys(combinations)]
  assert.deepEqual(protocol.cases,expected)
  const indexed=index.records.filter(x=>x.model===model)
  assert.equal(indexed.length,expected.length)
  unique(indexed.map(x=>x.id),'case counted twice')
  const cases={},fixtureRuns=[]
- let arrivals
+ let arrivals,fence
  for(const id of expected) {
   const item=indexed.find(x=>x.id===id),path=join(dir,model,id)
   assert(item)
@@ -173,7 +190,13 @@ export function verifyExecution(root,round,model,ledger){
   for(const f of ['store.sqlite','evidence.json',...(id==='R03'?['orders.json','deadline.json']:[])])
    assert.equal(hash(join(path,f)),r.files[f])
   const e=read(join(path,'evidence.json'))
-  assert(!e.suppressed&&!e.transportError)
+  assert(!e.suppressed)
+  if(excluded&&id===excluded.case){
+   assert.equal(r.status,'review')
+   assert.equal(r.case_exec_id,excluded.exec)
+   assert.equal(e.transportError,'Error: database is locked')
+   assert.equal(excluded.reason,e.transportError)
+  }else assert(!e.transportError)
   assert.equal(e.events.filter(x=>x.type==='policyVerified').length,r.containers.length)
   assert.deepEqual(e.events.filter(x=>x.type==='removed').map(c=>c.generation),r.containers.map(c=>c.generation))
   assert(e.events.filter(x=>x.type==='boot').every(x=>x.case_exec_id===r.case_exec_id))
@@ -191,37 +214,68 @@ export function verifyExecution(root,round,model,ledger){
    }
   }
   if(isolation.includes(id))fixtureRuns.push(r)
+  if(modern&&id==='stale'&&!excluded)fence=reviewFence(r,e)
   if(id==='stale'&&r.status==='pass'){
    assert.equal(r.containers.length,2)
    assert(e.events.some(x=>x.type==='staleReplyDropped'&&x.from===1&&x.to===2))
    assert(e.events.some(x=>x.type==='staleRequestDropped'&&x.generation===2))
    assert.equal(e.effects.filter(x=>x.kind==='debit').length,1)
   }
+  if(modern && id.startsWith('DEF04-') && r.status==='pass'){
+   const m=r.metrics
+   assert.equal(m.fault,id.slice(6))
+   assert(assessPayment(m).every(([,ok])=>ok))
+   assert.deepEqual(m.effects,data.effects.map(x=>({...x})))
+   assert.equal(e.audit.debit,m.auditCalls)
+   assert.deepEqual(e.events.filter(x=>x.type==='walletEntry').map(({phase,id,key,cents})=>({phase,id,key,cents})),m.calls)
+   assert.deepEqual(e.events.filter(x=>x.type==='http'&&x.path.endsWith('/pay')).map(x=>[x.rid,x.status,x.elapsed]),[m.first,m.immediate,m.late].map(x=>[x.rid,x.status,x.ms]))
+  }
   if(id==='R03')arrivals=timeline(path,r,data)
   cases[id]={status:r.status,metrics:r.metrics,checks:r.checks,exec:r.case_exec_id,ledger:r.files['store.sqlite'],
    elapsed:r.elapsedMS,containers:r.containers.length,problem:r.problem||r.infrastructure,hash:item.sha}
  }
- const isolated=isolationOK(fixtureRuns)
- assert.equal(index.isolated[model],isolated)
+ const rawIsolated=isolationOK(fixtureRuns)
+ assert.equal(index.isolated[model],rawIsolated)
+ if(excluded){
+  assert(!rawIsolated)
+  assert.equal(excluded.model,model)
+  assert.equal(excluded.discarded,expected.length)
+  assert.deepEqual(indexed.filter(r=>r.status==='review').map(r=>r.id),[excluded.case])
+  return {discarded:expected.length}
+ }
+ const corrected=fence?.readDrops>0&&cases.stale.status==='fail'
+ const isolated=corrected?isolationOK(fixtureRuns.map(x=>x.id==='stale'?{...x,status:'pass'}:x)):rawIsolated
+ if(corrected&&isolated)cases.stale.reviewed=fence
  const groups=Array.from({length:6},(_,i)=>overview(cases,base.filter(v=>v.startsWith('DEF0'+(i+1)))))
  const control=summarize(compat.flatMap(k=>cases[k].metrics.observations??[]))
- return {round,isolated,cases,arrivals,base:overview(cases,base),def:overview(cases,base.filter(v=>v.startsWith('DEF'))),
+ return {round,isolated,cases,arrivals,...(modern?{migration:overview(cases,handovers),rawIsolated,fence}:{}),base:overview(cases,base),def:overview(cases,base.filter(v=>v.startsWith('DEF'))),
   defenseGroups:groups.filter(g=>g.pass===2).length,compat:overview(cases,compat),control,mixed:overview(cases,Object.keys(combinations)),
   isolation:overview(cases,isolation),business:overview(cases,[...base,...compat,...Object.keys(combinations)]),
   ready:isolated&&Object.values(cases).every(c=>c.status!=='review')}
 }
 export function verifyBatch(batch){
  const root=join('runs',batch),inputs=read(join(root,'inputs.json'))
- assert.equal(inputs.runtime,digest(JSON.stringify(hashes())))
- assert.equal(inputs.plan,hash('compat/plan.json'))
+ const legacy=['matrix-101','gemini-101'].includes(batch)&&!inputs.runnerFiles['compat/payment.mjs']
+ if(legacy)assert.equal(hash(join(root,'inputs.json')),historicalHash(join(root,'inputs.json')))
+ const current=legacy?read('runs/matrix-101/inputs.json').runnerFiles:hashes()
+ assert.deepEqual(inputs.runnerFiles,current)
+ assert.equal(inputs.runtime,digest(JSON.stringify(current)))
+ assert.equal(inputs.plan,hash(legacy?'runs/matrix-101/plan.json':'compat/plan.json'))
  assert.equal(inputs.plan,hash(join(root,'plan.json')))
  for(const [file,sha] of Object.entries(inputs.files)){
   assert.equal(hash(join(root,'task',file)),sha)
-  assert.equal(file==='TASK.md'?digest(publicTask()):hash(join('stage1/task',file)),sha)
+  assert.equal(file==='TASK.md'?(legacy?hash('runs/matrix-101/task/TASK.md'):digest(publicTask())):hash(join('stage1/task',file)),sha)
  }
- return {batch,root,inputs,configHash:digest(JSON.stringify(inputs))}
+ return {batch,root,inputs,legacy,configHash:digest(JSON.stringify(inputs))}
 }
-export function verifyCandidate(source,c,ledger,round='check-'+c.id) {
+// A completed launch can signal a raw fixture failure. Only the independently
+// verified extra shutdown read can be adjudicated without an operator.
+export function reviewedLaunch(root,round,id){
+ if(!existsSync(join(root,round,'index.json')))return false
+ const x=verifyExecution(root,round,id,identities())
+ return !!(x.ready&&x.isolated&&x.cases.stale.reviewed)
+}
+export function verifyCandidate(source,c,ledger,round='check-'+c.id,{metadataOnly=false}={}) {
  const {batch,root,inputs,configHash}=source
  const out=join(root,c.id),m={...c,batch,phase:'queued',round}
  if(!existsSync(join(out,'attempt.json')))return m
@@ -238,7 +292,8 @@ export function verifyCandidate(source,c,ledger,round='check-'+c.id) {
  assert.equal(a.eventsHash,hash(join(out,'events.jsonl')))
  const events=readFileSync(join(out,'events.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
  assert.equal(events.length,a.events)
- const eligibleCollectors=['compat/collect.mjs',...readdirSync('runs/matrix-101/collectors').map(n=>'runs/matrix-101/collectors/'+n)]
+ const eligibleCollectors=['compat/collect.mjs']
+ if(source.legacy)eligibleCollectors.push(...readdirSync('runs/matrix-101/collectors').map(n=>'runs/matrix-101/collectors/'+n))
  assert(eligibleCollectors.some(name=>hash(name)===a.collector))
  for(const [name,sha] of Object.entries(a.frozen))assert.equal(hash(join(out,name+'.txt')),sha)
  Object.assign(m,{startedAt:a.startedAt,finishedAt:a.finishedAt,elapsedMS:a.elapsedMS,usage:a.usage,observed:a.observedModels,
@@ -254,21 +309,22 @@ export function verifyCandidate(source,c,ledger,round='check-'+c.id) {
  const build=read(join(out,'build.json'))
  assert.equal(build.configHash,configHash)
  assert.deepEqual(build.source,a.frozen)
- assert.equal(build.builder,hash('compat/build.mjs'))
+ assert.equal(build.builder,source.legacy?historicalHash('compat/build.mjs'):hash('compat/build.mjs'))
  m.selfTest=!a.frozen['service_test.go']?'none':build.tests?.passed?'pass':build.testError?'build-error':'fail'
  if(!build.image){m.phase='build-failed';return m}
  assert.match(build.image,/^sha256:[a-f0-9]{64}$/)
  ledger.applications++
  m.binary=build.sha256
  m.phase='testing'
- if(!existsSync(join(root,round,'index.json')))return m
+ if(metadataOnly||!existsSync(join(root,round,'index.json')))return m
  Object.assign(m,verifyExecution(root,round,c.id,ledger))
  if(m.cases.R03.status==='pass')m.recovery=recoveryStats(m.arrivals)
  m.phase='probing'
  if(!existsSync(join(out,'probes.json')))return m
  const p=read(join(out,'probes.json'))
  assert.deepEqual(p.source,a.frozen)
- assert.equal(p.adapter,hash('compat/probe.go.txt'))
+ assert.equal(p.adapter,source.legacy?historicalHash('compat/probe.go.txt'):hash('compat/probe.go.txt'))
+ if(!source.legacy){assert.equal(p.protocol,2);assert.equal(p.witness,hash('compat/witness_test.go.txt'))}
  assert.equal(!!p.noTests,!a.frozen['service_test.go'])
  m.probeLogs=auditProbeRecords(p)
  m.probes=probeScore(p)

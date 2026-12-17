@@ -1,3 +1,5 @@
+import {paymentScenario} from './payment.mjs'
+import {handovers,handover} from './handover.mjs'
 import {registerHooks} from 'node:module'
 import assert from 'node:assert/strict'
 import {base,compat,isolation,pinned,hash,hashes,digest} from './catalog.mjs'
@@ -12,7 +14,11 @@ assert.equal(job.runtime,digest(JSON.stringify(hashes())))
 for(const [f,sha] of Object.entries(pinned))assert.equal(hash(f),sha)
 const id=job.id
 let exercise
-if(compat.includes(id)){
+if(id==='DEF04-before'||id==='DEF04-after'){
+ exercise=paymentScenario(id.slice(6))
+}else if(handovers.includes(id)){
+ exercise=handover(job)
+}else if(compat.includes(id)){
  if(id==='CX07')job.seedRow=historical()
  exercise=compatibility(id)
 }else if(Object.hasOwn(combinations,id)){

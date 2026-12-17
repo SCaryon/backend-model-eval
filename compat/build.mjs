@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import {variants,parseWitness} from './diagnostic.mjs'
 import {resolve,join} from 'node:path'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -78,8 +79,9 @@ function test(image,variant=''){
  const failures=log.split('\n').map(l=>l.match(/^\s*--- FAIL: (\S+)/)?.[1]).filter(Boolean)
  const assertions=log.split('\n').map(l=>l.match(/^\s*(service_test.go:\d+):/)?.[1]).filter(Boolean)
  const abnormal=!!(r.error||r.signal||/panic:|fatal error:|test timed out|test\.timeout|out of memory/i.test(log))
- return {exit:r.status,abnormal,elapsedMS:Date.now()-start,passed:r.status===0&&/^\s*--- PASS:/m.test(log)&&!abnormal,
-  count:(log.match(/^--- PASS:/gm)||[]).length,failures,assertions,output:log.slice(-4000),digest:digest(log)}
+ const witness=variant?parseWitness(log):undefined
+ return {name,witness,exit:r.status,abnormal,elapsedMS:Date.now()-start,passed:r.status===0&&/^\s*--- PASS:/m.test(log)&&!abnormal,
+  count:(log.match(/^--- PASS:/gm)||[]).length,failures,assertions,output:variant?log:log.slice(-4000),digest:digest(log)}
 }
 const failure=e=>String(e.stderr||e.message).slice(-1400).replaceAll(work,'[build]')
 if(mode==='build'){
@@ -94,14 +96,15 @@ if(mode==='build'){
  if(!m.image)process.exitCode=2
 }else{
  assert(!fs.existsSync(join(dir,'probes.json')))
- const m={model:id,adapter:hash('compat/probe.go.txt'),compiler,source:attempt.frozen,tests:{}}
+ const m={model:id,protocol:2,witness:hash('compat/witness_test.go.txt'),adapter:hash('compat/probe.go.txt'),compiler,source:attempt.frozen,tests:{}}
  if(!attempt.frozen['service_test.go'])m.noTests=true
  else try{
   fs.copyFileSync('compat/probe.go.txt',join(work,'probe.go'))
+  fs.copyFileSync('compat/witness_test.go.txt',join(work,'witness_test.go'))
   Object.assign(m,imageFor('probe'))
-  for(const variant of ['control','price','conflict','pending','key','reversal','extension','legacy','invalid']){
+  for(const variant of variants){
    m.tests[variant]=Array.from({length:3},()=>test(m.image,variant))
-   if(variant==='control'&&!m.tests.control.every(t=>t.passed))break
+
   }
  }catch(e){m.failure=failure(e)}
  write('probes.json',m)

@@ -6,9 +6,9 @@ import {fileURLToPath,pathToFileURL} from 'node:url'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {digest,hash,read,hashes,publicTask,runtimeFiles} from './catalog.mjs'
 
-const baseline='runs/matrix-101'
+const baseline='runs/matrix-102'
 const supported=['minimal','low','medium','high','xhigh','max','ultra']
-const batchName='matrix-101'
+const batchName='matrix-102'
 const safeModel=/^[a-zA-Z0-9][A-Za-z0-9._:/-]{1,120}$/
 const fileJSON=(path,value)=>fs.writeFileSync(path,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600})
 const copy=(src,dest)=>{
@@ -38,7 +38,7 @@ export function pairPlan(snapshot,reference,target,effortList='low,medium,high')
   }
  }
  const plan=read('compat/plan.json')
- return {...plan,profile:'delivery-s1.1-101-codex-pair',models:candidates.map(c=>c.id),candidates}
+ return {...plan,profile:'delivery-s1.2-101-codex-pair',models:candidates.map(c=>c.id),candidates}
 }
 export function stagePair(root,snapshot,plan,cli,toolPath){
  const certified=read(join(baseline,'inputs.json'))
@@ -52,7 +52,7 @@ export function stagePair(root,snapshot,plan,cli,toolPath){
  fs.mkdirSync(local,{mode:0o700})
  fs.mkdirSync(join(folder,'collectors'),{recursive:true})
  const files=[...runtimeFiles,'stage1/Dockerfile','stage1/run.mjs',...plan.inputs.map(k=>'stage1/task/'+k),
-  ...['collect.mjs','build.mjs','evaluate.mjs','audit.mjs','probe.go.txt','retry.mjs','retry-worker.mjs','retry-audit.mjs',
+  ...['collect.mjs','build.mjs','evaluate.mjs','audit.mjs','isolation-review.mjs','archive.mjs','probe.go.txt','retry.mjs','retry-worker.mjs','retry-audit.mjs',
     'shapes.mjs','shape-worker.mjs','shape-audit.mjs','pair-report.mjs'].map(k=>'compat/'+k)]
  for(const file of new Set(files))copy(file,join(root,file))
  for(const f of plan.inputs){
@@ -116,7 +116,7 @@ function main(argv){
    if(!run('collect',batchName,id)){failed=true;break}
    const attempt=read(join(root,'runs',batchName,id,'attempt.json'))
    if(!attempt.submitted||attempt.reroutes.length||attempt.observedModels.some(x=>x!==item.model)){failed=true;break}
-   if(!run('evaluate',batchName,id)||!run('retry','retry-101',id)||!run('shapes','shapes-101',id)){failed=true;break}
+   if(!run('evaluate',batchName,id)||!run('retry','retry-102',id)||!run('shapes','shapes-102',id)){failed=true;break}
   }
   if(!run('pair-report'))failed=true
   console.log('Local evidence:',root)

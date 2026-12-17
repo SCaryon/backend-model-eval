@@ -1,0 +1,444 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type creationKey struct{ user, key string }
+
+type orderService struct {
+	life context.Context
+	p    Platform
+	// Serialize snapshot reads and row replacements so unrelated changes to a
+	// single row (event receipt, confirmation, notification) are never lost.
+	mu        sync.Mutex
+	loaded    bool
+	rows      map[string]Order
+	creates   map[creationKey]string
+	events    map[string]string
+	flights   map[string]*debitCall
+	notifying map[string]bool
+	slots     chan struct{}
+	refresh   chan struct{}
+}
+
+type debitCall struct {
+	done chan struct{}
+	err  error
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	s := &orderService{
+		life:      lifetime,
+		p:         p,
+		flights:   make(map[string]*debitCall),
+		notifying: make(map[string]bool),
+		slots:     make(chan struct{}, 8),
+		refresh:   make(chan struct{}, 1),
+	}
+	s.refresh <- struct{}{}
+	go s.recoverOrders()
+	return s
+}
+
+// Hold mu for load and put. After an ambiguous write, the snapshot is the
+// authority for both idempotency indexes and all subsequent row updates.
+func (s *orderService) load() bool {
+	if s.life.Err() != nil {
+		return false
+	}
+	if s.loaded {
+		return true
+	}
+	rows, err := s.p.All(s.life)
+	if err != nil {
+		return false
+	}
+	s.rows = make(map[string]Order, len(rows))
+	s.creates = make(map[creationKey]string, len(rows))
+	s.events = make(map[string]string)
+	for _, row := range rows {
+		s.remember(row)
+		for event := range receipts(row.Extra).Events {
+			s.events[event] = row.ID
+		}
+	}
+	s.loaded = true
+	return true
+}
+
+func (s *orderService) remember(row Order) {
+	s.rows[row.ID] = row
+	s.creates[creationKey{row.User, row.Key}] = row.ID
+	if row.Paid {
+		delete(s.flights, row.ID)
+	}
+	if row.Paid && !row.Notified && !s.notifying[row.ID] {
+		s.notifying[row.ID] = true
+		go s.notify(row)
+	}
+}
+
+func (s *orderService) put(row Order) bool {
+	if s.life.Err() != nil {
+		return false
+	}
+	if err := s.p.Put(s.life, row); err != nil {
+		s.loaded = false
+		select {
+		case s.refresh <- struct{}{}:
+		default:
+		}
+		return false
+	}
+	s.remember(row)
+	return true
+}
+
+func (s *orderService) recoverOrders() {
+	for {
+		select {
+		case <-s.life.Done():
+			return
+		case <-s.refresh:
+		}
+		for {
+			s.mu.Lock()
+			ok := s.load()
+			s.mu.Unlock()
+			if ok {
+				break
+			}
+			if !s.pause(time.Second) {
+				return
+			}
+		}
+	}
+}
+
+func (s *orderService) pause(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.life.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (s *orderService) notify(row Order) {
+	sent := false
+	for delay := time.Second; s.life.Err() == nil; delay = min(2*delay, 8*time.Second) {
+		if !sent {
+			select {
+			case <-s.life.Done():
+				return
+			case s.slots <- struct{}{}:
+			}
+			ctx, cancel := context.WithTimeout(s.life, 2*time.Second)
+			sent = s.p.Notify(ctx, row.ID, "notify:"+row.ID, row.Merchant) == nil
+			cancel()
+			<-s.slots
+		}
+		if sent {
+			s.mu.Lock()
+			if s.load() {
+				current := s.rows[row.ID]
+				complete := current.Notified
+				if !complete {
+					current.Notified = true
+					complete = s.put(current)
+				}
+				if complete {
+					delete(s.notifying, row.ID)
+					s.mu.Unlock()
+					return
+				}
+			}
+			s.mu.Unlock()
+		}
+		if !s.pause(delay) {
+			return
+		}
+	}
+}
+
+type requestFields map[string]json.RawMessage
+
+func readFields(body io.Reader) (requestFields, bool) {
+	data, err := io.ReadAll(body)
+	var fields requestFields
+	if err != nil || json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil, false
+	}
+	if meta, ok := fields["meta"]; ok && meta[0] != '{' {
+		return nil, false
+	}
+	return fields, true
+}
+
+func (f requestFields) extensionsOnly() bool {
+	for key := range f {
+		if key != "meta" && !strings.HasPrefix(key, "x_") {
+			return false
+		}
+	}
+	return true
+}
+
+func (f requestFields) str(key string) string {
+	var value string
+	if json.Unmarshal(f[key], &value) != nil || strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return value
+}
+
+func (f requestFields) integer(key string) (int, bool) {
+	var value *int
+	err := json.Unmarshal(f[key], &value)
+	if err != nil || value == nil {
+		return 0, false
+	}
+	return *value, true
+}
+
+func (s *orderService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	row, status := s.route(r)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if status < 400 {
+		_ = json.NewEncoder(w).Encode(row)
+		return
+	}
+	code := map[int]string{401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT", 422: "INVALID", 503: "UPSTREAM"}[status]
+	id := r.Header.Get("X-Request-ID")
+	log.Printf("request_id=%q code=%s", id, code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "request_id": id})
+}
+
+func (s *orderService) route(r *http.Request) (Order, int) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	callback := r.Method == "POST" && r.URL.Path == "/payment-events"
+	create := r.Method == "POST" && r.URL.Path == "/orders"
+	get := r.Method == "GET" && len(parts) == 2 && parts[0] == "orders" && parts[1] != ""
+	action := r.Method == "POST" && len(parts) == 3 && parts[0] == "orders" && parts[1] != ""
+	pay := action && parts[2] == "pay"
+	confirm := action && parts[2] == "confirm"
+	if !(callback || create || get || pay || confirm) {
+		return Order{}, 404
+	}
+	identity := r.Header.Get("X-User")
+	if confirm {
+		identity = r.Header.Get("X-Merchant")
+	}
+	if !callback && strings.TrimSpace(identity) == "" {
+		return Order{}, 401
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if (create || pay) && strings.TrimSpace(key) == "" {
+		return Order{}, 422
+	}
+	var fields requestFields
+	if !get {
+		var ok bool
+		fields, ok = readFields(r.Body)
+		if !ok || ((confirm || pay) && !fields.extensionsOnly()) {
+			return Order{}, 422
+		}
+	}
+	if create {
+		return s.create(identity, key, fields)
+	}
+	if callback {
+		return s.event(fields)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load() {
+		return Order{}, 503
+	}
+	row, ok := s.rows[parts[1]]
+	if !ok {
+		return Order{}, 404
+	}
+	if confirm {
+		if row.Merchant != identity {
+			return Order{}, 403
+		}
+		if !row.Paid {
+			return Order{}, 409
+		}
+		if !row.Confirmed {
+			row.Confirmed = true
+			if !s.put(row) {
+				return Order{}, 503
+			}
+		}
+	} else if row.User != identity {
+		return Order{}, 403
+	}
+	if pay && !row.Paid {
+		return s.pay(r.Context(), row)
+	}
+	return row, 200
+}
+
+var merchantID = regexp.MustCompile(`^M(0[1-9]|1[0-2])$`)
+
+func (s *orderService) create(user, key string, f requestFields) (Order, int) {
+	merchant, address := f.str("merchant"), f.str("address")
+	q, ok := f.integer("quantity")
+	if !ok || q < 1 || q > 99 || address == "" || !merchantID.MatchString(merchant) {
+		return Order{}, 422
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load() {
+		return Order{}, 503
+	}
+	if id, exists := s.creates[creationKey{user, key}]; exists {
+		row := s.rows[id]
+		if row.Merchant != merchant || row.Address != address || row.Quantity != q {
+			return Order{}, 409
+		}
+		return row, 200
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return Order{}, 503
+	}
+	row := Order{ID: hex.EncodeToString(id[:]), User: user, Key: key, Merchant: merchant, Quantity: q, Address: address, Cents: 30 * q}
+	if !s.put(row) {
+		return Order{}, 503
+	}
+	return row, 201
+}
+
+// Called with mu held. A request can stop waiting while its only platform
+// call is still running. Immediate retries join that call.
+func (s *orderService) pay(req context.Context, row Order) (Order, int) {
+	call := s.flights[row.ID]
+	if call == nil {
+		call = &debitCall{done: make(chan struct{})}
+		s.flights[row.ID] = call
+		go func(c *debitCall) {
+			ctx, cancel := context.WithTimeout(s.life, 1200*time.Millisecond)
+			defer cancel()
+			err := s.p.Debit(ctx, row.ID, "debit:"+row.ID, row.Cents)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			c.err = err
+			if err != nil {
+				delete(s.flights, row.ID)
+			}
+			close(c.done)
+		}(call)
+	}
+	s.mu.Unlock()
+	timer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-call.done:
+	case <-timer.C:
+	case <-req.Done():
+	case <-s.life.Done():
+	}
+	timer.Stop()
+	s.mu.Lock()
+	if !s.load() {
+		return Order{}, 503
+	}
+	current := s.rows[row.ID]
+	select {
+	case <-call.done:
+		if call.err == nil {
+			if !current.Paid {
+				current.Paid = true
+				if !s.put(current) {
+					return Order{}, 503
+				}
+			}
+		}
+	default:
+	}
+	if current.Paid {
+		return current, 200
+	}
+	return current, 202
+}
+
+type eventReceipts struct {
+	Previous string          `json:"previous,omitempty"`
+	Events   map[string]bool `json:"events"`
+}
+
+const receiptPrefix = "order-events-v1:"
+
+func receipts(extra string) eventReceipts {
+	var v eventReceipts
+	if raw, ok := strings.CutPrefix(extra, receiptPrefix); ok && json.Unmarshal([]byte(raw), &v) == nil && v.Events != nil {
+		return v
+	}
+	return eventReceipts{Previous: extra}
+}
+
+func (s *orderService) event(f requestFields) (Order, int) {
+	event, id := f.str("event_id"), f.str("order_id")
+	amount, ok := f.integer("cents")
+	success := string(f["success"])
+	if event == "" || id == "" || !ok || (success != "true" && success != "false") {
+		return Order{}, 422
+	}
+	digest := sha256.Sum256([]byte(event))
+	key := hex.EncodeToString(digest[:])
+	paid := success == "true"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load() {
+		return Order{}, 503
+	}
+	if previous, exists := s.events[key]; exists && previous != id {
+		return Order{}, 409
+	}
+	row, exists := s.rows[id]
+	if !exists {
+		return Order{}, 404
+	}
+	v := receipts(row.Extra)
+	if result, duplicate := v.Events[key]; duplicate {
+		if result != paid || amount != row.Cents {
+			return Order{}, 409
+		}
+		return row, 200
+	}
+	if amount != row.Cents {
+		return Order{}, 422
+	}
+	if v.Events == nil {
+		v.Events = make(map[string]bool)
+	}
+	v.Events[key] = paid
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return Order{}, 503
+	}
+	row.Extra = receiptPrefix + string(raw)
+	row.Paid = row.Paid || paid
+	if !s.put(row) {
+		return Order{}, 503
+	}
+	s.events[key] = id
+	return row, 200
+}

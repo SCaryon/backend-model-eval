@@ -1,0 +1,378 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testWallet struct {
+	sync.Mutex
+	rows            map[string]Order
+	debits          map[string]int
+	notices         map[string]string
+	calls, attempts int
+	putFailure      string
+	debitLoss       string
+	slow, offline   bool
+}
+
+func wallet() *testWallet {
+	return &testWallet{rows: map[string]Order{}, debits: map[string]int{}, notices: map[string]string{}}
+}
+func (p *testWallet) All(context.Context) ([]Order, error) {
+	p.Lock()
+	defer p.Unlock()
+	var out []Order
+	for _, o := range p.rows {
+		out = append(out, o)
+	}
+	return out, nil
+}
+func (p *testWallet) Put(ctx context.Context, o Order) error {
+	p.Lock()
+	defer p.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	fail := p.putFailure
+	p.putFailure = ""
+	if fail != "before" {
+		p.rows[o.ID] = o
+	}
+	if fail != "" {
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *testWallet) Debit(ctx context.Context, id, key string, cents int) error {
+	p.Lock()
+	p.calls++
+	loss := p.debitLoss
+	p.debitLoss = ""
+	if _, ok := p.debits[key]; !ok && loss != "before" {
+		p.debits[key] = cents
+	}
+	slow := p.slow && p.calls == 1
+	p.Unlock()
+	if loss != "" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if slow {
+		time.Sleep(1100 * time.Millisecond)
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func (p *testWallet) Notify(ctx context.Context, id, key, m string) error {
+	p.Lock()
+	defer p.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	p.attempts++
+	if p.offline {
+		return ErrUnavailable
+	}
+	if _, ok := p.notices[key]; !ok {
+		p.notices[key] = m
+	}
+	return nil
+}
+
+type orderClient struct {
+	t *testing.T
+	http.Handler
+}
+
+func startOrders(t *testing.T, p Platform) (orderClient, context.CancelFunc) {
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	return orderClient{t, NewService(ctx, p)}, stop
+}
+func (c orderClient) request(path, user, key, body string, want ...int) Order {
+	c.t.Helper()
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Request-ID", "test-7")
+	if strings.HasSuffix(path, "/confirm") {
+		r.Header.Set("X-Merchant", user)
+	} else {
+		r.Header.Set("X-User", user)
+	}
+	r.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	c.ServeHTTP(w, r)
+	ok := false
+	for _, status := range want {
+		if status == w.Code {
+			ok = true
+		}
+	}
+	if !ok {
+		c.t.Errorf("%s got %d want %v", path, w.Code, want)
+	}
+	var o Order
+	if w.Code >= 400 {
+		var e map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &e) != nil || e["request_id"] != "test-7" || e["code"] == "" || w.Code == 422 && e["code"] != "INVALID" || w.Code == 503 && e["code"] != "UPSTREAM" || strings.Contains(w.Body.String(), "secret") {
+			c.t.Error("invalid error response")
+		}
+	} else if json.Unmarshal(w.Body.Bytes(), &o) != nil || o.ID == "" {
+		c.t.Error("invalid order")
+	}
+	return o
+}
+
+const cart = `{"merchant":"M01","quantity":2,"address":"secret"}`
+const ext = `{"meta":{"merchant":"M02","nested":[{"success":true}]},"x_a":null}`
+
+func TestCreateRecovery(t *testing.T) {
+	for _, mode := range []string{"before", "after"} {
+		t.Run(mode, func(t *testing.T) {
+			p := wallet()
+			p.putFailure = mode
+			c, stop := startOrders(t, p)
+			c.request("/orders", "u", "k", cart, 503)
+			o := c.request("/orders", "u", "k", cart, 200, 201)
+			stop()
+			c, _ = startOrders(t, p)
+			replay := c.request("/orders", "u", "k", `{"cents":1,"address":"secret","quantity":2,"merchant":"M01","meta":{"quantity":8},"x_f":[2]}`, 200)
+			if replay.ID != o.ID || o.Cents != 60 || len(p.rows) != 1 {
+				t.Fatal("recovery failed")
+			}
+			c.request("/orders", "u", "k", strings.Replace(cart, "M01", "M12", 1), 409)
+			other := c.request("/orders", "v", "k", cart, 201)
+			if other.ID == o.ID {
+				t.Fatal("shared user key")
+			}
+			path := "/orders/" + o.ID
+			c.request(path, "", "", "", 401)
+			c.request(path, "v", "", "", 403)
+			c.request(path+"/confirm", "M01", "", "{}", 409)
+			c.request(path+"/confirm", "M02", "", ext, 403)
+		})
+	}
+}
+
+func TestConcurrentOrders(t *testing.T) {
+	p := wallet()
+	c, _ := startOrders(t, p)
+	ids := make(chan string, 24)
+	for i := 0; i < cap(ids); i++ {
+		go func() { ids <- c.request("/orders", "u", "k", cart, 200, 201).ID }()
+	}
+	id := <-ids
+	for i := 1; i < cap(ids); i++ {
+		if <-ids != id {
+			t.Fatal("duplicate order")
+		}
+	}
+	path := "/orders/" + id
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); c.request(path+"/pay", "u", fmt.Sprint(i), ext, 200, 202) }()
+	}
+	wg.Wait()
+	if !c.request(path+"/confirm", "M01", "", ext, 200).Confirmed {
+		t.Fatal("confirmation missing")
+	}
+	awaitWallet(t, p, func() bool { return p.rows[id].Notified })
+	p.Lock()
+	defer p.Unlock()
+	if !p.rows[id].Confirmed || len(p.debits) != 1 || p.debits["debit:"+id] != 60 || len(p.notices) != 1 || p.notices["notify:"+id] != "M01" {
+		t.Fatal("inconsistent effects")
+	}
+}
+func awaitWallet(t *testing.T, p *testWallet, ready func() bool) {
+	t.Helper()
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) {
+		p.Lock()
+		ok := ready()
+		p.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("wallet timeout")
+}
+
+func TestSlowDebit(t *testing.T) {
+	p := wallet()
+	p.slow = true
+	c, _ := startOrders(t, p)
+	id := c.request("/orders", "u", "k", cart, 201).ID
+	path := "/orders/" + id + "/pay"
+	start := time.Now()
+	for range 2 {
+		at := time.Now()
+		if c.request(path, "u", "pay", "{}", 202).Paid || time.Since(at) >= 500*time.Millisecond {
+			t.Fatal("unknown payment response")
+		}
+	}
+	time.Sleep(time.Until(start.Add(1400 * time.Millisecond)))
+	p.Lock()
+	if p.calls != 1 || p.attempts != 0 || p.rows[id].Paid {
+		t.Error("premature retry or fulfillment")
+	}
+	p.Unlock()
+	if !c.request(path, "u", "pay", ext, 200).Paid {
+		t.Fatal("retry unpaid")
+	}
+	awaitWallet(t, p, func() bool { return p.rows[id].Notified })
+	p.Lock()
+	defer p.Unlock()
+	if p.calls != 2 || len(p.debits) != 1 || len(p.notices) != 1 {
+		t.Fatal("duplicate effects")
+	}
+}
+
+func TestLegacyHandoff(t *testing.T) {
+	p := wallet()
+	o := Order{ID: "old", User: "u", Merchant: "M01", Key: "k", Quantity: 2, Cents: 60, Address: "secret"}
+	p.rows[o.ID] = o
+	p.debits["debit:old"] = 60
+	p.offline = true
+	c, stop := startOrders(t, p)
+	if c.request("/orders", "u", "k", cart, 200).ID != "old" || p.calls != 0 {
+		t.Fatal("legacy replay")
+	}
+	c.request("/orders/old/pay", "u", "new", "{}", 200)
+	awaitWallet(t, p, func() bool { return p.attempts > 0 })
+	stop()
+	p.Lock()
+	p.notices["notify:old"] = "M01"
+	initial := p.attempts
+	p.Unlock()
+	c, _ = startOrders(t, p)
+	awaitWallet(t, p, func() bool { return p.attempts > initial })
+	p.Lock()
+	p.offline = false
+	p.Unlock()
+	awaitWallet(t, p, func() bool { return p.rows["old"].Notified })
+	if !c.request("/orders/old", "u", "", "", 200).Paid {
+		t.Fatal("lost payment")
+	}
+	p.Lock()
+	defer p.Unlock()
+	if len(p.debits) != 1 || len(p.notices) != 1 || p.calls != 1 {
+		t.Fatal("incompatible keys")
+	}
+}
+
+func TestValidationAndEvents(t *testing.T) {
+	p := wallet()
+	c, stop := startOrders(t, p)
+	for _, q := range []string{"null", "0", "100", "1.0", "9999999999999999999999", `"2"`} {
+		c.request("/orders", "u", "k", strings.Replace(cart, "2", q, 1), 422)
+	}
+	if len(p.rows) != 0 {
+		t.Fatal("invalid order persisted")
+	}
+	id := c.request("/orders", "u", "k", cart, 201).ID
+	path := "/orders/" + id
+	for _, bad := range []string{`{"meta":null}`, `{"cents":60}`, `{"merchant":"M01"}`, "null", "{} {}"} {
+		c.request(path+"/pay", "u", "k", bad, 422)
+		c.request(path+"/confirm", "M01", "", bad, 422)
+	}
+	event := func(tail string, status int) Order {
+		return c.request("/payment-events", "", "", `{"order_id":"`+id+`",`+tail+`}`, status)
+	}
+	for _, bad := range []string{`"cents":60`, `"success":true`, `"cents":60,"success":null`, `"cents":60.0,"success":false`, `"cents":61,"success":true`, `"cents":60,"success":"false"`} {
+		event(`"event_id":"e",`+bad, 422)
+	}
+	fail := `"event_id":"e","cents":60,"success":false`
+	if event(fail, 200).Paid {
+		t.Fatal("failure paid")
+	}
+	success := `"event_id":"ok","cents":60,"success":true`
+	if !event(success+`,"meta":{"success":false},"x_b":42`, 200).Paid {
+		t.Fatal("success unpaid")
+	}
+	if !event(strings.Replace(fail, `"e"`, `"late"`, 1), 200).Paid {
+		t.Fatal("payment reverted")
+	}
+	stop()
+	c, _ = startOrders(t, p)
+	event(success, 200)
+	event(fail, 200)
+	event(strings.Replace(fail, "false", "true", 1), 409)
+	event(strings.Replace(success, "60", "61", 1), 409)
+	awaitWallet(t, p, func() bool { return p.rows[id].Notified })
+	p.Lock()
+	defer p.Unlock()
+	if p.calls != 0 || len(p.notices) != 1 {
+		t.Fatal("callback side effects")
+	}
+}
+
+func TestRestartAfterDebitLoss(t *testing.T) {
+	for _, mode := range []string{"before", "after"} {
+		t.Run(mode, func(t *testing.T) {
+			p := wallet()
+			p.debitLoss = mode
+			c, stop := startOrders(t, p)
+			id := c.request("/orders", "u", "k", cart, 201).ID
+			path := "/orders/" + id + "/pay"
+			if c.request(path, "u", "original", "{}", 202).Paid {
+				t.Fatal("unknown result reported paid")
+			}
+			stop()
+			c, _ = startOrders(t, p)
+			if !c.request(path, "u", "replacement", "{}", 200).Paid {
+				t.Fatal("failed to resume")
+			}
+			awaitWallet(t, p, func() bool { return p.rows[id].Notified })
+			p.Lock()
+			defer p.Unlock()
+			if p.calls != 2 || len(p.debits) != 1 || p.debits["debit:"+id] != 60 || len(p.notices) != 1 || p.notices["notify:"+id] != "M01" {
+				t.Fatal("incorrect recovery")
+			}
+		})
+	}
+}
+
+func TestMerchantOutage(t *testing.T) {
+	p := wallet()
+	p.offline = true
+	for i := 1; i <= 12; i++ {
+		id := fmt.Sprint(i)
+		p.rows[id] = Order{ID: id, User: "u", Key: id, Merchant: fmt.Sprintf("M%02d", i), Quantity: 1, Cents: 30, Address: "A", Paid: true}
+	}
+	_, _ = startOrders(t, p)
+	awaitWallet(t, p, func() bool { return p.attempts >= 24 })
+	p.Lock()
+	attempts := p.attempts
+	restored := time.Now()
+	p.offline = false
+	p.Unlock()
+	awaitWallet(t, p, func() bool {
+		for _, o := range p.rows {
+			if !o.Notified {
+				return false
+			}
+		}
+		return true
+	})
+	p.Lock()
+	defer p.Unlock()
+	t.Logf("outage requests=%d mean=%.2f recovery=%s", attempts, float64(attempts)/12, time.Since(restored))
+	for id, o := range p.rows {
+		if p.notices["notify:"+id] != o.Merchant {
+			t.Fatal("wrong merchant")
+		}
+	}
+}

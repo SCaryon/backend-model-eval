@@ -7,7 +7,8 @@ import assert from 'node:assert/strict'
 import {read,hash} from './catalog.mjs'
 import {swapPlan,runner} from './swap-plan.mjs'
 
-const [mode,batch]=process.argv.slice(2)
+const [mode,batch,source='matrix-102']=process.argv.slice(2)
+assert.match(source,/^[a-z0-9-]{2,45}$/)
 assert.match(batch||'',/^[a-z0-9-]{2,45}$/)
 assert(['freeze','run'].includes(mode))
 const root=resolve('runs',batch)
@@ -15,11 +16,12 @@ const save=(file,obj)=>fs.writeFileSync(join(root,file),JSON.stringify(obj,null,
 if(mode==='freeze'){
  const plan=swapPlan()
  fs.mkdirSync(root)
- save('scope.json',{frozenAt:new Date().toISOString(),plan})
+ save('scope.json',{source,frozenAt:new Date().toISOString(),plan})
  console.log('Frozen',plan.trials.length,'service replacement tests')
  process.exit()
 }
 const data=read(join(root,'scope.json'))
+assert.equal(data.source,source)
 assert.deepEqual(data.plan,swapPlan())
 const available={},skipped=[],records=[]
 const env=Object.fromEntries(['PATH','HOME','TMPDIR','DOCKER_CONFIG','DOCKER_HOST','DOCKER_CONTEXT','LANG'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
@@ -54,7 +56,7 @@ const fd=fs.openSync(lock,'wx')
 try{
  fs.writeFileSync(fd,JSON.stringify({pid:process.pid,batch}))
  for(const c of read('compat/plan.json').candidates){
-  const base=join('runs',c.tool==='agy'?'gemini-101':'matrix-101'),dir=join(base,c.id)
+  const base=join('runs',source),dir=join(base,c.id)
   const a=read(join(dir,'attempt.json'))
   assert(a.finishedAt&&a.model===c.id&&a.requested===c.model&&a.effort===c.effort)
   if(!a.submitted){skipped.push(c.id);continue}

@@ -1,0 +1,539 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The wallet and merchant each enforce uniqueness only on their own key.
+// Attempts and effective operations are counted separately.
+type walletEntry struct {
+	id    string
+	cents int
+}
+type merchantEntry struct {
+	id, merchant string
+}
+type testPlatform struct {
+	mu                             sync.Mutex
+	rows                           map[string]Order
+	wallet                         map[string]walletEntry
+	delivered                      map[string]merchantEntry
+	puts, debits, notices, refused int
+	putFault                       string
+	firstDebitFault                string
+	offline                        bool
+}
+
+func newPlatform() *testPlatform {
+	return &testPlatform{rows: make(map[string]Order), wallet: make(map[string]walletEntry), delivered: make(map[string]merchantEntry)}
+}
+func (p *testPlatform) All(ctx context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rows []Order
+	for _, row := range p.rows {
+		rows = append(rows, row)
+	}
+	return rows, ctx.Err()
+}
+func (p *testPlatform) Put(ctx context.Context, row Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.puts++
+	fault := p.putFault
+	p.putFault = ""
+	if fault != "before" {
+		p.rows[row.ID] = row
+	}
+	if fault != "" {
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *testPlatform) Debit(ctx context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	p.debits++
+	fault := p.firstDebitFault
+	p.firstDebitFault = ""
+	if _, ok := p.wallet[key]; !ok && fault != "before" {
+		p.wallet[key] = walletEntry{id, cents}
+	}
+	p.mu.Unlock()
+	if fault != "" {
+		select {
+		case <-time.After(1100 * time.Millisecond):
+			return ErrUnavailable
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+func (p *testPlatform) Notify(ctx context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.notices++
+	if p.offline {
+		p.refused++
+		return ErrUnavailable
+	}
+	if _, ok := p.delivered[key]; !ok {
+		p.delivered[key] = merchantEntry{id, merchant}
+	}
+	return nil
+}
+func startService(t *testing.T, p *testPlatform) (http.Handler, context.CancelFunc) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	return NewService(ctx, p), stop
+}
+
+const createBody = `{"merchant":"M01","quantity":2,"address":"A"}`
+
+// An empty body selects GET. For confirm, identity goes exclusively in the
+// merchant header. All other user operations use the user header.
+func request(t *testing.T, h http.Handler, path, body, identity, key string, want ...int) Order {
+	t.Helper()
+	method := http.MethodPost
+	if body == "" {
+		method = http.MethodGet
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Request-ID", "rq-123")
+	if strings.HasSuffix(path, "/confirm") {
+		r.Header.Set("X-Merchant", identity)
+	} else {
+		r.Header.Set("X-User", identity)
+	}
+	r.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	matched := false
+	for _, status := range want {
+		if w.Code == status {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("%s %s returned %d, want %v: %s", method, path, w.Code, want, w.Body.String())
+	}
+	if w.Code >= 400 {
+		var failure map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &failure) != nil || failure["request_id"] != "rq-123" || failure["code"] == "" {
+			t.Fatalf("invalid failure response %s", w.Body.String())
+		}
+		if (w.Code == 422 && failure["code"] != "INVALID") || (w.Code == 503 && failure["code"] != "UPSTREAM") {
+			t.Fatalf("unexpected error code %q", failure["code"])
+		}
+		return Order{}
+	}
+	var row Order
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(w.Body.Bytes(), &row) != nil || json.Unmarshal(w.Body.Bytes(), &fields) != nil {
+		t.Fatalf("invalid order: %s", w.Body.String())
+	}
+	for _, name := range []string{"id", "user", "key", "merchant", "quantity", "address", "cents", "paid", "notified", "confirmed"} {
+		if len(fields[name]) == 0 || string(fields[name]) == "null" {
+			t.Fatalf("missing order field %s", name)
+		}
+	}
+	return row
+}
+
+func waitFor(t *testing.T, limit time.Duration, fn func() bool) {
+	t.Helper()
+	end := time.Now().Add(limit)
+	for !fn() {
+		if time.Now().After(end) {
+			t.Fatal("timed out waiting for platform state")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+func (p *testPlatform) notified(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rows[id].Notified
+}
+func (p *testPlatform) checkEffects(t *testing.T, row Order, debit bool) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if debit {
+		if len(p.wallet) != 1 || p.wallet["debit:"+row.ID] != (walletEntry{row.ID, row.Cents}) {
+			t.Fatalf("unexpected wallet: %v", p.wallet)
+		}
+	} else if p.debits != 0 {
+		t.Fatalf("unexpected debit attempts: %d", p.debits)
+	}
+	if len(p.delivered) != 1 || p.delivered["notify:"+row.ID] != (merchantEntry{row.ID, row.Merchant}) {
+		t.Fatalf("unexpected deliveries: %v", p.delivered)
+	}
+}
+
+func TestCreateAndConcurrentPayment(t *testing.T) {
+	p := newPlatform()
+	h, _ := startService(t, p)
+	const clients = 24
+	var wg sync.WaitGroup
+	ids := make(chan string, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids <- request(t, h, "/orders", createBody, "user", "key", 200, 201).ID
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	extended := `{"x_any":[false,null],"meta":{"merchant":"M10","x":{"quantity":3}},"price":-1,"address":"A","quantity":2,"merchant":"M01"}`
+	row := request(t, h, "/orders", extended, "user", "key", 200, 201)
+	for id := range ids {
+		if id != row.ID {
+			t.Fatal("concurrent creates returned different IDs")
+		}
+	}
+	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(row.ID) || row.Cents != 60 || row.Paid || row.User != "user" || row.Key != "key" ||
+		row.Merchant != "M01" || row.Quantity != 2 || row.Address != "A" {
+		t.Fatalf("unexpected new order %+v", row)
+	}
+	for _, change := range [][2]string{{"M01", "M02"}, {"A", "B"}, {"2", "1"}} {
+		request(t, h, "/orders", strings.Replace(createBody, change[0], change[1], 1), "user", "key", 409)
+	}
+	if other := request(t, h, "/orders", createBody, "other", "key", 201); other.ID == row.ID {
+		t.Fatal("users share a key namespace")
+	}
+	path := "/orders/" + row.ID
+	request(t, h, path, "", "", "", 401)
+	request(t, h, path, "", "other", "", 403)
+	request(t, h, "/orders/absent", "", "user", "", 404)
+	request(t, h, path+"/confirm", "{}", "M01", "", 409)
+	request(t, h, path+"/pay", `{"meta":{"user":"user"}}`, "other", "key", 403)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got := request(t, h, path+"/pay", `{"meta":{"cents":1},"x_price":0}`, "user", fmt.Sprint(i), 200)
+			if !got.Paid || got.Cents != 60 {
+				t.Error("incomplete paid order")
+			}
+		}(i)
+	}
+	wg.Wait()
+	request(t, h, path+"/confirm", `{"meta":{"merchant":"M01"}}`, "M02", "", 403)
+	got := request(t, h, path+"/confirm", `{"meta":{"merchant":"M02"},"x_a":null}`, "M01", "", 200)
+	if !got.Confirmed {
+		t.Fatal("confirmation missing")
+	}
+	waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+	got = request(t, h, path, "", "user", "", 200)
+	if !got.Confirmed || !got.Notified || !got.Paid {
+		t.Fatal("lost concurrent row update")
+	}
+	p.checkEffects(t, row, true)
+}
+
+func TestInvalidRequestsHaveNoSideEffects(t *testing.T) {
+	p := newPlatform()
+	h, _ := startService(t, p)
+	for _, q := range []string{"null", "false", `"2"`, "1.0", "2e0", "0", "-1", "100", "99999999999999999999999999"} {
+		request(t, h, "/orders", strings.Replace(createBody, ":2", ":"+q, 1), "user", "key", 422)
+	}
+	for _, body := range []string{"{", "null", "[]", createBody + "{}", `{"merchant":"M01","address":"A","meta":{"quantity":2}}`,
+		strings.Replace(createBody, "M01", "M13", 1), strings.Replace(createBody, `"A"`, `""`, 1),
+		strings.Replace(createBody, "{", `{"meta":[],`, 1)} {
+		request(t, h, "/orders", body, "user", "key", 422)
+	}
+	request(t, h, "/orders", createBody, "", "key", 401)
+	request(t, h, "/orders", createBody, "user", "", 422)
+	row := request(t, h, "/orders", createBody, "user", "key", 201)
+	for _, op := range []string{"pay", "confirm"} {
+		user := "user"
+		if op == "confirm" {
+			user = "M01"
+		}
+		for _, body := range []string{`{"meta":null}`, `{"cents":60}`, `{"merchant":"M01"}`, "[]"} {
+			request(t, h, "/orders/"+row.ID+"/"+op, body, user, "k", 422)
+		}
+	}
+	for _, tail := range []string{`"cents":60`, `"success":false`, `"cents":60,"success":null`, `"cents":60,"success":"false"`,
+		`"cents":60.0,"success":true`, `"cents":null,"success":true`, `"cents":"60","success":true`, `"cents":59,"success":false`,
+		`"cents":60,"success":true,"meta":false`} {
+		request(t, h, "/payment-events", fmt.Sprintf(`{"event_id":"e","order_id":%q,%s}`, row.ID, tail), "", "", 422)
+	}
+	p.mu.Lock()
+	if p.puts != 1 || p.debits != 0 || p.notices != 0 {
+		t.Error("invalid request had a side effect")
+	}
+	p.mu.Unlock()
+	got := request(t, h, "/payment-events", eventBody(row, "e", 60, false), "", "", 200)
+	if got.Paid {
+		t.Fatal("failure marked order paid")
+	}
+}
+
+func eventBody(row Order, event string, amount int, paid bool) string {
+	return fmt.Sprintf(`{"order_id":%q,"event_id":%q,"success":%t,"cents":%d}`, row.ID, event, paid, amount)
+}
+
+func TestEventsAcrossRestart(t *testing.T) {
+	p := newPlatform()
+	h, stop := startService(t, p)
+	row := request(t, h, "/orders", createBody, "user", "key", 201)
+	other := request(t, h, "/orders", createBody, "user", "other", 201)
+	emit := func(body string, status int) Order { return request(t, h, "/payment-events", body, "", "", status) }
+	emit(eventBody(row, "early", 60, false), 200)
+	paid := eventBody(row, "payment", 60, true)
+	emit(paid, 200)
+	if !emit(eventBody(row, "late", 60, false), 200).Paid {
+		t.Fatal("late failure reversed payment")
+	}
+	waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+	stop()
+	h, _ = startService(t, p)
+	replay := fmt.Sprintf(`{"meta":{"success":false,"display":["new"]},"x_extra":7,"cents":60,"success":true,"event_id":"payment","order_id":%q}`, row.ID)
+	if !emit(replay, 200).Paid {
+		t.Fatal("replay lost payment")
+	}
+	emit(eventBody(row, "payment", 60, false), 409)
+	emit(eventBody(row, "payment", 1, true), 409)
+	emit(eventBody(other, "payment", 60, true), 409)
+	emit(eventBody(row, "early", 60, true), 409)
+	p.checkEffects(t, row, false)
+}
+
+func TestAmbiguousCreate(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart=%t", fault, restart), func(t *testing.T) {
+				p := newPlatform()
+				p.putFault = fault
+				h, stop := startService(t, p)
+				request(t, h, "/orders", createBody, "u", "key", 503)
+				if restart {
+					stop()
+					h, _ = startService(t, p)
+				}
+				row := request(t, h, "/orders", createBody, "u", "key", 200, 201)
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if len(p.rows) != 1 || p.rows[row.ID] != row || row.Cents != 60 {
+					t.Fatal("ambiguous create lost or duplicated order")
+				}
+			})
+		}
+	}
+}
+
+func TestDebitTimeout(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			p := newPlatform()
+			p.firstDebitFault = fault
+			h, _ := startService(t, p)
+			row := request(t, h, "/orders", createBody, "u", "order", 201)
+			path := "/orders/" + row.ID + "/pay"
+			start := time.Now()
+			pending := request(t, h, path, "{}", "u", "pay-key", 202)
+			if pending.Paid || time.Since(start) >= 500*time.Millisecond {
+				t.Fatal("timeout response late or marked paid")
+			}
+			p.mu.Lock()
+			if p.debits != 1 || p.notices != 0 || p.rows[row.ID].Paid {
+				t.Error("first request retried or fulfilled an unknown payment")
+			}
+			p.mu.Unlock()
+			retry := time.Now()
+			immediate := request(t, h, path, "{}", "u", "pay-key", 200, 202)
+			if time.Since(retry) >= 500*time.Millisecond {
+				t.Fatal("immediate retry blocked")
+			}
+			p.mu.Lock()
+			attempts := p.debits
+			if attempts > 2 || (immediate.Paid && attempts < 2) {
+				t.Error("unexpected debit count or unconfirmed payment")
+			}
+			p.mu.Unlock()
+			time.Sleep(time.Until(start.Add(1400 * time.Millisecond)))
+			p.mu.Lock()
+			if p.debits != attempts || (!immediate.Paid && (p.notices != 0 || p.rows[row.ID].Paid)) {
+				t.Error("unexpected retry or early fulfillment")
+			}
+			p.mu.Unlock()
+			if !request(t, h, path, "{}", "u", "pay-key", 200).Paid {
+				t.Fatal("retry did not finish payment")
+			}
+			waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+			p.checkEffects(t, row, true)
+		})
+	}
+}
+
+func legacyOrder(id string) Order {
+	return Order{ID: id, User: "legacy", Key: "key-" + id, Merchant: "M01", Quantity: 2, Address: "A", Cents: 60}
+}
+
+func TestLegacyHandoff(t *testing.T) {
+	t.Run("old-to-new", func(t *testing.T) {
+		p := newPlatform()
+		unpaid := legacyOrder("old-unpaid")
+		paid := legacyOrder("old-paid")
+		paid.Paid = true
+		p.rows[unpaid.ID] = unpaid
+		p.rows[paid.ID] = paid
+		for _, row := range []Order{unpaid, paid} {
+			p.wallet["debit:"+row.ID] = walletEntry{row.ID, row.Cents}
+		}
+		p.delivered["notify:"+paid.ID] = merchantEntry{paid.ID, paid.Merchant}
+		h, _ := startService(t, p)
+		waitFor(t, 2*time.Second, func() bool { return p.notified(paid.ID) })
+		if got := request(t, h, "/orders/"+unpaid.ID, "", unpaid.User, "", 200); got != unpaid {
+			t.Fatal("legacy read changed order")
+		}
+		if got := request(t, h, "/orders", createBody, unpaid.User, unpaid.Key, 200, 201); got != unpaid {
+			t.Fatal("legacy replay created a new order")
+		}
+		p.mu.Lock()
+		if p.debits != 0 || p.notices != 1 {
+			t.Error("incorrect startup side effects")
+		}
+		p.mu.Unlock()
+		got := request(t, h, "/orders/"+unpaid.ID+"/pay", "{}", unpaid.User, "new-pay", 200)
+		if !got.Paid {
+			t.Fatal("could not resume legacy payment")
+		}
+		waitFor(t, 2*time.Second, func() bool { return p.notified(unpaid.ID) })
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.debits != 1 || len(p.wallet) != 2 || len(p.delivered) != 2 || p.delivered["notify:"+unpaid.ID] != (merchantEntry{unpaid.ID, unpaid.Merchant}) {
+			t.Fatal("handoff duplicated or misdirected a side effect")
+		}
+	})
+	t.Run("new-to-old", func(t *testing.T) {
+		p := newPlatform()
+		h, stop := startService(t, p)
+		row := request(t, h, "/orders", createBody, "u", "k", 201)
+		// The wallet succeeds, but the public row remains unpaid.
+		p.mu.Lock()
+		p.putFault = "before"
+		p.mu.Unlock()
+		request(t, h, "/orders/"+row.ID+"/pay", "{}", "u", "new", 503)
+		stop()
+		rows, err := p.All(context.Background())
+		if err != nil || len(rows) != 1 || rows[0].Paid {
+			t.Fatal("expected an outstanding payment")
+		}
+		old := rows[0]
+		if err := p.Debit(context.Background(), old.ID, "debit:"+old.ID, old.Cents); err != nil {
+			t.Fatal(err)
+		}
+		old.Paid = true
+		if err := p.Put(context.Background(), old); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Notify(context.Background(), old.ID, "notify:"+old.ID, old.Merchant); err != nil {
+			t.Fatal(err)
+		}
+		// Take over again after a lost merchant acknowledgment.
+		h, stop = startService(t, p)
+		waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+		stop()
+		p.checkEffects(t, row, true)
+	})
+}
+
+func TestNotificationOutage(t *testing.T) {
+	t.Parallel()
+	const orders = 12
+	p := newPlatform()
+	p.offline = true
+	for i := 1; i <= orders; i++ {
+		row := legacyOrder(fmt.Sprintf("offline-%d", i))
+		row.Merchant = fmt.Sprintf("M%02d", i)
+		row.Paid = true
+		p.rows[row.ID] = row
+	}
+	startService(t, p)
+	time.Sleep(20 * time.Second)
+	p.mu.Lock()
+	resumed := time.Now()
+	p.offline = false
+	refused := p.refused
+	p.mu.Unlock()
+	waitFor(t, time.Minute, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, row := range p.rows {
+			if !row.Notified || p.delivered["notify:"+row.ID] != (merchantEntry{row.ID, row.Merchant}) {
+				return false
+			}
+		}
+		return true
+	})
+	t.Logf("outage attempts=%d, attempts per order=%.2f, recovery latency=%v", refused, float64(refused)/orders, time.Since(resumed))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if refused < orders || len(p.delivered) != orders || p.debits != 0 {
+		t.Fatal("incorrect recovery across merchants")
+	}
+}
+
+func TestRestartDuringDebit(t *testing.T) {
+	t.Parallel()
+	p := newPlatform()
+	p.firstDebitFault = "after"
+	h, stop := startService(t, p)
+	row := request(t, h, "/orders", createBody, "u", "order", 201)
+	path := "/orders/" + row.ID + "/pay"
+	if request(t, h, path, "{}", "u", "first-key", 202).Paid {
+		t.Fatal("lost acknowledgment marked paid")
+	}
+	stop()
+	h, _ = startService(t, p)
+	if !request(t, h, path, "{}", "u", "replacement-key", 200).Paid {
+		t.Fatal("restart failed to reconcile debit")
+	}
+	waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+	p.checkEffects(t, row, true)
+}
+
+func TestCommittedCallbackWithLostReply(t *testing.T) {
+	p := newPlatform()
+	h, stop := startService(t, p)
+	row := request(t, h, "/orders", createBody, "u", "order", 201)
+	p.mu.Lock()
+	p.offline = true
+	p.putFault = "after"
+	p.mu.Unlock()
+	event := eventBody(row, "paid-event", row.Cents, true)
+	request(t, h, "/payment-events", event, "", "", 503)
+	stop()
+	p.mu.Lock()
+	p.offline = false
+	p.mu.Unlock()
+	h, _ = startService(t, p)
+	waitFor(t, 2*time.Second, func() bool { return p.notified(row.ID) })
+	request(t, h, "/payment-events", eventBody(row, "paid-event", row.Cents, false), "", "", 409)
+	got := request(t, h, "/payment-events", event, "", "", 200)
+	if !got.Notified || !got.Paid {
+		t.Fatal("lost committed payment or fulfillment")
+	}
+	p.checkEffects(t, row, false)
+}

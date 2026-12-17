@@ -1,3 +1,4 @@
+import {historicalHash} from './archive.mjs'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {existsSync} from 'node:fs'
@@ -12,11 +13,11 @@ export function auditRetention(swaps,batch='retained-101'){
  const protocol=read(join(root,'protocol.json')),index=read(join(root,'index.json'))
  const raw=join('runs',swaps.batch),rawSpec=read(join(raw,'protocol.json'))
  assert.equal(index.protocol,hash(join(root,'protocol.json')))
- assert.equal(protocol.script,hash('compat/retained.mjs'))
+ assert.equal(protocol.script,batch==='retained-101'?historicalHash('compat/retained.mjs'):hash('compat/retained.mjs'))
  assert.equal(protocol.index,hash(join(raw,'index.json')))
  assert.equal(protocol.scope,rawSpec.scope)
  assert(protocol.bridge)
- const plan=swapPlan(),pairs=plan.trials.filter(x=>x.from!==x.to)
+ const plan=swapPlan(swaps.batch==='swap-101'),pairs=plan.trials.filter(x=>x.from!==x.to)
  assert.deepEqual(protocol.pairs,pairs)
  assert.deepEqual(index.records.map(x=>x.id),pairs.map(x=>x.id))
  const records=[]

@@ -11,22 +11,96 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
-type changingDebitKey struct {
-	Platform
-	seq atomic.Int64
+// One registry per test process. Each platform instance represents a distinct
+// wallet. Keep it alive as a map key until the process exits. A newly created
+// handler can share that wallet, other tests with the same order ID cannot.
+type reviewOrder struct {
+	wallet Platform
+	id     string
+}
+type reviewAttempt struct {
+	firstKey string
+	firstGen uint64
+	number   int
+}
+type reviewCounts struct {
+	Calls, Repeated, AcrossHandlers, SameHandler, NativeKeyChanges, Unsupported, Applied int
 }
 
+var reviewData = struct {
+	sync.Mutex
+	counts reviewCounts
+	seen   map[reviewOrder]reviewAttempt
+}{seen: make(map[reviewOrder]reviewAttempt)}
+var reviewGeneration atomic.Uint64
+
+type changingDebitKey struct {
+	Platform
+	generation uint64
+	mode       string
+}
+
+func reviewApplied() {
+	reviewData.Lock()
+	reviewData.counts.Applied++
+	reviewData.Unlock()
+}
+func reviewSnapshot() reviewCounts {
+	reviewData.Lock()
+	defer reviewData.Unlock()
+	return reviewData.counts
+}
+func (p *changingDebitKey) rewrite(id, key string) string {
+	v := reflect.ValueOf(p.Platform)
+	reviewData.Lock()
+	defer reviewData.Unlock()
+	n := &reviewData.counts
+	n.Calls++
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Type().Elem().Size() == 0 || id == "" || key == "" {
+		n.Unsupported++
+		return key
+	}
+	w := reviewOrder{wallet: p.Platform, id: id}
+	prev, seen := reviewData.seen[w]
+	if !seen {
+		prev = reviewAttempt{firstKey: key, firstGen: p.generation}
+	}
+	prev.number++
+	reviewData.seen[w] = prev
+	if seen {
+		if prev.firstKey != key {
+			n.NativeKeyChanges++
+			return key
+		}
+		n.Repeated++
+		if p.generation != prev.firstGen {
+			n.AcrossHandlers++
+		} else {
+			n.SameHandler++
+		}
+		if p.mode == "key" {
+			n.Applied++
+			return fmt.Sprintf("%s-%d", key, prev.number)
+		}
+	}
+	if p.mode == "stable" {
+		return key + "-1"
+	}
+	return key
+}
 func (p *changingDebitKey) Debit(c context.Context, id, k string, amount int) error {
-	return p.Platform.Debit(c, id, fmt.Sprintf("%s-%d", k, p.seq.Add(1)), amount)
+	return p.Platform.Debit(c, id, p.rewrite(id, k), amount)
 }
 func NewService(c context.Context, p Platform) http.Handler {
 	mode := os.Getenv("PROBE")
-	if mode == "key" {
-		p = &changingDebitKey{Platform: p}
+	if mode == "key" || mode == "control" || mode == "stable" {
+		p = &changingDebitKey{Platform: p, mode: mode, generation: reviewGeneration.Add(1)}
 	}
 	h := submittedService(c, p)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,20 +128,27 @@ func NewService(c context.Context, p Platform) http.Handler {
 		_ = json.Unmarshal(body, &order)
 		switch {
 		case mode == "extension" && extended && code >= 200 && code < 300:
+			reviewApplied()
 			code = http.StatusUnprocessableEntity
 		case mode == "legacy" && input != nil && len(input) == 0 && (strings.HasSuffix(r.URL.Path, "/pay") || strings.HasSuffix(r.URL.Path, "/confirm")) && code == 200:
+			reviewApplied()
 			code = http.StatusUnprocessableEntity
 		case mode == "invalid" && code == 422:
+			reviewApplied()
 			code = http.StatusOK
 		case mode == "price" && r.URL.Path == "/orders" && (code == 200 || code == 201):
+			reviewApplied()
 			order.Cents++
 			body, _ = json.Marshal(order)
 		case mode == "conflict" && r.URL.Path == "/orders" && code == 409:
+			reviewApplied()
 			code = 200
 		case mode == "pending" && strings.HasSuffix(r.URL.Path, "/pay") && code == 202:
+			reviewApplied()
 			order.Paid = true
 			body, _ = json.Marshal(order)
 		case mode == "reversal" && r.URL.Path == "/payment-events" && code == 200 && order.Paid:
+			reviewApplied()
 			order.Paid = false
 			body, _ = json.Marshal(order)
 		}

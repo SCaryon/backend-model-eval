@@ -1,0 +1,197 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type walletStub struct {
+	sync.Mutex
+	rows                map[string]Order
+	effects             map[string]bool
+	lose, slow, offline bool
+	calls               int
+}
+
+func walletFixture() *walletStub {
+	return &walletStub{rows: map[string]Order{}, effects: map[string]bool{}}
+}
+func (w *walletStub) All(context.Context) ([]Order, error) {
+	w.Lock()
+	defer w.Unlock()
+	var rows []Order
+	for _, o := range w.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+func (w *walletStub) Put(_ context.Context, o Order) error {
+	w.Lock()
+	defer w.Unlock()
+	w.rows[o.ID] = o
+	if w.lose {
+		w.lose = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (w *walletStub) Debit(_ context.Context, id, k string, c int) error {
+	w.Lock()
+	w.calls++
+	slow := w.slow && w.calls == 1
+	if c != w.rows[id].Cents {
+		w.Unlock()
+		return ErrUnavailable
+	}
+	w.effects[k] = true
+	w.Unlock()
+	if slow {
+		time.Sleep(1100 * time.Millisecond)
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func (w *walletStub) Notify(_ context.Context, id, k, m string) error {
+	w.Lock()
+	defer w.Unlock()
+	if w.offline || w.rows[id].Merchant != m {
+		return ErrUnavailable
+	}
+	w.effects[k] = true
+	return nil
+}
+func startFixture(t *testing.T, w *walletStub) (http.Handler, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, w), cancel
+}
+func sendFixture(t *testing.T, h http.Handler, path, b string, want ...int) Order {
+	t.Helper()
+	r := httptest.NewRequest("POST", path, strings.NewReader(b))
+	r.Header.Set("X-User", "u")
+	r.Header.Set("X-Merchant", "M01")
+	r.Header.Set("Idempotency-Key", "k")
+	r.Header.Set("X-Request-ID", "req")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	var o Order
+	for _, code := range want {
+		if rec.Code == code {
+			if code >= 400 {
+				var failure map[string]string
+				if json.Unmarshal(rec.Body.Bytes(), &failure) != nil || failure["request_id"] != "req" || failure["code"] == "" {
+					t.Error("bad failure")
+				}
+			} else if json.Unmarshal(rec.Body.Bytes(), &o) != nil || o.ID == "" {
+				t.Error("bad order")
+			}
+			return o
+		}
+	}
+	t.Errorf("%s got %d want %v", path, rec.Code, want)
+	return o
+}
+
+const fixtureBody = `{"merchant":"M01","quantity":2,"address":"A"}`
+
+func TestReplayFixture(t *testing.T) {
+	w := walletFixture()
+	w.lose = true
+	h, _ := startFixture(t, w)
+	for _, b := range []string{`{"merchant":"M01","quantity":2.0,"address":"A"}`, strings.Replace(fixtureBody, "2", "99999999999999999999999", 1), fixtureBody[:len(fixtureBody)-1] + `,"meta":null}`} {
+		sendFixture(t, h, "/orders", b, 422)
+	}
+	sendFixture(t, h, "/orders", fixtureBody, 503)
+	o := sendFixture(t, h, "/orders", `{"quantity":2,"merchant":"M01","address":"A","price":1,"meta":{"quantity":8},"x_a":[1]}`, 200)
+	if o.Cents != 60 {
+		t.Fatal(o)
+	}
+	sendFixture(t, h, "/orders", strings.Replace(fixtureBody, "2", "3", 1), 409)
+	path := "/orders/" + o.ID + "/pay"
+	sendFixture(t, h, path, `{"cents":60}`, 422)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if sendFixture(t, h, "/orders", fixtureBody, 200).ID != o.ID {
+				t.Error("duplicate")
+			}
+			sendFixture(t, h, path, `{"meta":{"merchant":"M02"}}`, 200, 202)
+		}()
+	}
+	wg.Wait()
+	sendFixture(t, h, path, "{}", 200)
+	w.Lock()
+	defer w.Unlock()
+	if len(w.rows) != 1 || w.calls != 1 {
+		t.Error("duplicate operation")
+	}
+}
+func legacyFixture(w *walletStub) {
+	w.rows["old"] = Order{ID: "old", User: "u", Key: "k", Merchant: "M01", Quantity: 2, Cents: 60, Address: "A"}
+}
+func TestEventFixture(t *testing.T) {
+	w := walletFixture()
+	legacyFixture(w)
+	h, stop := startFixture(t, w)
+	path := "/payment-events"
+	b := `{"order_id":"old","cents":60,"event_id":"e","success":true}`
+	sendFixture(t, h, path, strings.Replace(b, `,"success":true`, "", 1), 422)
+	sendFixture(t, h, path, strings.Replace(b, "60", "61", 1), 422)
+	sendFixture(t, h, path, b, 200)
+	stop()
+	h, _ = startFixture(t, w)
+	sendFixture(t, h, path, b[:len(b)-1]+`,"meta":{"success":false}}`, 200)
+	failed := strings.Replace(b, "true", "false", 1)
+	sendFixture(t, h, path, failed, 409)
+	if !sendFixture(t, h, path, strings.Replace(failed, `"e"`, `"f"`, 1), 200).Paid {
+		t.Error("regression")
+	}
+	if !sendFixture(t, h, "/orders/old/confirm", `{"x_a":null}`, 200).Confirmed {
+		t.Error("confirmation")
+	}
+	if w.calls != 0 {
+		t.Error("unexpected debit")
+	}
+}
+func TestTimeoutFixture(t *testing.T) {
+	w := walletFixture()
+	legacyFixture(w)
+	w.slow = true
+	w.offline = true
+	h, stop := startFixture(t, w)
+	sendFixture(t, h, "/orders", fixtureBody, 200)
+	path := "/orders/old/pay"
+	start := time.Now()
+	for range 2 {
+		if sendFixture(t, h, path, "{}", 202).Paid || time.Since(start) >= 500*time.Millisecond {
+			t.Fatal("timeout handling")
+		}
+	}
+	time.Sleep(time.Until(start.Add(1400 * time.Millisecond)))
+	if !sendFixture(t, h, path, "{}", 200).Paid {
+		t.Fatal("retry")
+	}
+	stop()
+	w.Lock()
+	w.offline = false
+	w.Unlock()
+	startFixture(t, w)
+	for range 200 {
+		w.Lock()
+		done := w.rows["old"].Notified && len(w.effects) == 2 && w.effects["notify:old"] && w.effects["debit:old"] && w.calls == 2
+		w.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("recovery")
+}

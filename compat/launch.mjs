@@ -1,3 +1,4 @@
+import {handovers} from './handover.mjs'
 import {fork,execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {join,resolve} from 'node:path'
@@ -8,7 +9,7 @@ import {isolationOK} from './judge.mjs'
 
 const [batch,round,suite='full',target]=process.argv.slice(2)
 for(const v of [batch,round])assert.match(v||'',/^[a-z0-9-]{2,60}$/)
-const profiles={full:[...isolation,...compat,...Object.keys(combinations),...base],supplement:[...isolation,...compat,...Object.keys(combinations)],smoke:['parallel-A','parallel-B','stale','chain','CX05']}
+const profiles={full:[...isolation,...compat,...Object.keys(combinations),...handovers,...base],supplement:[...isolation,...compat,...Object.keys(combinations)],smoke:['parallel-A','parallel-B','stale','chain','CX05']}
 const cases=profiles[suite]
 assert(Array.isArray(cases))
 const root=resolve('runs',batch)

@@ -27,7 +27,7 @@ export function swapEvidence(models,batch='swap-101'){
  assert.equal(index.protocol,hash(join(root,'protocol.json')))
  assert.equal(protocol.scope,hash(join(root,'scope.json')))
  assert(Date.parse(scope.frozenAt)<=Date.parse(protocol.startedAt))
- assert.deepEqual(scope.plan,swapPlan())
+ assert.deepEqual(scope.plan,swapPlan(batch==='swap-101'))
  assert.equal(Object.keys(protocol.available).length+protocol.skipped.length,models.length)
  for(const m of models){
   if(protocol.skipped.includes(m.id)){assert(!m.cases);continue}

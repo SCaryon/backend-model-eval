@@ -1,0 +1,127 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type wallet struct {
+	sync.Mutex
+	row     Order
+	calls   int
+	slow    bool
+	notices int
+}
+
+func (p *wallet) All(context.Context) ([]Order, error) {
+	p.Lock()
+	defer p.Unlock()
+	if p.row.ID == "" {
+		return nil, nil
+	}
+	return []Order{p.row}, nil
+}
+func (p *wallet) Put(_ context.Context, o Order) error {
+	p.Lock()
+	defer p.Unlock()
+	p.row = o
+	return nil
+}
+func (p *wallet) Debit(_ context.Context, id, key string, c int) error {
+	p.Lock()
+	p.calls++
+	slow := p.slow && p.calls == 1
+	p.Unlock()
+	if key != "debit:"+id || c != 30 {
+		return ErrUnavailable
+	}
+	if slow {
+		time.Sleep(1100 * time.Millisecond)
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *wallet) Notify(_ context.Context, id, key, m string) error {
+	if key != "notify:"+id || m != "M01" {
+		return ErrUnavailable
+	}
+	p.Lock()
+	p.notices++
+	p.Unlock()
+	return nil
+}
+func postOrderRequest(h http.Handler, path, body string) int {
+	r := httptest.NewRequest("POST", path, strings.NewReader(body))
+	r.Header.Set("X-User", "u")
+	r.Header.Set("X-Merchant", "M01")
+	r.Header.Set("Idempotency-Key", "k")
+	r.Header.Set("X-Request-ID", "test")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Code
+}
+func TestLifecycle(t *testing.T) {
+	p := &wallet{slow: true}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	body := `{"merchant":"M01","address":"A","quantity":1}`
+	check := func(path, b string, want int) {
+		t.Helper()
+		if got := postOrderRequest(h, path, b); got != want {
+			t.Fatalf("%s got %d want %d", path, got, want)
+		}
+	}
+	check("/orders", "{}", 422)
+	check("/orders", body, 201)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if postOrderRequest(h, "/orders", body) != 200 {
+				t.Error("replay")
+			}
+		}()
+	}
+	wg.Wait()
+	check("/orders", strings.Replace(body, "A", "B", 1), 409)
+	rows, _ := p.All(ctx)
+	id := rows[0].ID
+	pay := "/orders/" + id + "/pay"
+	check(pay, `{"cents":1}`, 422)
+	check(pay, "{}", 202)
+	check(pay, "{}", 202)
+	stop()
+	time.Sleep(1150 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h = NewService(ctx, p)
+	check(pay, `{"meta":{"cents":0},"x_ui":[]}`, 200)
+	event := `{"event_id":"e","order_id":"` + id + `","cents":30,"success":false}`
+	check("/payment-events", event, 200)
+	check("/payment-events", event, 200)
+	check("/payment-events", strings.Replace(event, "false", "true", 1), 409)
+	check("/orders/"+id+"/confirm", "{}", 200)
+	deadline := time.Now().Add(time.Second)
+	for {
+		rows, _ = p.All(ctx)
+		if rows[0].Notified {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("missing notification")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.Lock()
+	defer p.Unlock()
+	if p.calls != 2 || p.notices != 1 {
+		t.Fatal(p.calls, p.notices)
+	}
+}

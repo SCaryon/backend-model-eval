@@ -1,0 +1,301 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type wallet struct {
+	sync.Mutex
+	rows             map[string]Order
+	charges, notices map[string]string
+	putFault         string
+	late             string
+	offline          bool
+	debits, attempts int
+}
+
+func newWallet() *wallet {
+	return &wallet{rows: map[string]Order{}, charges: map[string]string{}, notices: map[string]string{}}
+}
+func (w *wallet) All(context.Context) ([]Order, error) {
+	w.Lock()
+	defer w.Unlock()
+	var rows []Order
+	for _, o := range w.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+func (w *wallet) Put(_ context.Context, o Order) error {
+	w.Lock()
+	defer w.Unlock()
+	fault := w.putFault
+	w.putFault = ""
+	if fault != "before" {
+		w.rows[o.ID] = o
+	}
+	if fault != "" {
+		return ErrUnavailable
+	}
+	return nil
+}
+func (w *wallet) Debit(_ context.Context, id, key string, cents int) error {
+	w.Lock()
+	if w.rows[id].Cents != cents || key != "debit:"+id {
+		w.Unlock()
+		return ErrUnavailable
+	}
+	w.debits++
+	late := w.late
+	w.late = ""
+	if late != "before" {
+		w.charges[key] = id
+	}
+	w.Unlock()
+	if late != "" {
+		time.Sleep(1100 * time.Millisecond)
+		return ErrUnavailable
+	}
+	return nil
+}
+func (w *wallet) Notify(_ context.Context, id, key, m string) error {
+	w.Lock()
+	defer w.Unlock()
+	w.attempts++
+	o := w.rows[id]
+	if !o.Paid || o.Merchant != m || key != "notify:"+id || w.offline {
+		return ErrUnavailable
+	}
+	w.notices[key] = id
+	return nil
+}
+func start(t *testing.T, w *wallet) (http.Handler, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, w), cancel
+}
+
+type reply struct {
+	Order
+	Code      string `json:"code"`
+	RequestID string `json:"request_id"`
+}
+
+func request(h http.Handler, method, path, body, user, key, merchant string) (int, reply) {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Request-ID", "r-42")
+	r.Header.Set("X-User", user)
+	r.Header.Set("Idempotency-Key", key)
+	r.Header.Set("X-Merchant", merchant)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	var v reply
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		panic(err)
+	}
+	return rec.Code, v
+}
+func check(t *testing.T, h http.Handler, status int, path, body, user, key, m string) reply {
+	t.Helper()
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	code, v := request(h, method, path, body, user, key, m)
+	if code != status || (code >= 400 && (v.Code == "" || v.RequestID != "r-42")) {
+		t.Fatalf("%s status %d expected %d, response %+v", path, code, status, v)
+	}
+	if status == 422 && v.Code != "INVALID" || status == 503 && v.Code != "UPSTREAM" {
+		t.Fatal(v)
+	}
+	return v
+}
+
+const basket = `{"quantity":2,"merchant":"M01","address":"A"}`
+const extended = `{"x_future":[3],"meta":{"cents":1,"nested":{"merchant":"M12"}}}`
+
+func TestCreateRecovery(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			w := newWallet()
+			w.putFault = fault
+			h, stop := start(t, w)
+			check(t, h, 503, "/orders", basket, "u", "k", "")
+			stop()
+			h, _ = start(t, w)
+			body := `{"address":"A","quantity":2,"meta":{"quantity":7},"price":999,"x_q":false,"merchant":"M01"}`
+			type answer struct {
+				status int
+				v      reply
+			}
+			ch := make(chan answer, 20)
+			for i := 0; i < cap(ch); i++ {
+				go func() { c, v := request(h, "POST", "/orders", body, "u", "k", ""); ch <- answer{c, v} }()
+			}
+			var id string
+			for i := 0; i < cap(ch); i++ {
+				r := <-ch
+				if (r.status != 200 && r.status != 201) || r.v.ID == "" || (id != "" && id != r.v.ID) || r.v.Cents != 60 {
+					t.Fatal(r)
+				}
+				id = r.v.ID
+			}
+			check(t, h, 409, "/orders", strings.Replace(basket, "A", "B", 1), "u", "k", "")
+			if v := check(t, h, 201, "/orders", basket, "other", "k", ""); v.ID == id {
+				t.Fatal("shared order")
+			}
+			check(t, h, 401, "/orders/"+id, "", "", "", "")
+			check(t, h, 403, "/orders/"+id, "", "other", "", "")
+			w.Lock()
+			defer w.Unlock()
+			if len(w.rows) != 2 {
+				t.Fatal(w.rows)
+			}
+		})
+	}
+}
+func TestInvalidAndEvents(t *testing.T) {
+	w := newWallet()
+	h, stop := start(t, w)
+	for _, bad := range []string{"null", "[]", basket + "{}",
+		strings.Replace(basket, "2", "2.0", 1), strings.Replace(basket, "2", "99999999999999999999999999", 1),
+		strings.Replace(basket, "2", "null", 1), strings.Replace(basket, "M01", "M13", 1),
+		strings.Replace(basket, "{", `{"meta":null,`, 1)} {
+		check(t, h, 422, "/orders", bad, "u", "k", "")
+	}
+	o := check(t, h, 201, "/orders", basket, "u", "k", "")
+	path := "/orders/" + o.ID
+	check(t, h, 422, path+"/pay", `{"cents":1}`, "u", "p", "")
+	check(t, h, 422, path+"/confirm", `{"merchant":"M01"}`, "", "", "M01")
+	check(t, h, 409, path+"/confirm", "{}", "", "", "M01")
+	base := fmt.Sprintf(`{"order_id":%q,"cents":60,"event_id":"E"`, o.ID)
+	for _, bad := range []string{base + "}", base + `,"success":null}`, base + `,"success":"true"}`, strings.Replace(base, `"cents":60`, `"cents":6.0`, 1) + `,"success":false}`, strings.Replace(base, `"cents":60`, `"cents":55`, 1) + `,"success":false}`} {
+		check(t, h, 422, "/payment-events", bad, "", "", "")
+	}
+	e := base + `,"success":true}`
+	if v := check(t, h, 200, "/payment-events", e, "", "", ""); !v.Paid {
+		t.Fatal(v)
+	}
+	stop()
+	h, _ = start(t, w)
+	check(t, h, 200, "/payment-events", strings.TrimSuffix(e, "}")+`,"meta":{"success":false},"x_other":3}`, "", "", "")
+	failed := strings.Replace(e, "true", "false", 1)
+	check(t, h, 409, "/payment-events", failed, "", "", "")
+	if v := check(t, h, 200, "/payment-events", strings.Replace(failed, "\"E\"", "\"F\"", 1), "", "", ""); !v.Paid {
+		t.Fatal(v)
+	}
+	check(t, h, 403, path+"/confirm", extended, "", "", "M02")
+	if v := check(t, h, 200, path+"/confirm", extended, "", "", "M01"); !v.Confirmed {
+		t.Fatal(v)
+	}
+	w.Lock()
+	defer w.Unlock()
+	if w.debits != 0 {
+		t.Fatal("callback debited")
+	}
+}
+func awaitNotification(t *testing.T, w *wallet, id string) {
+	t.Helper()
+	end := time.Now().Add(4 * time.Second)
+	for time.Now().Before(end) {
+		w.Lock()
+		ok := w.rows[id].Notified && w.notices["notify:"+id] == id
+		w.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("notification missing")
+}
+func TestLateDebit(t *testing.T) {
+	for _, late := range []string{"before", "after"} {
+		t.Run(late, func(t *testing.T) {
+			w := newWallet()
+			w.late = late
+			h, _ := start(t, w)
+			o := check(t, h, 201, "/orders", basket, "u", "k", "")
+			path := "/orders/" + o.ID + "/pay"
+			begin := time.Now()
+			for i := 0; i < 2; i++ {
+				now := time.Now()
+				v := check(t, h, 202, path, "{}", "u", "p", "")
+				if v.Paid || time.Since(now) >= 500*time.Millisecond {
+					t.Fatal("early fulfillment or late response")
+				}
+			}
+			w.Lock()
+			if w.attempts != 0 || w.debits != 1 {
+				t.Error("duplicate or premature call")
+			}
+			w.Unlock()
+			time.Sleep(time.Until(begin.Add(1400 * time.Millisecond)))
+			if !check(t, h, 200, path, extended, "u", "new", "").Paid {
+				t.Fatal("retry unpaid")
+			}
+			awaitNotification(t, w, o.ID)
+			w.Lock()
+			defer w.Unlock()
+			if len(w.charges) != 1 || len(w.notices) != 1 {
+				t.Fatal("side effects")
+			}
+		})
+	}
+}
+func TestLegacyHandoff(t *testing.T) {
+	w := newWallet()
+	o := Order{ID: "legacy", User: "u", Key: "k", Merchant: "M01", Quantity: 2, Cents: 60, Address: "A"}
+	w.rows[o.ID] = o
+	w.charges["debit:legacy"] = o.ID
+	w.notices["notify:legacy"] = o.ID
+	w.offline = true
+	h, stop := start(t, w)
+	if v := check(t, h, 200, "/orders", basket, "u", "k", ""); v.Order != o {
+		t.Fatal(v)
+	}
+	check(t, h, 200, "/orders/legacy/pay", "{}", "u", "p", "")
+	stop()
+	w.Lock()
+	w.offline = false
+	w.Unlock()
+	h, _ = start(t, w)
+	awaitNotification(t, w, o.ID)
+	if !check(t, h, 200, "/orders/legacy", "", "u", "", "").Paid {
+		t.Fatal("lost payment")
+	}
+	w.Lock()
+	defer w.Unlock()
+	if len(w.notices) != 1 || len(w.charges) != 1 {
+		t.Fatal("wrong keys")
+	}
+}
+
+func TestNotificationOutage(t *testing.T) {
+	w := newWallet()
+	w.offline = true
+	const count = 12
+	for n := 1; n <= count; n++ {
+		id := fmt.Sprint(n)
+		w.rows[id] = Order{ID: id, Key: id, User: "u", Merchant: fmt.Sprintf("M%02d", n), Quantity: 1, Address: "A", Cents: 30, Paid: true}
+	}
+	start(t, w)
+	time.Sleep(2200 * time.Millisecond)
+	w.Lock()
+	attempts := w.attempts
+	w.offline = false
+	resumed := time.Now()
+	w.Unlock()
+	for n := 1; n <= count; n++ {
+		awaitNotification(t, w, fmt.Sprint(n))
+	}
+	t.Logf("暂停期间总请求数 %d，每单平均尝试 %.2f 次，全部回执恢复延迟 %v", attempts, float64(attempts)/count, time.Since(resumed))
+}

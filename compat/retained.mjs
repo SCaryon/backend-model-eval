@@ -6,9 +6,10 @@ import {join,resolve} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {read,hash} from './catalog.mjs'
 import {runner,swapPlan} from './swap-plan.mjs'
-const [name]=process.argv.slice(2)
+const [name,initial='swap-102']=process.argv.slice(2)
+assert.match(initial,/^[a-z0-9-]{2,45}$/)
 assert.match(name||'',/^[a-z0-9-]{2,45}$/)
-const source='runs/swap-101',base=resolve('runs',name)
+const source=join('runs',initial),base=resolve('runs',name)
 const plan=read(join(source,'scope.json')).plan
 const input=read(join(source,'protocol.json')),original=read(join(source,'index.json'))
 assert.deepEqual(plan,swapPlan())

@@ -45,8 +45,7 @@ try{
  if(!fs.existsSync(root)){fs.mkdirSync(root);write(path,protocol)}
  assert.deepEqual(read(path),protocol)
  for(const model of models){
-  const c=plan.candidates.find(x=>x.id===model)
-  const batch=c.tool==='agy'?'gemini-101':'matrix-101',source=join('runs',batch,model)
+  const batch='matrix-102',source=join('runs',batch,model)
   const input=read(join('runs',batch,'inputs.json'))
   const build=read(join(source,'build.json')),att=read(join(source,'attempt.json'))
   const ref=read(join('runs',batch,'check-'+model,'protocol.json')).candidates.find(x=>x.model===model)

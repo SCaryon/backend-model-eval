@@ -1,3 +1,4 @@
+import {historicalHash} from './archive.mjs'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {existsSync} from 'node:fs'
@@ -11,7 +12,7 @@ export function auditHistory(batch='history-101'){
  const index=read(join(dir,'index.json')),spec=read(join(dir,'protocol.json'))
  assert.equal(index.protocol,hash(join(dir,'protocol.json')))
  assert.deepEqual(spec.images,read('runs/switch-102/protocol.json').images.astra62)
- for(const [f,h] of Object.entries(spec.hashes))assert.equal(hash(f),h)
+ for(const [f,h] of Object.entries(spec.hashes))assert.equal(batch==='history-101'?historicalHash(f):hash(f),h)
  assert.equal(spec.model,'astra62')
  assert.deepEqual(spec.scenarios,[['v1','v11'],['v11','v1']])
  assert.equal(index.records.length,2)

@@ -8,7 +8,7 @@ import {read,hash,hashes,digest} from './catalog.mjs'
 import {pairPlan,stagePair} from './next.mjs'
 import {markdown} from './pair-report.mjs'
 import {identities,verifyBatch,verifyCandidate} from './audit.mjs'
-const base=read('runs/matrix-101/inputs.json')
+const base=read('runs/matrix-102/inputs.json')
 const snapshot={models:base.available.codex,checkedAt:base.preparedAt}
 const ref='gpt-6.2-astra',target='gpt-6.3-astra'
 test('A planned pair selects exactly the requested visible levels, alternating the order; there is no default substitution',()=>{
@@ -32,10 +32,10 @@ test('A no-credit rehearsal freezes an independent plan without CLI credentials,
  assert.equal(common.runtime,digest(JSON.stringify(hashes())))
  assert.notEqual(common.plan,base.plan)
  assert.equal(hash(join(path,'compat/plan.json')),common.plan)
- assert.equal(hash(join(path,'runs/matrix-101/plan.json')),common.plan)
+ assert.equal(hash(join(path,'runs/matrix-102/plan.json')),common.plan)
  assert.deepEqual(common.files,base.files)
  assert.equal(common.flags.codex[common.flags.codex.indexOf('-a')+1],'never')
- assert(!existsSync(join(path,'.local/matrix-101-tools.json')))
+ assert(!existsSync(join(path,'.local/matrix-102-tools.json')))
  for(const [file,sum] of Object.entries(common.runnerFiles))assert.equal(hash(join(path,file)),sum)
  const result=spawnSync(process.execPath,['--disable-warning=ExperimentalWarning','compat/pair-report.mjs'],{cwd:path,encoding:'utf8'})
  assert.equal(result.status,1)

@@ -1,3 +1,4 @@
+import {historicalHash} from './archive.mjs'
 import assert from 'node:assert/strict'
 import {existsSync} from 'node:fs'
 import {join} from 'node:path'
@@ -8,7 +9,7 @@ export function retryEvidence(models,batch='retry-101'){
  const dir=join('runs',batch),src=join(dir,'protocol.json')
  if(!existsSync(src))return null
  const protocol=read(src)
- for(const [f,h] of Object.entries(protocol.hashes))assert.equal(hash(f),h)
+ for(const [f,h] of Object.entries(protocol.hashes))assert.equal(batch==='retry-101'?historicalHash(f):hash(f),h)
  const execs=new Set(),dbs=new Set(),containers=new Set(),records=[]
  assert.deepEqual(protocol.cases,['before','after'].map(fault=>({id:'retry-'+fault,fault,retryMS:1400})))
  for(const m of models){
