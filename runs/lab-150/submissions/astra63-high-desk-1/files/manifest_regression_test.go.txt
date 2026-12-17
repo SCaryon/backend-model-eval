@@ -1,0 +1,181 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func fetch(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	checkError(t, err, nil)
+	if p.View != q.View || p.Base != q.Base || p.Start != q.Cursor ||
+		q.Until != 0 && p.End != q.Until || len(p.Rows) > q.Limit ||
+		p.Remaining < 0 || (p.Next == "") != (p.Remaining == 0) {
+		t.Fatalf("query %+v returned inconsistent page %+v", q, p)
+	}
+	return p
+}
+
+func change(rev uint64, pos int, e desk.Edit) desk.Change {
+	return desk.Change{At: desk.Mark{Rev: rev, Pos: pos}, Erase: e.Erase, Card: e.Card}
+}
+
+func checkRows(t *testing.T, page desk.Page, want ...desk.Change) {
+	t.Helper()
+	if len(page.Rows) != len(want) {
+		t.Fatalf("rows = %+v, want %+v", page.Rows, want)
+	}
+	for i, got := range page.Rows {
+		w := want[i]
+		if got.At != w.At || got.Erase != w.Erase || !got.Card.Equal(w.Card) {
+			t.Fatalf("row %d = %+v, want %+v", i, got, w)
+		}
+	}
+}
+
+func TestLastExitDependsOnViewAndOperationPosition(t *testing.T) {
+	d := desk.New()
+	wall := func(k string, gen uint64) desk.Edit { return put(k, gen, "wall", "print") }
+	postBatch(t, d, importBatch("1", wall("x", 1), wall("y", 1), wall("still", 1), wall("z", 1)))
+	postBatch(t, d, importBatch("2",
+		put("x", 2, "gate", "print"), drop("y", 3), wall("temp", 1),
+		wall("x", 4), put("x", 5, "wall", "small"), wall("z", 2), drop("temp", 2)))
+	postBatch(t, d, importBatch("3",
+		drop("y", 7), put("x", 8, "gate", "small"), wall("new", 3), drop("x", 9)))
+	checkError(t, d.Trim(market, 1), nil)
+	d = reopenMarket(t, d)
+	q := desk.Query{View: desk.View{Room: market, Album: "wall", Label: "print"}, Base: 1, Limit: 10}
+	p := fetch(t, d, q)
+	checkRows(t, p, change(2, 2, drop("y", 3)), change(2, 5, drop("x", 5)),
+		change(2, 6, wall("z", 2)), change(3, 3, wall("new", 3)))
+	if p.End != 3 || p.Remaining != 0 {
+		t.Fatal(p)
+	}
+	q.View.Label = ""
+	checkRows(t, fetch(t, d, q), change(2, 2, drop("y", 3)), change(2, 6, wall("z", 2)),
+		change(3, 2, drop("x", 8)), change(3, 3, wall("new", 3)))
+	q.View.Album = ""
+	checkRows(t, fetch(t, d, q), change(2, 2, drop("y", 3)), change(2, 6, wall("z", 2)),
+		change(3, 3, wall("new", 3)), change(3, 4, drop("x", 9)))
+	q.Until = 2
+	checkRows(t, fetch(t, d, q), change(2, 2, drop("y", 3)), change(2, 5, put("x", 5, "wall", "small")),
+		change(2, 6, wall("z", 2)))
+}
+
+func cursorFor(t *testing.T, prefix string, body any) string {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	checkError(t, err, nil)
+	return prefix + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func TestContinuationFormatsFreezeRange(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: market, Album: "wall", Label: "print"}
+	card := func(k string, gen uint64) desk.Edit { return put(k, gen, v.Album, v.Label) }
+	postBatch(t, d, importBatch("1", card("old", 1)))
+	postBatch(t, d, importBatch("2", card("a", 1), put("hidden", 1, "wall"),
+		card("b", 1), drop("old", 3), card("c", 1)))
+	postBatch(t, d, importBatch("3", card("d", 1)))
+	q := desk.Query{View: v, Base: 1, Limit: 1}
+	first := fetch(t, d, q)
+	checkRows(t, first, change(2, 1, card("a", 1)))
+	if first.End != 3 || first.Remaining != 4 || !strings.HasPrefix(first.Next, "p2.") {
+		t.Fatal(first)
+	}
+	first.Rows[0].Card.Labels[0] = "mutated"
+	checkRows(t, fetch(t, d, q), change(2, 1, card("a", 1)))
+	postBatch(t, d, importBatch("4", card("b", 2), card("late", 1)))
+	checkError(t, d.Trim(market, 1), nil)
+	d = reopenMarket(t, d)
+	parts := []string{market, "wall", "print", "1", "3", "1"}
+	old := cursorFor(t, "p1.", parts)
+	for _, tc := range []struct{ name, cursor string }{{"legacy", old}, {"modern", first.Next}} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := q
+			next.Cursor, next.Limit = tc.cursor, 2
+			p := fetch(t, d, next)
+			checkRows(t, p, change(2, 3, card("b", 1)), change(2, 4, drop("old", 3)))
+			if p.End != 3 || p.Remaining != 2 || !strings.HasPrefix(p.Next, "p2.") {
+				t.Fatal(p)
+			}
+			next.Cursor, next.Until, next.Limit = p.Next, 3, 100
+			last := fetch(t, d, next)
+			checkRows(t, last, change(2, 5, card("c", 1)), change(3, 1, card("d", 1)))
+			if last.Remaining != 0 {
+				t.Fatal(last)
+			}
+		})
+	}
+	for _, cursor := range []string{old, first.Next} {
+		for _, mismatch := range []desk.Query{
+			{View: v, Base: 1, Until: 4}, {View: v, Base: 0},
+			{View: desk.View{Room: market, Album: "wall"}, Base: 1},
+			{View: desk.View{Room: market, Label: "print"}, Base: 1},
+			{View: desk.View{Room: "other", Album: "wall", Label: "print"}, Base: 1},
+		} {
+			mismatch.Cursor, mismatch.Limit = cursor, 1
+			_, err := d.Pull(mismatch)
+			checkError(t, err, desk.ErrCursor)
+		}
+	}
+	for _, count := range []string{"0", "01", "5", "6", "-1"} {
+		parts[5] = count
+		q.Cursor = cursorFor(t, "p1.", parts)
+		_, err := d.Pull(q)
+		checkError(t, err, desk.ErrCursor)
+	}
+	for _, at := range []desk.Mark{{Rev: 2, Pos: 2}, {Rev: 2, Pos: 6}, {Rev: 3, Pos: 1}, {Rev: 1, Pos: 1}} {
+		q.Cursor = cursorFor(t, "p2.", map[string]any{"View": v, "Base": 1, "End": 3, "After": at})
+		_, err := d.Pull(q)
+		checkError(t, err, desk.ErrCursor)
+	}
+	checkError(t, d.Trim(market, 2), nil)
+	for _, cursor := range []string{old, first.Next} {
+		q.Cursor = cursor
+		_, err := d.Pull(q)
+		checkError(t, err, desk.ErrGap)
+	}
+}
+
+func TestFullContinuationAtTrimmedRevision(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: market}
+	a, b, c := put("a", 1, "wall"), put("b", 1, "wall"), put("c", 1, "wall")
+	postBatch(t, d, importBatch("1", a, drop("gone", 1), b, c))
+	checkError(t, d.Trim(market, 1), nil)
+	postBatch(t, d, importBatch("2", drop("b", 3), put("late", 1, "gate")))
+	d = reopenMarket(t, d)
+	old := cursorFor(t, "p1.", []string{market, "", "", "0", "1", "1"})
+	p := fetch(t, d, desk.Query{View: v, Cursor: old, Limit: 1})
+	checkRows(t, p, change(1, 3, b))
+	if p.End != 1 || p.Remaining != 1 || !strings.HasPrefix(p.Next, "p2.") {
+		t.Fatal(p)
+	}
+	var token struct {
+		View  desk.View
+		Base  *uint64
+		End   uint64
+		After desk.Mark
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(p.Next, "p2."))
+	checkError(t, err, nil)
+	checkError(t, json.Unmarshal(raw, &token), nil)
+	if token.View != v || token.Base == nil || *token.Base != 0 || token.End != 1 || token.After != (desk.Mark{Rev: 1, Pos: 3}) {
+		t.Fatalf("unexpected continuation %s", raw)
+	}
+	last := fetch(t, d, desk.Query{View: v, Cursor: p.Next, Limit: 3})
+	checkRows(t, last, change(1, 4, c))
+	if last.End != 1 || last.Next != "" {
+		t.Fatal(last)
+	}
+	checkError(t, d.Trim(market, 2), nil)
+	for _, cursor := range []string{old, p.Next} {
+		_, err := d.Pull(desk.Query{View: v, Cursor: cursor, Limit: 3})
+		checkError(t, err, desk.ErrGap)
+	}
+}

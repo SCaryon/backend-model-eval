@@ -1,0 +1,213 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func art(k string, g uint64, album string) desk.Edit {
+	return desk.Edit{Erase: album == "", Card: desk.Card{Key: k, Gen: g, Album: album}}
+}
+func batch(id string, e ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: "market", Device: "camera", Ticket: id, Edits: e}
+}
+func checkOK(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func commitArt(t *testing.T, d *desk.Desk, b desk.Batch) desk.Receipt {
+	t.Helper()
+	r, e := d.Post(b)
+	checkOK(t, e)
+	return r
+}
+func reopenMarket(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	raw, e := d.Save("market")
+	checkOK(t, e)
+	d, e = desk.Load("market", raw)
+	checkOK(t, e)
+	return d
+}
+
+func TestBatchGenerationAndReplay(t *testing.T) {
+	d := desk.New()
+	for _, g := range []uint64{4, 6} {
+		_, e := d.Post(batch("x", art("a", 6, ""), art("b", 1, "wall"), art("a", g, "wall")))
+		if !errors.Is(e, desk.ErrStale) {
+			t.Fatal(g, e)
+		}
+		s, e := d.Status("market")
+		if e != nil || s != (desk.Info{}) {
+			t.Fatal(s, e)
+		}
+	}
+	b := batch("x", art("a", 6, ""), art("a", 7, "wall"), art("a", 8, "side"), art("a", 9, ""), art("a", 10, ""))
+	b.Edits[1].Card.Labels = []string{"z", "a", "z"}
+	r := commitArt(t, d, b)
+	if r != (desk.Receipt{Rev: 1, Added: 1, Changed: 1, Removed: 1}) {
+		t.Fatal(r)
+	}
+	commitArt(t, d, batch("y", art("b", 1, "wall")))
+	checkOK(t, d.Trim("market", 1))
+	d = reopenMarket(t, d)
+	b.Edits[1].Card.Labels = []string{"a", "z"}
+	if got := commitArt(t, d, b); got != r {
+		t.Fatal(got)
+	}
+	b.Edits[1], b.Edits[2] = b.Edits[2], b.Edits[1]
+	if _, e := d.Post(b); !errors.Is(e, desk.ErrReused) {
+		t.Fatal(e)
+	}
+}
+
+func TestLegacyCutKeepsErasedGeneration(t *testing.T) {
+	raw, e := json.Marshal(map[string]any{"Format": "atelier/1", "Room": "market", "Cut": 2, "Batches": []desk.Batch{
+		batch("1", art("a", 1, "wall")), batch("2", art("a", 8, ""), art("ghost", 5, "")), batch("3", art("b", 1, "wall"))}})
+	checkOK(t, e)
+	d, e := desk.Open(raw)
+	checkOK(t, e)
+	d = reopenMarket(t, d)
+	s, e := d.Status("market")
+	if e != nil || s != (desk.Info{Head: 3, Floor: 2, Keys: 3, Live: 1, Albums: 1, Receipts: 3, Retained: 1}) {
+		t.Fatal(s, e)
+	}
+	for _, a := range []desk.Edit{art("a", 7, "wall"), art("ghost", 5, "")} {
+		if _, e = d.Post(batch("4", a)); !errors.Is(e, desk.ErrStale) {
+			t.Fatal(a, e)
+		}
+	}
+	if r := commitArt(t, d, batch("4", art("a", 9, "wall"))); r.Rev != 4 || r.Added != 1 || r.Live != 2 {
+		t.Fatal(r)
+	}
+}
+
+func TestLastExitWithinBatch(t *testing.T) {
+	d := desk.New()
+	commitArt(t, d, batch("1", art("a", 1, "wall"), art("b", 1, "wall")))
+	commitArt(t, d, batch("2", art("a", 2, "side"), art("a", 3, "wall"), art("a", 4, "side"), art("b", 2, ""), art("a", 5, ""), art("c", 1, "wall"), art("c", 2, "")))
+	commitArt(t, d, batch("3", art("a", 6, "side"), art("b", 3, "")))
+	checkOK(t, d.Trim("market", 1))
+	p, e := reopenMarket(t, d).Pull(desk.Query{View: desk.View{Room: "market", Album: "wall"}, Base: 1, Limit: 10})
+	want := []desk.Change{
+		{At: desk.Mark{Rev: 2, Pos: 3}, Erase: true, Card: desk.Card{Key: "a", Gen: 4}},
+		{At: desk.Mark{Rev: 2, Pos: 4}, Erase: true, Card: desk.Card{Key: "b", Gen: 2}},
+	}
+	if e != nil || !reflect.DeepEqual(p.Rows, want) {
+		t.Fatal(p, e)
+	}
+}
+
+func TestPortableCursors(t *testing.T) {
+	d := desk.New()
+	commitArt(t, d, batch("1", art("a", 1, "wall"), art("x", 1, "side"), art("b", 1, "wall"), art("c", 1, "wall")))
+	q := desk.Query{View: desk.View{Room: "market", Album: "wall"}, Limit: 1}
+	p, e := d.Pull(q)
+	checkOK(t, e)
+	if p.Remaining != 2 || len(p.Rows) != 1 || p.Rows[0].Card.Key != "a" || !strings.HasPrefix(p.Next, "p2.") {
+		t.Fatal(p)
+	}
+	commitArt(t, d, batch("2", art("b", 2, "side"), art("d", 1, "wall")))
+	checkOK(t, d.Trim("market", 1))
+	d = reopenMarket(t, d)
+	encode := base64.RawURLEncoding.EncodeToString
+	for _, cursor := range []string{p.Next, "p1." + encode([]byte(`["market","wall","","0","1","1"]`))} {
+		q.Cursor = cursor
+		mid, e := d.Pull(q)
+		if e != nil || mid.Start != cursor || mid.End != 1 || mid.Remaining != 1 || len(mid.Rows) != 1 || mid.Rows[0].Card.Key != "b" || !strings.HasPrefix(mid.Next, "p2.") {
+			t.Error(mid, e)
+			continue
+		}
+		q.Cursor = mid.Next
+		q.Limit = 5
+		last, e := d.Pull(q)
+		if e != nil || last.End != 1 || last.Next != "" || len(last.Rows) != 1 || last.Rows[0].Card.Key != "c" {
+			t.Error(last, e)
+		}
+		q.Limit = 1
+	}
+	for _, i := range []int{2, 4, 5} {
+		raw, e := json.Marshal(map[string]any{"View": q.View, "Base": 0, "End": 1, "After": desk.Mark{Rev: 1, Pos: i}})
+		checkOK(t, e)
+		q.Cursor = "p2." + encode(raw)
+		if _, e = d.Pull(q); !errors.Is(e, desk.ErrCursor) {
+			t.Error(i, e)
+		}
+	}
+	checkOK(t, d.Trim("market", 2))
+	q.Cursor = p.Next
+	if _, e = d.Pull(q); !errors.Is(e, desk.ErrGap) {
+		t.Fatal(e)
+	}
+}
+
+func TestDockReplayAcrossShutdown(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "market"}
+	for _, k := range []string{"a", "b", "c"} {
+		commitArt(t, d, batch(k, art(k, 1, "wall")))
+	}
+	_, raw, e := d.Dispatch(desk.Query{View: v, Limit: 1}, 3)
+	checkOK(t, e)
+	_, pages, e := desk.Unpack(raw)
+	checkOK(t, e)
+	if len(pages) != 3 {
+		t.Fatal(len(pages))
+	}
+	dock, e := desk.Connect(v)
+	checkOK(t, e)
+	for i, p := range pages {
+		checkOK(t, dock.Take(p))
+		before := dock.Inspect()
+		if i < 2 && (!before.Staging || before.Received != i+1 || before.Remaining != 2-i || dock.Display().Rev != 0) {
+			t.Fatal(before)
+		}
+		blob, e := dock.Pause()
+		checkOK(t, e)
+		dock, e = desk.Resume(blob)
+		checkOK(t, e)
+		if i == 0 {
+			if e = dock.Take(pages[2]); !errors.Is(e, desk.ErrOrder) {
+				t.Fatal(e)
+			}
+		}
+		checkOK(t, dock.Take(p))
+		if dock.Inspect() != before {
+			t.Fatal(dock.Inspect())
+		}
+	}
+	want, e := d.Preview(v, 3)
+	checkOK(t, e)
+	if !reflect.DeepEqual(dock.Display(), want) {
+		t.Fatal(dock.Display())
+	}
+	dock.Discard()
+	if e = dock.Take(pages[2]); !errors.Is(e, desk.ErrOrder) {
+		t.Fatal(e)
+	}
+}
+
+func TestInvalidContinuation(t *testing.T) {
+	d := desk.New()
+	commitArt(t, d, batch("1", art("a", 1, "wall"), art("b", 1, "wall")))
+	q := desk.Query{View: desk.View{Room: "market"}, Limit: 1}
+	encode := base64.RawURLEncoding.EncodeToString
+	for _, cursor := range []string{
+		"p1." + encode([]byte(`["market",null,"","0","1","1"]`)),
+		"p1." + encode([]byte(`["market","","","0","1","01"]`)),
+		"p1." + encode([]byte(`["market","","","0","1","2"]`)),
+		"p2." + encode([]byte(`{"View":{"Room":"market"},"End":1,"After":{"Rev":1,"Pos":1}}`)),
+	} {
+		q.Cursor = cursor
+		if _, e := d.Pull(q); !errors.Is(e, desk.ErrCursor) {
+			t.Error(cursor, e)
+		}
+	}
+}

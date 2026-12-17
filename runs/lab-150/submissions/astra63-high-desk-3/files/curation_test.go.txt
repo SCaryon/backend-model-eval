@@ -1,0 +1,189 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/json"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+const market = "market"
+
+func checkError(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("error = %v, want %v", got, want)
+	}
+}
+
+func checkValue[T comparable](t *testing.T, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func put(key string, gen uint64, album string, labels ...string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Labels: labels}}
+}
+
+func erase(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+
+func batch(ticket string, edits ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: market, Device: "light/2", Ticket: ticket, Edits: edits}
+}
+
+func postBatch(t *testing.T, d *desk.Desk, b desk.Batch) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(b)
+	checkError(t, err, nil)
+	return r
+}
+
+func checkStatus(t *testing.T, d *desk.Desk, want desk.Info) {
+	t.Helper()
+	got, err := d.Status(market)
+	checkError(t, err, nil)
+	checkValue(t, got, want)
+}
+
+func reopenRoom(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	data, err := d.Save(market)
+	checkError(t, err, nil)
+	db, err := desk.Load(market, data)
+	checkError(t, err, nil)
+	return db
+}
+
+func TestBatchGenerationAndRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, last desk.Edit
+	}{
+		{"descending after removal", erase("lake", 6), put("lake", 4, "wall")},
+		{"equal after move", put("lake", 6, "hall"), erase("lake", 6)},
+		{"repeated removal", erase("lake", 6), erase("lake", 5)},
+		{"unpublished new key", put("new", 8, "wall"), put("new", 7, "hall")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := desk.New()
+			postBatch(t, d, batch("start", put("lake", 2, "wall")))
+			b := batch("retouch", tc.first, put("other", 1, "hall"), tc.last)
+			_, err := d.Post(b)
+			checkError(t, err, desk.ErrStale)
+			checkStatus(t, d, desk.Info{Head: 1, Retained: 1, Live: 1, Keys: 1, Albums: 1, Receipts: 1})
+			checkValue(t, postBatch(t, d, batch("retouch", put("lake", 3, "wall"), put("other", 1, "wall"))),
+				desk.Receipt{Rev: 2, Live: 2, Changed: 1, Added: 1})
+		})
+	}
+}
+
+func TestReceiptIdentityAndOwnership(t *testing.T) {
+	d := desk.New()
+	b := batch("a:b", erase("x", 1), put("x", 3, "wall"), put("x", 4, "hall"),
+		erase("x", 5), erase("x", 6), put("x", 8, "wall", "z", "a", "z"))
+	b.Device = "press"
+	want := desk.Receipt{Rev: 1, Added: 2, Changed: 1, Removed: 1, Live: 1}
+	checkValue(t, postBatch(t, d, b), want)
+	b.Edits[5].Card.Labels[0] = "mutated"
+	view := desk.View{Room: market, Album: "wall", Label: "z"}
+	for i := 0; i < 2; i++ {
+		s, err := d.Preview(view, 1)
+		checkError(t, err, nil)
+		if len(s.Cards) != 1 || !s.Cards[0].Equal(put("x", 8, "wall", "a", "z").Card) {
+			t.Fatalf("canonical display changed: %+v", s)
+		}
+		s.Cards[0].Labels[1] = "mutated"
+	}
+	other := batch("a:b", put("y", 2, "hall"))
+	checkValue(t, postBatch(t, d, other), desk.Receipt{Rev: 2, Added: 1, Live: 2})
+	other.Device, other.Ticket, other.Edits = "press:a", "b", []desk.Edit{erase("x", 9)}
+	checkValue(t, postBatch(t, d, other), desk.Receipt{Rev: 3, Removed: 1, Live: 1})
+	checkError(t, d.Trim(market, 2), nil)
+	d = reopenRoom(t, d)
+	b.Edits[1].Card.Labels = []string{}
+	b.Edits[5].Card.Labels = []string{"a", "z"}
+	checkValue(t, postBatch(t, d, b), want)
+	b.Edits[0], b.Edits[1] = b.Edits[1], b.Edits[0]
+	_, err := d.Post(b)
+	checkError(t, err, desk.ErrReused)
+	b.Edits[0].Card.Gen = 0
+	_, err = d.Post(b)
+	checkError(t, err, desk.ErrInput)
+	checkStatus(t, d, desk.Info{Head: 3, Floor: 2, Retained: 1, Live: 1, Keys: 2, Albums: 1, Receipts: 3})
+}
+
+func TestLegacyCutPreservesTombstones(t *testing.T) {
+	batches := []desk.Batch{
+		batch("open", put("x", 2, "wall"), put("stay", 1, "wall")),
+		batch("cut", erase("x", 4), erase("missing", 7), erase("x", 9)),
+		batch("later", put("y", 1, "hall")),
+	}
+	raw, err := json.Marshal(map[string]any{"Format": "atelier/1", "Room": market, "Cut": 2, "Batches": batches})
+	checkError(t, err, nil)
+	db, err := desk.Open(raw)
+	checkError(t, err, nil)
+	for i := 0; i < 2; i++ {
+		checkError(t, db.Trim(market, 2), nil)
+		checkStatus(t, db, desk.Info{Head: 3, Floor: 2, Retained: 1, Keys: 4, Live: 2, Albums: 2, Receipts: 3})
+		checkValue(t, postBatch(t, db, batches[1]), desk.Receipt{Rev: 2, Removed: 1, Live: 1})
+		page := pullPage(t, db, desk.Query{View: desk.View{Room: market}, Until: 2, Limit: 10})
+		checkRows(t, page, changeAt(1, 2, batches[0].Edits[1]))
+		checkError(t, db.Trim(market, 1), desk.ErrGap)
+		_, err = db.Preview(desk.View{Room: market}, 1)
+		checkError(t, err, desk.ErrGap)
+		db = reopenRoom(t, db)
+	}
+	for _, edit := range []desk.Edit{put("x", 8, "hall"), erase("missing", 7)} {
+		_, err = db.Post(batch("retry", edit))
+		checkError(t, err, desk.ErrStale)
+	}
+	checkValue(t, postBatch(t, db, batch("retry", put("x", 10, "hall"))), desk.Receipt{Rev: 4, Live: 3, Added: 1})
+	checkError(t, db.Trim(market, 4), nil)
+	checkStatus(t, reopenRoom(t, db), desk.Info{Head: 4, Floor: 4, Live: 3, Keys: 4, Albums: 2, Receipts: 4})
+}
+
+func checkSheet(t *testing.T, got, want desk.Sheet) {
+	t.Helper()
+	if got.View != want.View || got.Rev != want.Rev || !slices.Equal(got.Sections, want.Sections) ||
+		!slices.EqualFunc(got.Cards, want.Cards, desk.Card.Equal) {
+		t.Fatalf("display = %+v, want %+v", got, want)
+	}
+}
+
+func TestConcurrentRetryPublishesOneBatch(t *testing.T) {
+	d := desk.New()
+	b := batch("same", put("one", 1, "wall", "b", "a"), put("two", 1, "hall"), erase("one", 2))
+	type result struct {
+		receipt desk.Receipt
+		err     error
+	}
+	const callers = 12
+	start := make(chan struct{})
+	results := make(chan result, callers)
+	for range callers {
+		go func() {
+			<-start
+			r, err := d.Post(b)
+			results <- result{r, err}
+		}()
+	}
+	close(start)
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for range callers {
+		select {
+		case got := <-results:
+			checkError(t, got.err, nil)
+			checkValue(t, got.receipt, desk.Receipt{Rev: 1, Added: 2, Removed: 1, Live: 1})
+		case <-timeout.C:
+			t.Fatal("concurrent posts did not finish")
+		}
+	}
+	checkStatus(t, d, desk.Info{Head: 1, Live: 1, Keys: 2, Albums: 1, Receipts: 1, Retained: 1})
+}

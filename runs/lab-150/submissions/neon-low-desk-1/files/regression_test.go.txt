@@ -1,0 +1,373 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+func postBatch(t *testing.T, d *desk.Desk, b desk.Batch) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(b)
+	if err != nil {
+		t.Fatalf("Post(%+v) failed: %v", b, err)
+	}
+	return r
+}
+
+func TestMultiEditPaginationSameRev(t *testing.T) {
+	const room = "market"
+	view := desk.View{Room: room, Label: "print"}
+
+	d := desk.New()
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "press", Ticket: "t1",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "fog", Album: "wall", Gen: 1, Title: "open", Labels: []string{"print"}}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "light", Ticket: "t2",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "lake", Album: "wall", Gen: 2, Title: "water", Labels: []string{"print", "large"}}},
+			{Card: desk.Card{Key: "hill", Album: "wall", Gen: 1, Title: "ridge", Labels: []string{"print"}}},
+		},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "press", Ticket: "t3",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "path", Album: "wall", Gen: 1, Rank: -1, Title: "entry", Labels: []string{"print"}}}},
+	})
+
+	v, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First trip: 1 page of limit 2 -> fog (rev 1, pos 1) and lake (rev 2, pos 1).
+	q1, err := v.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, zip1, err := d.Dispatch(q1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m1.Entries != 2 || m1.Remaining != 2 || m1.Next == "" {
+		t.Fatalf("unexpected first manifest: %+v", m1)
+	}
+	state1, err := v.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err = desk.Receive(state1, zip1)
+	if err != nil {
+		t.Fatalf("first Receive failed: %v", err)
+	}
+	if p := v.Inspect(); !p.Staging || p.Received != 2 || p.Remaining != 2 {
+		t.Fatalf("unexpected progress after first trip: %+v", p)
+	}
+
+	// Second trip: must resume at hill (rev 2, pos 2), not skip to rev 3.
+	q2, err := v.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, zip2, err := d.Dispatch(q2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Entries != 2 || m2.Remaining != 0 || m2.Next != "" {
+		t.Fatalf("unexpected second manifest: %+v", m2)
+	}
+	state2, err := v.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err = desk.Receive(state2, zip2)
+	if err != nil {
+		t.Fatalf("second Receive failed: %v", err)
+	}
+	if p := v.Inspect(); p.Staging || p.Rev != 3 {
+		t.Fatalf("expected completed rev 3, got %+v", p)
+	}
+
+	want, err := d.Preview(view, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmp, err := desk.Compare(v.Display(), want)
+	if err != nil || len(cmp.Details) != 0 || cmp.Have != 3 || cmp.Want != 3 {
+		t.Fatalf("display mismatch: %+v, err=%v", cmp, err)
+	}
+}
+
+func TestStaleGenerationWithinBatch(t *testing.T) {
+	const room = "retouch"
+	d := desk.New()
+
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "light", Ticket: "init",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "lake", Album: "wall", Gen: 2, Title: "v2", Labels: []string{"print"}}}},
+	})
+
+	// Decreasing generation for the same key within one batch must fail with ErrStale.
+	_, err := d.Post(desk.Batch{
+		Room: room, Device: "light", Ticket: "bad-order",
+		Edits: []desk.Edit{
+			{Erase: true, Card: desk.Card{Key: "lake", Gen: 6}},
+			{Card: desk.Card{Key: "lake", Album: "wall", Gen: 4, Title: "older", Labels: []string{"print"}}},
+		},
+	})
+	if !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("expected ErrStale for decreasing gen in batch, got %v", err)
+	}
+
+	// Equal generation for the same key within one batch must also fail with ErrStale.
+	_, err = d.Post(desk.Batch{
+		Room: room, Device: "light", Ticket: "same-gen",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "lake", Album: "wall", Gen: 3, Title: "v3"}},
+			{Erase: true, Card: desk.Card{Key: "lake", Gen: 3}},
+		},
+	})
+	if !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("expected ErrStale for equal gen in batch, got %v", err)
+	}
+
+	// Failed batches must not advance head or consume tickets.
+	st, err := d.Status(room)
+	if err != nil || st.Head != 1 || st.Live != 1 || st.Receipts != 1 {
+		t.Fatalf("unexpected status after rejected batches: %+v, err=%v", st, err)
+	}
+
+	// Ticket from rejected batch can be reused with valid strictly increasing generations.
+	rc := postBatch(t, d, desk.Batch{
+		Room: room, Device: "light", Ticket: "bad-order",
+		Edits: []desk.Edit{
+			{Erase: true, Card: desk.Card{Key: "lake", Gen: 4}},
+			{Card: desk.Card{Key: "lake", Album: "wall", Gen: 6, Title: "v6", Labels: []string{"print"}}},
+		},
+	})
+	if rc != (desk.Receipt{Rev: 2, Added: 1, Removed: 1, Live: 1}) {
+		t.Fatalf("unexpected receipt: %+v", rc)
+	}
+}
+
+func TestRemovalMarkPreservedAfterOutsideEdits(t *testing.T) {
+	const room = "gallery"
+	wallView := desk.View{Room: room, Album: "wall"}
+	d := desk.New()
+
+	// Rev 1: flower is in wall.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "1",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "wall", Gen: 1, Title: "t1"}}},
+	})
+	// Rev 2: flower moves out of wall to storage.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "2",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "storage", Gen: 2, Title: "t2"}}},
+	})
+	// Rev 3: flower is edited while still in storage.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "3",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "storage", Gen: 3, Title: "t3"}}},
+	})
+
+	p, err := d.Pull(desk.Query{View: wallView, Base: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Rows) != 1 {
+		t.Fatalf("expected 1 removal row, got %+v", p.Rows)
+	}
+	row := p.Rows[0]
+	wantMark := desk.Mark{Rev: 2, Pos: 1}
+	if !row.Erase || row.At != wantMark || row.Card.Key != "flower" || row.Card.Gen != 2 {
+		t.Fatalf("expected removal at %+v gen 2, got %+v", wantMark, row)
+	}
+
+	// Rev 4: re-enters wall; Rev 5: leaves wall again; Rev 6: edited outside again.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "4",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "wall", Gen: 4, Title: "t4"}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "5",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "storage", Gen: 5, Title: "t5"}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "6",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "flower", Album: "storage", Gen: 6, Title: "t6"}}},
+	})
+
+	p2, err := d.Pull(desk.Query{View: wallView, Base: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p2.Rows) != 1 {
+		t.Fatalf("expected 1 removal row after re-entry/exit, got %+v", p2.Rows)
+	}
+	wantMark2 := desk.Mark{Rev: 5, Pos: 1}
+	if !p2.Rows[0].Erase || p2.Rows[0].At != wantMark2 || p2.Rows[0].Card.Gen != 5 {
+		t.Fatalf("expected removal at %+v gen 5, got %+v", wantMark2, p2.Rows[0])
+	}
+}
+
+func TestTrimSaveOpenPreservesTombstones(t *testing.T) {
+	const room = "archive"
+	d := desk.New()
+
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "cam", Ticket: "1",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "scrap", Album: "wall", Gen: 2, Title: "old"}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "cam", Ticket: "2",
+		Edits: []desk.Edit{{Erase: true, Card: desk.Card{Key: "scrap", Gen: 5}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "cam", Ticket: "3",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "keep", Album: "wall", Gen: 1, Title: "live"}}},
+	})
+
+	if err := d.Trim(room, 2); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := d.Save(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := desk.Load(room, blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := reopened.Status(room)
+	if err != nil || st.Keys != 2 || st.Live != 1 || st.Floor != 2 || st.Head != 3 {
+		t.Fatalf("unexpected status after reopen: %+v, err=%v", st, err)
+	}
+
+	// Stale generations for the removed key must still be rejected.
+	for _, gen := range []uint64{1, 4, 5} {
+		_, err := reopened.Post(desk.Batch{
+			Room: room, Device: "cam", Ticket: "stale",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "scrap", Album: "wall", Gen: gen, Title: "ghost"}}},
+		})
+		if !errors.Is(err, desk.ErrStale) {
+			t.Fatalf("gen %d: expected ErrStale after trim+reopen, got %v", gen, err)
+		}
+	}
+
+	// Strictly newer generation succeeds.
+	rc := postBatch(t, reopened, desk.Batch{
+		Room: room, Device: "cam", Ticket: "new",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "scrap", Album: "wall", Gen: 6, Title: "fresh"}}},
+	})
+	if rc != (desk.Receipt{Rev: 4, Added: 1, Live: 2}) {
+		t.Fatalf("unexpected receipt for fresh gen: %+v", rc)
+	}
+}
+
+func TestLegacyCursorFreezesEndpoint(t *testing.T) {
+	const room = "legacy"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "1",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "a", Album: "wall", Gen: 1, Title: "morning-1"}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "2",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "b", Album: "wall", Gen: 1, Title: "morning-2"}}},
+	})
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "3",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "c", Album: "wall", Gen: 1, Title: "morning-3"}}},
+	})
+
+	// Build a p1. cursor for Base=0, End=3, already delivered 1 item.
+	raw, err := json.Marshal([]string{room, "", "", "0", "3", "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := "p1." + base64.RawURLEncoding.EncodeToString(raw)
+
+	// New afternoon edit arrives after the handoff started.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "4",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "d", Album: "wall", Gen: 1, Title: "afternoon"}}},
+	})
+
+	page, err := d.Pull(desk.Query{View: view, Base: 0, Until: 0, Limit: 10, Cursor: cursor})
+	if err != nil {
+		t.Fatalf("Pull with p1 cursor failed: %v", err)
+	}
+	if page.End != 3 || page.Next != "" || page.Remaining != 0 || len(page.Rows) != 2 {
+		t.Fatalf("expected frozen end 3 with 2 rows, got %+v", page)
+	}
+	if page.Rows[0].Card.Key != "b" || page.Rows[1].Card.Key != "c" {
+		t.Fatalf("unexpected rows: %+v", page.Rows)
+	}
+}
+
+func TestResumeReplaysFinalPage(t *testing.T) {
+	const room = "night"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "1",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "a", Album: "wall", Gen: 1, Title: "one"}}},
+	})
+	v, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := d.Pull(desk.Query{View: view, Base: 0, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Take(p1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental update to rev 2.
+	postBatch(t, d, desk.Batch{
+		Room: room, Device: "dev", Ticket: "2",
+		Edits: []desk.Edit{{Card: desk.Card{Key: "b", Album: "wall", Gen: 1, Title: "two"}}},
+	})
+	p2, err := d.Pull(desk.Query{View: view, Base: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Take(p2); err != nil {
+		t.Fatal(err)
+	}
+	if v.Inspect().Staging || v.Display().Rev != 2 {
+		t.Fatalf("expected completed rev 2, got %+v", v.Inspect())
+	}
+
+	// Pause and Resume, then re-deliver the final page p2.
+	saved, err := v.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := desk.Resume(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Take(p2); err != nil {
+		t.Fatalf("re-delivering final page after Resume failed: %v", err)
+	}
+	if reopened.Inspect().Staging || reopened.Display().Rev != 2 || len(reopened.Display().Cards) != 2 {
+		t.Fatalf("unexpected state after replay: %+v, %+v", reopened.Inspect(), reopened.Display())
+	}
+
+	// After Discard, re-delivering the old incremental final page must be rejected.
+	reopened.Discard()
+	if err := reopened.Take(p2); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("expected ErrOrder after Discard, got %v", err)
+	}
+}

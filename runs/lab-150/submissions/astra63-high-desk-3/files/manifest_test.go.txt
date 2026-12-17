@@ -1,0 +1,178 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func pullPage(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	checkError(t, err, nil)
+	checkValue(t, p.View, q.View)
+	checkValue(t, p.Base, q.Base)
+	checkValue(t, p.Start, q.Cursor)
+	return p
+}
+
+func changeAt(rev uint64, pos int, edit desk.Edit) desk.Change {
+	return desk.Change{At: desk.Mark{Rev: rev, Pos: pos}, Erase: edit.Erase, Card: edit.Card}
+}
+
+func checkRows(t *testing.T, p desk.Page, want ...desk.Change) {
+	t.Helper()
+	if !slices.EqualFunc(p.Rows, want, func(a, b desk.Change) bool {
+		return a.At == b.At && a.Erase == b.Erase && a.Card.Equal(b.Card)
+	}) {
+		t.Fatalf("rows = %+v, want %+v", p.Rows, want)
+	}
+}
+
+func TestDeltaUsesLastExitFromSelection(t *testing.T) {
+	d := desk.New()
+	view := desk.View{Room: market, Album: "wall", Label: "print"}
+	on := func(k string, g uint64) desk.Edit { return put(k, g, "wall", "print") }
+	postBatch(t, d, batch("1", on("a", 1), on("b", 1), on("c", 1), on("still", 1), put("out", 1, "hall", "print")))
+	postBatch(t, d, batch("2", put("a", 2, "hall", "print"), erase("b", 2), on("c", 2),
+		on("out", 2), on("a", 4), put("a", 7, "wall", "tiny"), put("a", 8, "hall")))
+	postBatch(t, d, batch("3", erase("out", 3), on("new", 2), erase("a", 9), put("b", 5, "hall", "print"),
+		on("c", 4), erase("never", 1)))
+	checkError(t, d.Trim(market, 1), nil)
+	d = reopenRoom(t, d)
+	q := desk.Query{View: view, Base: 1, Limit: 10}
+	p := pullPage(t, d, q)
+	checkValue(t, p.End, uint64(3))
+	checkRows(t, p, changeAt(2, 2, erase("b", 2)), changeAt(2, 6, erase("a", 7)),
+		changeAt(3, 2, on("new", 2)), changeAt(3, 5, on("c", 4)))
+	p.Rows[2].Card.Labels[0] = "changed"
+	q.Base = 2
+	checkRows(t, pullPage(t, d, q), changeAt(3, 1, erase("out", 3)), changeAt(3, 2, on("new", 2)), changeAt(3, 5, on("c", 4)))
+	q.Base = 1
+	q.Until = 2
+	checkRows(t, pullPage(t, d, q), changeAt(2, 2, erase("b", 2)), changeAt(2, 3, on("c", 2)),
+		changeAt(2, 4, on("out", 2)), changeAt(2, 6, erase("a", 7)))
+	q.View.Label = ""
+	checkRows(t, pullPage(t, d, q), changeAt(2, 2, erase("b", 2)), changeAt(2, 3, on("c", 2)),
+		changeAt(2, 4, on("out", 2)), changeAt(2, 7, erase("a", 8)))
+}
+
+func wireCursor(t *testing.T, prefix string, payload any) string {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	checkError(t, err, nil)
+	return prefix + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func cursorRoom(t *testing.T) (*desk.Desk, desk.Query) {
+	t.Helper()
+	d := desk.New()
+	postBatch(t, d, batch("initial", put("x", 1, "wall", "print")))
+	postBatch(t, d, batch("set", put("z", 1, "wall", "print"), put("x", 2, "wall", "print"),
+		put("a", 1, "wall", "print"), erase("x", 3), put("b", 1, "wall", "print")))
+	postBatch(t, d, batch("end", put("k", 1, "wall", "print")))
+	return d, desk.Query{View: desk.View{Room: market, Album: "wall", Label: "print"}, Base: 1, Limit: 2}
+}
+
+func TestBothCursorsKeepOriginalRange(t *testing.T) {
+	for _, format := range []string{"p1.", "p2."} {
+		t.Run(format, func(t *testing.T) {
+			d, q := cursorRoom(t)
+			first := pullPage(t, d, q)
+			checkRows(t, first, changeAt(2, 1, put("z", 1, "wall", "print")), changeAt(2, 3, put("a", 1, "wall", "print")))
+			checkValue(t, first.End, uint64(3))
+			checkValue(t, first.Remaining, 3)
+			q.Cursor = first.Next
+			if format == "p1." {
+				q.Cursor = wireCursor(t, format, []string{market, "wall", "print", "1", "3", "2"})
+			}
+			postBatch(t, d, batch("future", erase("b", 2), put("late", 1, "wall", "print")))
+			checkError(t, d.Trim(market, 1), nil)
+			d = reopenRoom(t, d)
+			q.Limit = 1
+			second := pullPage(t, d, q)
+			checkValue(t, second.End, uint64(3))
+			checkRows(t, second, changeAt(2, 4, erase("x", 3)))
+			checkValue(t, second.Remaining, 2)
+			if !strings.HasPrefix(second.Next, "p2.") {
+				t.Fatalf("bad continuation %q", second.Next)
+			}
+			q.Cursor, q.Until, q.Limit = second.Next, 3, 100
+			last := pullPage(t, d, q)
+			checkRows(t, last, changeAt(2, 5, put("b", 1, "wall", "print")), changeAt(3, 1, put("k", 1, "wall", "print")))
+			checkValue(t, last.Next, "")
+			checkValue(t, last.Remaining, 0)
+			checkError(t, d.Trim(market, 2), nil)
+			_, err := d.Pull(q)
+			checkError(t, err, desk.ErrGap)
+		})
+	}
+}
+
+func TestCursorRequiresExactInteriorBoundary(t *testing.T) {
+	d, q := cursorRoom(t)
+	for _, at := range []desk.Mark{{Rev: 2, Pos: 2}, {Rev: 2, Pos: 6}, {Rev: 3, Pos: 1}} {
+		q.Cursor = wireCursor(t, "p2.", map[string]any{"View": q.View, "Base": 1, "End": 3, "After": at})
+		_, err := d.Pull(q)
+		if !errors.Is(err, desk.ErrCursor) {
+			t.Errorf("invalid mark %+v: got %v, want ErrCursor", at, err)
+		}
+	}
+	for _, count := range []string{"0", "01", "5", "6"} {
+		q.Cursor = wireCursor(t, "p1.", []string{market, "wall", "print", "1", "3", count})
+		_, err := d.Pull(q)
+		checkError(t, err, desk.ErrCursor)
+	}
+	q.Cursor = ""
+	q.Cursor = pullPage(t, d, q).Next
+	for _, change := range []func(*desk.Query){
+		func(q *desk.Query) { q.View.Room = "other" },
+		func(q *desk.Query) { q.View.Album = "" },
+		func(q *desk.Query) { q.View.Label = "" },
+		func(q *desk.Query) { q.Base = 0 },
+		func(q *desk.Query) { q.Until = 2 },
+	} {
+		wrong := q
+		change(&wrong)
+		_, err := d.Pull(wrong)
+		checkError(t, err, desk.ErrCursor)
+	}
+}
+
+func TestFullManifestKeepsMarksAcrossTrim(t *testing.T) {
+	d := desk.New()
+	view := desk.View{Room: market}
+	z, b := put("z", 1, "back"), put("b", 1, "front")
+	a, lead := put("a", 2, "front"), put("lead", 1, "front")
+	lead.Card.Rank = -1
+	postBatch(t, d, batch("one", z, put("a", 1, "back"), b))
+	postBatch(t, d, batch("two", lead, a))
+	q := desk.Query{View: view, Limit: 1}
+	first := pullPage(t, d, q)
+	checkRows(t, first, changeAt(1, 1, z))
+	checkValue(t, first.Remaining, 3)
+	checkError(t, d.Trim(market, 2), nil)
+	postBatch(t, d, batch("later", erase("b", 2), put("z", 2, "other")))
+	d = reopenRoom(t, d)
+	s, err := d.Preview(view, 2)
+	checkError(t, err, nil)
+	checkSheet(t, s, desk.Sheet{View: view, Rev: 2, Cards: []desk.Card{z.Card, lead.Card, a.Card, b.Card},
+		Sections: []desk.Section{{Album: "back", First: "z", Count: 1}, {Album: "front", First: "lead", Count: 3}}})
+	legacy := wireCursor(t, "p1.", []string{market, "", "", "0", "2", "1"})
+	for _, cursor := range []string{first.Next, legacy} {
+		q.Cursor, q.Limit = cursor, 10
+		p := pullPage(t, d, q)
+		checkValue(t, p.End, uint64(2))
+		checkRows(t, p, changeAt(1, 3, b), changeAt(2, 1, lead), changeAt(2, 2, a))
+	}
+	checkError(t, d.Trim(market, 3), nil)
+	for _, cursor := range []string{first.Next, legacy} {
+		q.Cursor = cursor
+		_, err := d.Pull(q)
+		checkError(t, err, desk.ErrGap)
+	}
+}

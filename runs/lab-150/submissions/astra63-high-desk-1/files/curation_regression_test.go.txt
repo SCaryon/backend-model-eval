@@ -1,0 +1,167 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"slices"
+	"testing"
+)
+
+const market = "market"
+
+func checkError(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("error = %v, want %v", got, want)
+	}
+}
+
+func put(key string, gen uint64, album string, labels ...string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Labels: labels}}
+}
+
+func drop(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+
+func importBatch(ticket string, edits ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: market, Device: "press", Ticket: ticket, Edits: edits}
+}
+
+func postBatch(t *testing.T, d *desk.Desk, b desk.Batch) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(b)
+	checkError(t, err, nil)
+	return r
+}
+
+func checkStatus(t *testing.T, d *desk.Desk, want desk.Info) {
+	t.Helper()
+	got, err := d.Status(market)
+	checkError(t, err, nil)
+	if got != want {
+		t.Fatalf("status = %+v, want %+v", got, want)
+	}
+}
+
+func reopenMarket(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	data, err := d.Save(market)
+	checkError(t, err, nil)
+	next, err := desk.Load(market, data)
+	checkError(t, err, nil)
+	return next
+}
+
+func TestGenerationWithinAtomicBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second desk.Edit
+	}{
+		{"retouch", drop("lake", 6), put("lake", 4, "wall")},
+		{"same generation", put("lake", 5, "other"), drop("lake", 5)},
+		{"new key", put("fog", 8, "wall"), put("fog", 7, "other")},
+		{"repeated erase", drop("fog", 9), drop("fog", 9)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := desk.New()
+			postBatch(t, d, importBatch("original", put("lake", 2, "wall")))
+			b := importBatch("repair", put("hill", 3, "wall"), tc.first, drop("path", 7), tc.second)
+			_, err := d.Post(b)
+			checkError(t, err, desk.ErrStale)
+			checkStatus(t, d, desk.Info{Head: 1, Keys: 1, Live: 1, Albums: 1, Receipts: 1, Retained: 1})
+			retry := importBatch("repair", put("hill", 3, "wall"), drop("lake", 3))
+			if got := postBatch(t, d, retry); got != (desk.Receipt{Rev: 2, Live: 1, Added: 1, Removed: 1}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestReceiptIdentityAndEditOrder(t *testing.T) {
+	d := desk.New()
+	b := importBatch("file:7", put("x", 1, "one"), put("x", 3, "two"), drop("x", 4),
+		drop("x", 6), put("x", 8, "three", "z", "a", "z"))
+	want := desk.Receipt{Rev: 1, Added: 2, Changed: 1, Removed: 1, Live: 1}
+	if got := postBatch(t, d, b); got != want {
+		t.Fatal(got)
+	}
+	b.Edits[4].Card.Labels[0] = "edited"
+	b.Edits[1].Card.Title = "edited"
+	view := desk.View{Room: market}
+	s, err := d.Preview(view, 1)
+	checkError(t, err, nil)
+	if len(s.Cards) != 1 || !s.Cards[0].Equal(put("x", 8, "three", "a", "z").Card) {
+		t.Fatal(s)
+	}
+	s.Cards[0].Labels[0] = "mutated"
+	other := importBatch("file:7", put("y", 1, "three"))
+	other.Device = "light/2"
+	if r := postBatch(t, d, other); r.Rev != 2 || r.Live != 2 {
+		t.Fatal(r)
+	}
+	other.Room, other.Device = "east", "press"
+	if r := postBatch(t, d, other); r.Rev != 1 || r.Live != 1 {
+		t.Fatal(r)
+	}
+	checkError(t, d.Trim(market, 1), nil)
+	d = reopenMarket(t, d)
+	checkStatus(t, d, desk.Info{Head: 2, Floor: 1, Retained: 1, Keys: 2, Albums: 1, Live: 2, Receipts: 2})
+	empty, err := d.Status("east")
+	checkError(t, err, nil)
+	if empty != (desk.Info{}) {
+		t.Fatal(empty)
+	}
+	s, err = d.Preview(view, 1)
+	checkError(t, err, nil)
+	if len(s.Cards) != 1 || !slices.Equal(s.Cards[0].Labels, []string{"a", "z"}) {
+		t.Fatal(s)
+	}
+	b.Edits[0].Card.Labels = []string{}
+	b.Edits[1].Card.Title = ""
+	b.Edits[4].Card.Labels = []string{"a", "z"}
+	if got := postBatch(t, d, b); got != want {
+		t.Fatalf("replayed receipt = %+v, want %+v", got, want)
+	}
+	b.Edits[0], b.Edits[1] = b.Edits[1], b.Edits[0]
+	_, err = d.Post(b)
+	checkError(t, err, desk.ErrReused)
+	b.Edits[2].Card.Title = "invalid erase"
+	_, err = d.Post(b)
+	checkError(t, err, desk.ErrInput)
+}
+
+func TestTrimPreservesRemovedKeysAcrossMigration(t *testing.T) {
+	const legacy = `{"Format":"atelier/1","Room":"market","Cut":2,"Batches":[
+		{"Room":"market","Device":"press","Ticket":"1","Edits":[
+			{"Card":{"Key":"lake","Gen":2,"Album":"wall"}},
+			{"Card":{"Key":"fog","Gen":1,"Album":"wall"}}]},
+		{"Room":"market","Device":"press","Ticket":"2","Edits":[
+			{"Erase":true,"Card":{"Key":"lake","Gen":6}},
+			{"Erase":true,"Card":{"Key":"absent","Gen":9}}]},
+		{"Room":"market","Device":"press","Ticket":"3","Edits":[
+			{"Card":{"Key":"path","Gen":1,"Album":"gate"}}]}]}`
+	d, err := desk.Open([]byte(legacy))
+	checkError(t, err, nil)
+	checkError(t, d.Trim(market, 2), nil)
+	checkError(t, d.Trim(market, 1), desk.ErrGap)
+	d = reopenMarket(t, d)
+	checkStatus(t, d, desk.Info{Head: 3, Floor: 2, Retained: 1, Keys: 4, Albums: 2, Live: 2, Receipts: 3})
+	checkRows(t, fetch(t, d, desk.Query{View: desk.View{Room: market}, Until: 2, Limit: 10}),
+		change(1, 2, put("fog", 1, "wall")))
+	if r := postBatch(t, d, importBatch("2", drop("lake", 6), drop("absent", 9))); r != (desk.Receipt{Rev: 2, Live: 1, Removed: 1}) {
+		t.Fatal(r)
+	}
+	for _, edit := range []desk.Edit{put("lake", 5, "other"), drop("lake", 6), put("absent", 9, "wall")} {
+		_, err := d.Post(importBatch("4", edit))
+		checkError(t, err, desk.ErrStale)
+	}
+	if r := postBatch(t, d, importBatch("4", put("lake", 7, "other"), drop("absent", 10))); r != (desk.Receipt{Rev: 4, Added: 1, Live: 3}) {
+		t.Fatal(r)
+	}
+	checkError(t, d.Trim(market, 4), nil)
+	d = reopenMarket(t, d)
+	_, err = d.Post(importBatch("5", put("absent", 10, "wall")))
+	checkError(t, err, desk.ErrStale)
+	checkStatus(t, d, desk.Info{Head: 4, Floor: 4, Keys: 4, Live: 3, Albums: 3, Receipts: 4})
+}
