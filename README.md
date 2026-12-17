@@ -1,5 +1,26 @@
 # 后端模型评测
 
+## v1.5.0 · 离线交付台与旧题复测 · 2026 年 12 月 17 日
+
+**[查看完整报告](reports/lab-150/README.md)**　[离线交互版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/dashboard-v1.5.0.html)　[PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/benchmark-v1.5.0.pdf)　[完整包与九张表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.5.0)　[试跑协议](lab/protocol.md)
+
+**跨模块排障，四档都交付了。** 新工单共 12 份独立提交，12 份同时通过主交付和竞态验收。修正参考实现后，12 份新增测试都检出了原六种回退。旧题另有 24/24 份原提交通过扩展验收。 本轮使用本地合成项目，模型实际开发。每档三次独立作答，未扩到其他档位。
+
+| 模型档位 | 交付与竞态 | 原六项复核 | 开发中位用时 | 追加格式两项均通过 | 相邻回退检出（探索） |
+| --- | --- | --- | --- | --- | --- |
+| GPT-6.3 Astra Low | 3/3 | 18/18 | 130.1 秒 | 1/3 | 33/36 |
+| GPT-6.3 Astra High | 3/3 | 18/18 | 390.4 秒 | 2/3 | 36/36 |
+| Gemini 4 Neon Low | 3/3 | 18/18 | 161.3 秒 | 0/3 | 11/36 |
+| Gemini 4 Neon High | 3/3 | 18/18 | 450.2 秒 | 0/3 | 21/36 |
+
+在三次都通过交付和竞态的档位里，GPT-6.3 Astra Low 开发中位用时最短，为 130.1 秒。这次升档没有增加完整交付的份数。High 的开发中位用时为同系列 Low 的 2.79 至 3.00 倍。 [查看同系列对照](reports/lab-150/effort.csv)
+
+真正拉开差距的是测试能发现多少相邻故障。每档另有 36 项事后诊断，Astra 从 Low 的 33 项升到 High 的 36 项，Neon 从 11 项升到 21 项。两组升档都增加了测试行数和开发用时。 [查看追加诊断](reports/lab-150/neighbors.csv)
+
+**参考实现纠错。** 参考实现漏判了两类损坏的续页记录。Astra Low 第 2 份测试指出了问题。首轮 66 项检出、6 项无法判定。修正参考并重测全部提交后，原六种回退合计 72/72。主交付成绩保留。 [复核方法](lab/extra/README.md) · [两类格式记录](reports/lab-150/cursors.csv)
+
+[起始项目](lab/desk)的 32 个 Go 文件共 3,260 行，含 206 行历史测试。可修改的实现有 1,885 行。旧题使用原来的 24 份提交，扩展读取历史、并发和连续切换订阅，原成绩保留。[旧题复测记录](reports/lab-150/extension.csv) · [六个现场样例](runs/lab-150/examples.json) · [离线核对](lab/README.md)
+
 ## v1.4.0 · 接手已有项目，定位并修复故障 · 2026 年 12 月 17 日
 
 **[看报告和 24 份提交](reports/repair-140/README.md)**　[交互报告](https://github.com/SCaryon/backend-model-eval/releases/download/v1.4.0/dashboard-v1.4.0.html)　[七页 PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.4.0/benchmark-v1.4.0.pdf)　[完整 ZIP 与数据表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.4.0)　[Issue #3 逐项复核](repair/review.md)
