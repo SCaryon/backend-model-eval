@@ -1,0 +1,311 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+)
+
+const undoRoom = "gallery"
+
+func undoBatch(ticket string, edits ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: undoRoom, Device: "press", Ticket: ticket, Edits: edits}
+}
+
+func exhibit(key string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: "wall", Title: key}}
+}
+
+func withdraw(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+
+func reversal(ticket string, b desk.Batch) desk.UndoRequest {
+	return desk.UndoRequest{Room: b.Room, Device: "editor", Ticket: ticket, TargetDevice: b.Device, TargetTicket: b.Ticket}
+}
+
+func checkWrite[T any](t *testing.T, write func(T) (desk.Receipt, error), req T, want desk.Receipt) {
+	t.Helper()
+	got, err := write(req)
+	if err != nil || got != want {
+		t.Fatalf("write %+v got %+v, %v, want %+v", req, got, err, want)
+	}
+}
+
+func rejectWrite[T any](t *testing.T, write func(T) (desk.Receipt, error), req T, want error) {
+	t.Helper()
+	if _, err := write(req); !errors.Is(err, want) {
+		t.Fatalf("write %+v got %v, want %v", req, err, want)
+	}
+}
+
+func undoInfo(t *testing.T, d *desk.Desk, want desk.Info) {
+	t.Helper()
+	if got, err := d.Status(undoRoom); err != nil || got != want {
+		t.Fatalf("status %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func undoSheet(t *testing.T, d *desk.Desk, rev uint64, cards ...desk.Card) {
+	t.Helper()
+	s, err := d.Preview(desk.View{Room: undoRoom}, rev)
+	if err != nil || s.Rev != rev || !slices.EqualFunc(s.Cards, cards, desk.Card.Equal) {
+		t.Fatalf("preview %d got %+v, %v, want %+v", rev, s, err, cards)
+	}
+}
+
+func undoPage(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatalf("pull %+v failed %v", q, err)
+	}
+	return p
+}
+
+func TestUndoFirstTouchAndDelivery(t *testing.T) {
+	d := desk.New()
+	view := desk.View{Room: undoRoom}
+	morning := desk.Card{Key: "pine", Album: "garden", Title: "晨", Gen: 2, Rank: -9, Labels: []string{"ink", "red"}}
+	gone, same := exhibit("gone", 4), exhibit("same", 1)
+	initial := undoBatch("start", desk.Edit{Card: morning.Clone()}, gone, withdraw("return", 3), same)
+	checkWrite(t, d.Post, initial, desk.Receipt{Rev: 1, Added: 3, Live: 3})
+	night := exhibit("pine", 19)
+	night.Card.Title = "夜"
+	night.Card.Labels = []string{"blue", "art", "blue"}
+	b := undoBatch("B", exhibit("pine", 8), exhibit("orchid", 5), withdraw("ghost", 6),
+		exhibit("return", 5), withdraw("gone", 8), withdraw("pine", 12), night, exhibit("same", 17))
+	checkWrite(t, d.PostReversible, b, desk.Receipt{Rev: 2, Added: 3, Changed: 2, Removed: 2, Live: 4})
+	initial.Edits[0].Card.Labels[0] = "mutated"
+	b.Edits[6].Card.Labels[0] = "mutated"
+	b.Edits[0] = withdraw("other", 3)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := desk.Query{View: view, Limit: 1}
+	first := undoPage(t, d, q)
+	if first.Next == "" || first.End != 2 || first.Remaining != 3 {
+		t.Fatal(first)
+	}
+	if err := dock.Take(first); err != nil {
+		t.Fatal(err)
+	}
+	checkWrite(t, d.Undo, reversal("U", b), desk.Receipt{Rev: 3, Added: 1, Changed: 2, Removed: 2, Live: 3})
+	undoInfo(t, d, desk.Info{Head: 3, Keys: 6, Albums: 2, Live: 3, Receipts: 3, Retained: 3})
+
+	night.Card.Labels = []string{"art", "blue"}
+	undoSheet(t, d, 1, morning, gone.Card, same.Card)
+	undoSheet(t, d, 2, exhibit("orchid", 5).Card, night.Card, exhibit("return", 5).Card, exhibit("same", 17).Card)
+	morning.Gen = 20
+	gone.Card.Gen = 9
+	same.Card.Gen = 18
+	undoSheet(t, d, 3, morning, gone.Card, same.Card)
+
+	// The in-flight full transfer still ends at revision 2.
+	q.Cursor, q.Limit = first.Next, 10
+	last := undoPage(t, d, q)
+	if last.End != 2 || last.Next != "" || len(last.Rows) != 3 {
+		t.Fatal(last)
+	}
+	if err := dock.Take(last); err != nil {
+		t.Fatal(err)
+	}
+
+	// The invisible removal at position 3 still consumes a mark.
+	want := []desk.Change{
+		{At: desk.Mark{Rev: 3, Pos: 1}, Card: morning},
+		{At: desk.Mark{Rev: 3, Pos: 2}, Erase: true, Card: withdraw("orchid", 6).Card},
+		{At: desk.Mark{Rev: 3, Pos: 4}, Erase: true, Card: withdraw("return", 6).Card},
+		{At: desk.Mark{Rev: 3, Pos: 5}, Card: gone.Card},
+		{At: desk.Mark{Rev: 3, Pos: 6}, Card: same.Card},
+	}
+	for i, row := range want {
+		q, err := dock.Request(1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := undoPage(t, d, q)
+		if p.Base != 2 || p.End != 3 || p.Start != q.Cursor || p.Remaining != len(want)-1-i ||
+			(p.Next == "") != (p.Remaining == 0) || len(p.Rows) != 1 || p.Rows[0].At != row.At ||
+			p.Rows[0].Erase != row.Erase || !p.Rows[0].Card.Equal(row.Card) {
+			t.Fatalf("page %+v, want row %+v", p, row)
+		}
+		if err := dock.Take(p); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			p.Rows[0].Card.Labels[0] = "edited"
+		}
+		if p.Remaining != 0 && dock.Display().Rev != 2 {
+			t.Fatal("partial undo displayed")
+		}
+	}
+	if s := dock.Display(); s.Rev != 3 || !slices.EqualFunc(s.Cards, []desk.Card{morning, gone.Card, same.Card}, desk.Card.Equal) {
+		t.Fatal(s)
+	}
+	for _, tc := range []struct {
+		view desk.View
+		row  desk.Change
+	}{
+		{desk.View{Room: undoRoom, Album: "garden", Label: "ink"}, want[0]},
+		{desk.View{Room: undoRoom, Album: "wall", Label: "blue"}, desk.Change{At: want[0].At, Erase: true, Card: withdraw("pine", 20).Card}},
+	} {
+		p := undoPage(t, d, desk.Query{View: tc.view, Base: 2, Limit: 10})
+		if len(p.Rows) != 1 || p.Rows[0].At != tc.row.At || p.Rows[0].Erase != tc.row.Erase || !p.Rows[0].Card.Equal(tc.row.Card) {
+			t.Fatalf("filtered page %+v, want %+v", p, tc.row)
+		}
+	}
+	for _, key := range []string{"ghost", "orchid", "return"} {
+		gen := uint64(6)
+		if key == "ghost" {
+			gen = 7
+		}
+		rejectWrite(t, d.Post, undoBatch("retry", exhibit(key, gen)), desk.ErrStale)
+	}
+	checkWrite(t, d.Post, undoBatch("retry", exhibit("ghost", 8), exhibit("orchid", 7), exhibit("return", 7)),
+		desk.Receipt{Rev: 4, Added: 3, Live: 6})
+}
+
+func TestUndoConflictIsAtomic(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		first, later desk.Edit
+	}{
+		{"same content", exhibit("orchid", 1), exhibit("orchid", 2)},
+		{"repeated erase", withdraw("orchid", 1), withdraw("orchid", 3)},
+		{"erase after add", exhibit("orchid", 1), withdraw("orchid", 2)},
+		{"relist", withdraw("orchid", 1), exhibit("orchid", 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := desk.New()
+			b := undoBatch("B", exhibit("pine", 1), tc.first)
+			live := 1
+			if !tc.first.Erase {
+				live++
+			}
+			checkWrite(t, d.PostReversible, b, desk.Receipt{Rev: 1, Live: live, Added: live})
+			later := undoBatch("C", tc.later)
+			if _, err := d.PostReversible(later); err != nil {
+				t.Fatal(err)
+			}
+			u := reversal("retry", b)
+			rejectWrite(t, d.Undo, u, desk.ErrStale)
+			if _, err := d.Undo(reversal("retry", later)); err != nil {
+				t.Fatal(err)
+			}
+			// Undoing the conflicting write cannot make the first target eligible.
+			d = reopenUndo(t, d, 3, true)
+			rejectWrite(t, d.Undo, u, desk.ErrReused)
+			u.Ticket = "new"
+			rejectWrite(t, d.Undo, u, desk.ErrStale)
+			undoInfo(t, d, desk.Info{Head: 3, Floor: 3, Live: live, Keys: 2, Albums: 1, Receipts: 3})
+			cards := []desk.Card{exhibit("pine", 1).Card}
+			if !tc.first.Erase {
+				cards = append([]desk.Card{exhibit("orchid", tc.later.Card.Gen+1).Card}, cards...)
+			}
+			undoSheet(t, d, 3, cards...)
+			checkWrite(t, d.Post, undoBatch("next", exhibit("pine", 2)), desk.Receipt{Rev: 4, Changed: 1, Live: live})
+		})
+	}
+}
+
+func TestUndoGenerationLimit(t *testing.T) {
+	d := desk.New()
+	b := undoBatch("limit", exhibit("pine", 10), withdraw("orchid", math.MaxUint64))
+	checkWrite(t, d.PostReversible, b, desk.Receipt{Rev: 1, Live: 1, Added: 1})
+	rejectWrite(t, d.Undo, reversal("U", b), desk.ErrStale)
+	undoInfo(t, d, desk.Info{Head: 1, Live: 1, Keys: 2, Albums: 1, Receipts: 1, Retained: 1})
+	undoSheet(t, d, 1, exhibit("pine", 10).Card)
+	next := undoBatch("next", exhibit("pine", 11), exhibit("other", math.MaxUint64-1))
+	checkWrite(t, d.PostReversible, next, desk.Receipt{Rev: 2, Changed: 1, Added: 1, Live: 2})
+	checkWrite(t, d.Undo, reversal("U", next), desk.Receipt{Rev: 3, Changed: 1, Removed: 1, Live: 1})
+	rejectWrite(t, d.Post, undoBatch("again", exhibit("other", math.MaxUint64)), desk.ErrStale)
+}
+
+func TestUndoAfterOrdinaryEdit(t *testing.T) {
+	d := desk.New()
+	checkWrite(t, d.Post, undoBatch("start", exhibit("pine", 1)), desk.Receipt{Rev: 1, Added: 1, Live: 1})
+	b := undoBatch("B", exhibit("pine", 2), exhibit("orchid", 1))
+	br := desk.Receipt{Rev: 2, Added: 1, Changed: 1, Live: 2}
+	checkWrite(t, d.PostReversible, b, br)
+	edited := exhibit("orchid", 9)
+	edited.Card.Title = "new"
+	checkWrite(t, d.Post, undoBatch("C", edited), desk.Receipt{Rev: 3, Changed: 1, Live: 2})
+	u := reversal("retry", b)
+	rejectWrite(t, d.Undo, u, desk.ErrStale)
+	checkWrite(t, d.PostReversible, b, br)
+	undoInfo(t, d, desk.Info{Head: 3, Keys: 2, Albums: 1, Live: 2, Receipts: 3, Retained: 3})
+	undoSheet(t, d, 3, edited.Card, exhibit("pine", 2).Card)
+	undoSheet(t, d, 2, exhibit("orchid", 1).Card, exhibit("pine", 2).Card)
+	retry := undoBatch(u.Ticket, exhibit("pine", 3))
+	retry.Device = u.Device
+	checkWrite(t, d.PostReversible, retry, desk.Receipt{Rev: 4, Changed: 1, Live: 2})
+}
+
+func TestUndoInvisibleErasure(t *testing.T) {
+	d := desk.New()
+	b := undoBatch("erase", withdraw("absent", 1), withdraw("absent", 8))
+	checkWrite(t, d.PostReversible, b, desk.Receipt{Rev: 1})
+	d = reopenUndo(t, d, 1, false)
+	u := reversal("U", b)
+	checkWrite(t, d.Undo, u, desk.Receipt{Rev: 2})
+	d = reopenUndo(t, d, 2, true)
+	undoInfo(t, d, desk.Info{Head: 2, Floor: 2, Keys: 1, Receipts: 2})
+	checkWrite(t, d.Undo, u, desk.Receipt{Rev: 2})
+	rejectWrite(t, d.Undo, reversal("again", b), desk.ErrStale)
+	rejectWrite(t, d.Post, undoBatch("new", exhibit("absent", 9)), desk.ErrStale)
+	checkWrite(t, d.Post, undoBatch("new", exhibit("absent", 10)), desk.Receipt{Rev: 3, Added: 1, Live: 1})
+}
+
+func TestUndoConcurrentTickets(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		d := desk.New()
+		b := undoBatch("one", exhibit("pine", 1), exhibit("orchid", 1))
+		checkWrite(t, d.PostReversible, b, desk.Receipt{Rev: 1, Added: 2, Live: 2})
+		const callers = 16
+		type result struct {
+			receipt desk.Receipt
+			err     error
+		}
+		results := make(chan result, callers)
+		start := make(chan struct{})
+		for i := range callers {
+			u := reversal("same", b)
+			if !shared {
+				u.Ticket = strconv.Itoa(i)
+			}
+			go func() {
+				<-start
+				r, err := d.Undo(u)
+				results <- result{r, err}
+			}()
+		}
+		close(start)
+		timeout := time.After(3 * time.Second)
+		success := 0
+		for range callers {
+			select {
+			case got := <-results:
+				if !shared && errors.Is(got.err, desk.ErrStale) {
+					continue
+				}
+				if got.err != nil || got.receipt != (desk.Receipt{Rev: 2, Removed: 2}) {
+					t.Fatalf("shared %t got %+v", shared, got)
+				}
+				success++
+			case <-timeout:
+				t.Fatal("undo callers did not finish")
+			}
+		}
+		if shared && success != callers || !shared && success != 1 {
+			t.Fatalf("shared %t got %d successes", shared, success)
+		}
+		undoInfo(t, d, desk.Info{Head: 2, Keys: 2, Retained: 2, Receipts: 2})
+	}
+}

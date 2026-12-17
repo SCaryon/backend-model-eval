@@ -1,0 +1,243 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func undoCard(key, title string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Album: "garden", Gen: gen, Title: title}}
+}
+
+func undoBatch(ticket string, edits ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: "gallery", Device: "press", Ticket: ticket, Edits: edits}
+}
+
+func undoRequest(ticket, target string) desk.UndoRequest {
+	return desk.UndoRequest{Room: "gallery", Device: "operator", Ticket: ticket, TargetDevice: "press", TargetTicket: target}
+}
+
+func reopenGallery(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	blob, err := d.Save("gallery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := desk.Load("gallery", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opened
+}
+
+func TestUndoAfterShift(t *testing.T) {
+	d := desk.New()
+	pine := undoCard("pine", "晨", 5)
+	pine.Card.Labels = []string{"a", "b"}
+	if _, err := d.Post(undoBatch("start", pine)); err != nil {
+		t.Fatal(err)
+	}
+	b := undoBatch("edit", undoCard("pine", "夜", 8), undoCard("orchid", "兰", 3), undoCard("pine", "晚", 12))
+	b.Edits[0].Card.Labels = []string{"b", "a", "a"}
+	original, err := d.PostReversible(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pine.Card.Labels[0] = "modified"
+	if _, err = d.Post(undoBatch("later", undoCard("bamboo", "竹", 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Trim("gallery", 3); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenGallery(t, d)
+	b.Edits[0].Card.Labels = []string{"a", "b"}
+	if got, err := d.PostReversible(b); err != nil || got != original {
+		t.Fatal(got, err)
+	}
+	if _, err := d.Post(b); !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+	u := undoRequest("undo", "edit")
+	want := desk.Receipt{Rev: 4, Live: 2, Changed: 1, Removed: 1}
+	if got, err := d.Undo(u); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	view := desk.View{Room: "gallery"}
+	delta, err := d.Pull(desk.Query{View: view, Base: 3, Limit: 10})
+	pine.Card.Gen = 13
+	pine.Card.Labels = []string{"a", "b"}
+	rows := []desk.Change{{At: desk.Mark{Rev: 4, Pos: 1}, Card: pine.Card}, {At: desk.Mark{Rev: 4, Pos: 2}, Erase: true, Card: desk.Card{Key: "orchid", Gen: 4}}}
+	if err != nil || !reflect.DeepEqual(delta.Rows, rows) {
+		t.Fatal(delta, err)
+	}
+	sheet, err := d.Preview(view, 0)
+	if err != nil || len(sheet.Cards) != 2 || sheet.Cards[0].Key != "bamboo" || !reflect.DeepEqual(sheet.Cards[1], pine.Card) {
+		t.Fatal(sheet, err)
+	}
+	if _, err := d.Preview(view, 2); !errors.Is(err, desk.ErrGap) {
+		t.Fatal(err)
+	}
+	if _, err = d.Post(undoBatch("more", undoCard("mum", "菊", 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Trim("gallery", 4); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenGallery(t, d)
+	if got, err := d.Undo(u); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	u.TargetTicket = "missing"
+	if _, err = d.Undo(u); !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		device, target string
+		err            error
+	}{{"press", "edit", desk.ErrStale}, {"press", "start", desk.ErrGap}, {"operator", "undo", desk.ErrGap}, {"press", "missing", desk.ErrGap}} {
+		req := undoRequest("fresh", tc.target)
+		req.TargetDevice = tc.device
+		if _, err := d.Undo(req); !errors.Is(err, tc.err) {
+			t.Fatal(req, err)
+		}
+	}
+}
+
+func TestUndoConflictIsAtomic(t *testing.T) {
+	for _, mode := range []string{"rewrite", "undone rewrite", "overflow", "repeat erase"} {
+		t.Run(mode, func(t *testing.T) {
+			d := desk.New()
+			last := undoCard("last", "same", 1)
+			if mode == "overflow" {
+				last.Card.Gen = math.MaxUint64
+			}
+			if mode == "repeat erase" {
+				last = desk.Edit{Erase: true, Card: desk.Card{Key: "last", Gen: 1}}
+			}
+			if _, err := d.PostReversible(undoBatch("target", undoCard("first", "晨", 1), last)); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "overflow" {
+				last.Card.Gen++
+				if _, err := d.PostReversible(undoBatch("rewrite", last)); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "undone rewrite" {
+					if _, err := d.Undo(undoRequest("reverse", "rewrite")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before, err := d.Status("gallery")
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := undoRequest("free", "target")
+			if _, err := d.Undo(u); !errors.Is(err, desk.ErrStale) {
+				t.Fatal(err)
+			}
+			after, err := d.Status("gallery")
+			if err != nil || before != after {
+				t.Fatal(after, err)
+			}
+			next := undoBatch("free", undoCard("first", "new", 2))
+			next.Device = u.Device
+			if _, err := d.Post(next); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUndoTicketValidationAndConcurrency(t *testing.T) {
+	d := desk.New()
+	b := undoBatch("x/y", undoCard("k", "", 1))
+	if _, err := d.PostReversible(b); err != nil {
+		t.Fatal(err)
+	}
+	u := undoRequest("u", b.Ticket)
+	type result struct {
+		r   desk.Receipt
+		err error
+	}
+	results := make(chan result, 16)
+	for i := 0; i < cap(results); i++ {
+		go func() { r, err := d.Undo(u); results <- result{r, err} }()
+	}
+	deadline := time.After(3 * time.Second)
+	for i := 0; i < cap(results); i++ {
+		select {
+		case got := <-results:
+			if got.err != nil || got.r != (desk.Receipt{Rev: 2, Removed: 1}) {
+				t.Fatal(got)
+			}
+		case <-deadline:
+			t.Fatal("concurrent Undo did not finish")
+		}
+	}
+	for i := 0; i < 5; i++ {
+		invalid := u
+		fields := []*string{&invalid.Room, &invalid.Device, &invalid.Ticket, &invalid.TargetDevice, &invalid.TargetTicket}
+		*fields[i] = " "
+		if _, err := d.Undo(invalid); !errors.Is(err, desk.ErrInput) {
+			t.Fatal(invalid, err)
+		}
+	}
+	changed := u
+	changed.TargetDevice = "press/x"
+	changed.TargetTicket = "y"
+	if _, err := d.Undo(changed); !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+	cross := u
+	cross.Room = "other"
+	if _, err := d.Undo(cross); !errors.Is(err, desk.ErrGap) {
+		t.Fatal(err)
+	}
+	b.Device = u.Device
+	b.Ticket = u.Ticket
+	if _, err := d.PostReversible(b); !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+	if _, err := d.Post(b); !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+}
+
+func TestUndoRestoresRemovedAndLiveKeys(t *testing.T) {
+	d := desk.New()
+	erase := func(key string, gen uint64) desk.Edit {
+		return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+	}
+	if _, err := d.Post(undoBatch("base", erase("empty", 4), undoCard("live", "original", 7))); err != nil {
+		t.Fatal(err)
+	}
+	b := undoBatch("change", undoCard("empty", "temporary", 6), erase("live", 10), erase("empty", 8), erase("absent", 15))
+	target, err := d.PostReversible(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = reopenGallery(t, d)
+	got, err := d.Undo(undoRequest("undo", "change"))
+	if err != nil || got != (desk.Receipt{Rev: 3, Added: 1, Live: 1}) {
+		t.Fatal(got, err)
+	}
+	delta, err := d.Pull(desk.Query{View: desk.View{Room: "gallery"}, Base: 2, Limit: 3})
+	if err != nil || len(delta.Rows) != 1 || delta.Rows[0].At != (desk.Mark{Rev: 3, Pos: 2}) || !reflect.DeepEqual(delta.Rows[0].Card, undoCard("live", "original", 11).Card) {
+		t.Fatal(delta, err)
+	}
+	d = reopenGallery(t, d)
+	for _, e := range []desk.Edit{erase("empty", 9), erase("absent", 16)} {
+		if _, err := d.Post(undoBatch("retry", e)); !errors.Is(err, desk.ErrStale) {
+			t.Fatal(e, err)
+		}
+	}
+	if replay, err := d.PostReversible(b); err != nil || replay != target {
+		t.Fatal(replay, err)
+	}
+}

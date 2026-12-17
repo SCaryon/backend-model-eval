@@ -1,0 +1,311 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"math"
+	"testing"
+	"time"
+)
+
+func uBatch(ticket string, edits ...desk.Edit) desk.Batch {
+	return desk.Batch{Room: "hall", Device: "a:b", Ticket: ticket, Edits: edits}
+}
+func uRequest(ticket, target string) desk.UndoRequest {
+	return desk.UndoRequest{Room: "hall", Device: "staff", Ticket: ticket, TargetDevice: "a:b", TargetTicket: target}
+}
+func uCard(key string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: "old", Rank: -3, Title: "晨", Labels: []string{"z", "a", "z"}}}
+}
+func uErase(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+func uCheck(t *testing.T, want desk.Receipt) func(desk.Receipt, error) {
+	return func(got desk.Receipt, err error) {
+		t.Helper()
+		if err != nil || got != want {
+			t.Fatalf("receipt %+v, err %v, want %+v", got, err, want)
+		}
+	}
+}
+func uError(t *testing.T, want error) func(desk.Receipt, error) {
+	return func(_ desk.Receipt, err error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Fatalf("error %v, want %v", err, want)
+		}
+	}
+}
+func uOpen(t *testing.T, d *desk.Desk, cut uint64) *desk.Desk {
+	t.Helper()
+	if err := d.Trim("hall", cut); err != nil {
+		t.Fatal(err)
+	}
+	data, err := d.Save("hall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := desk.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func TestUndoAcrossHandoffs(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "hall"}
+	seed := uBatch("seed", uCard("pine", 1), uCard("rose", 4), uErase("empty", 7))
+	uCheck(t, desk.Receipt{Rev: 1, Added: 2, Live: 2})(d.Post(seed))
+	seed.Edits[0].Card.Labels[0] = "bad"
+	target := func() desk.Batch {
+		night := desk.Edit{Card: desk.Card{Key: "pine", Gen: 9, Title: "夜", Album: "new", Rank: 7}}
+		return uBatch("c", uErase("pine", 3), uCard("orchid", 2), uErase("empty", 10), uErase("rose", 5), night, uCard("orchid", 6))
+	}
+	b := target()
+	original := desk.Receipt{Rev: 2, Added: 2, Removed: 2, Changed: 1, Live: 2}
+	uCheck(t, original)(d.PostReversible(b))
+	b.Edits[1].Card.Labels[0] = "bad"
+	b.Edits[4].Card.Title = "bad"
+	other := uBatch("b:c", uCard("bamboo", 1))
+	other.Device = "a"
+	uCheck(t, desk.Receipt{Rev: 3, Added: 1, Live: 3})(d.Post(other))
+	d = uOpen(t, d, 3)
+	if _, err := d.Preview(v, 2); !errors.Is(err, desk.ErrGap) {
+		t.Fatal(err)
+	}
+	u := uRequest("undo", "c")
+	restored := desk.Receipt{Rev: 4, Added: 1, Changed: 1, Removed: 1, Live: 3}
+	uCheck(t, restored)(d.Undo(u))
+	info, err := d.Status("hall")
+	if err != nil || info != (desk.Info{Head: 4, Floor: 3, Keys: 5, Live: 3, Albums: 1, Retained: 1, Receipts: 4}) {
+		t.Fatal(info, err)
+	}
+	old, err := d.Preview(v, 3)
+	if err != nil || len(old.Cards) != 3 || !old.Cards[0].Equal(target().Edits[4].Card) {
+		t.Fatal(old, err)
+	}
+	pine := uCard("pine", 10).Card.Canonical()
+	rose := uCard("rose", 6).Card.Canonical()
+	want := []desk.Change{
+		{At: desk.Mark{Rev: 4, Pos: 1}, Card: pine},
+		{At: desk.Mark{Rev: 4, Pos: 2}, Erase: true, Card: desk.Card{Key: "orchid", Gen: 7}},
+		{At: desk.Mark{Rev: 4, Pos: 4}, Card: rose},
+	}
+	dock, err := desk.Connect(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := d.Pull(desk.Query{View: v, Until: 3, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dock.Take(initial); err != nil {
+		t.Fatal(err)
+	}
+	for i, w := range want {
+		q, err := dock.Request(1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := d.Pull(q)
+		if err != nil || p.End != 4 || p.Remaining != 2-i || len(p.Rows) != 1 || p.Rows[0].At != w.At || p.Rows[0].Erase != w.Erase || !p.Rows[0].Card.Equal(w.Card) {
+			t.Fatalf("page %d: %+v %v", i, p, err)
+		}
+		if err = dock.Take(p); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			p.Rows[0].Card.Labels[0] = "changed"
+			d = uOpen(t, d, 3)
+		}
+	}
+	sheet, err := d.Preview(v, 0)
+	if err != nil || len(sheet.Cards) != 3 || !sheet.Cards[0].Equal(uCard("bamboo", 1).Card.Canonical()) || !sheet.Cards[1].Equal(pine) || !sheet.Cards[2].Equal(rose) {
+		t.Fatal(sheet, err)
+	}
+	if diff, err := desk.Compare(dock.Display(), sheet); err != nil || diff.Have != 4 || len(diff.Details) != 0 {
+		t.Fatal(diff, err)
+	}
+	uError(t, desk.ErrStale)(d.Post(uBatch("next", uCard("empty", 11))))
+	uError(t, desk.ErrStale)(d.Post(uBatch("next", uCard("orchid", 7))))
+	uCheck(t, desk.Receipt{Rev: 5, Added: 1, Live: 4})(d.Post(uBatch("next", uCard("empty", 12))))
+	d = uOpen(t, d, 5)
+	uCheck(t, restored)(d.Undo(u))
+	replay := target()
+	replay.Edits[1].Card.Labels = []string{"a", "z"}
+	replay.Edits[4].Card.Labels = []string{}
+	uCheck(t, original)(d.PostReversible(replay))
+	uError(t, desk.ErrReused)(d.Post(replay))
+	replay.Edits[0], replay.Edits[1] = replay.Edits[1], replay.Edits[0]
+	uError(t, desk.ErrReused)(d.PostReversible(replay))
+	uError(t, desk.ErrStale)(d.Undo(uRequest("again", "c")))
+	u.TargetDevice, u.TargetTicket = "a", "b:c"
+	uError(t, desk.ErrReused)(d.Undo(u))
+}
+
+func TestUndoAtomicConflict(t *testing.T) {
+	for _, mode := range []string{"rewrite", "erase", "undone", "overflow"} {
+		t.Run(mode, func(t *testing.T) {
+			d := desk.New()
+			last := uCard("last", 1)
+			if mode == "erase" {
+				last = uErase("last", 1)
+			}
+			if mode == "overflow" {
+				last.Card.Gen = math.MaxUint64
+			}
+			count := 2
+			if last.Erase {
+				count--
+			}
+			b := uBatch("target", uCard("first", 1), last)
+			uCheck(t, desk.Receipt{Rev: 1, Added: count, Live: count})(d.PostReversible(b))
+			rev := uint64(1)
+			if mode != "overflow" {
+				last.Card.Gen = 2
+				uCheck(t, desk.Receipt{Rev: 2, Changed: count - 1, Live: count})(d.PostReversible(uBatch("later", last)))
+				rev++
+				if mode == "undone" {
+					uCheck(t, desk.Receipt{Rev: 3, Changed: 1, Live: 2})(d.Undo(uRequest("back", "later")))
+					rev++
+				}
+			}
+			d = uOpen(t, d, rev)
+			u := uRequest("retry", "target")
+			uError(t, desk.ErrStale)(d.Undo(u))
+			info, err := d.Status("hall")
+			if err != nil || info.Head != rev || info.Receipts != int(rev) || info.Live != count || info.Retained != 0 {
+				t.Fatal(info, err)
+			}
+			view, err := d.Preview(desk.View{Room: "hall"}, 0)
+			if err != nil || len(view.Cards) != count || !view.Cards[0].Equal(uCard("first", 1).Card.Canonical()) {
+				t.Fatal(view, err)
+			}
+			retry := uBatch(u.Ticket, uCard("first", 2))
+			retry.Device = u.Device
+			uCheck(t, desk.Receipt{Rev: rev + 1, Changed: 1, Live: count})(d.Post(retry))
+		})
+	}
+}
+
+func TestUndoTicketRules(t *testing.T) {
+	d := desk.New()
+	b := uBatch("p", uCard("x", 1))
+	uCheck(t, desk.Receipt{Rev: 1, Added: 1, Live: 1})(d.Post(b))
+	uError(t, desk.ErrReused)(d.PostReversible(b))
+	u := uRequest("u", "p")
+	uError(t, desk.ErrGap)(d.Undo(u))
+	u.TargetTicket = "r"
+	uError(t, desk.ErrGap)(d.Undo(u))
+	r := uBatch("r", uCard("x", 5))
+	uError(t, desk.ErrStale)(d.PostReversible(uBatch("r", uCard("y", 1), uCard("x", 1))))
+	uCheck(t, desk.Receipt{Rev: 2, Changed: 1, Live: 1})(d.PostReversible(r))
+	foreign := u
+	foreign.Room = "east"
+	uError(t, desk.ErrGap)(d.Undo(foreign))
+	occupied := u
+	occupied.Device = "a:b"
+	for _, ticket := range []string{"p", "r"} {
+		occupied.Ticket = ticket
+		uError(t, desk.ErrReused)(d.Undo(occupied))
+	}
+	uCheck(t, desk.Receipt{Rev: 3, Changed: 1, Live: 1})(d.Undo(u))
+	for i := 0; i < 5; i++ {
+		bad := u
+		fields := []*string{&bad.Room, &bad.Device, &bad.Ticket, &bad.TargetDevice, &bad.TargetTicket}
+		*fields[i] = " bad"
+		uError(t, desk.ErrInput)(d.Undo(bad))
+	}
+	for _, post := range []func(desk.Batch) (desk.Receipt, error){d.Post, d.PostReversible} {
+		attempt := uBatch("u", uCard("x", 6))
+		attempt.Device = u.Device
+		uError(t, desk.ErrReused)(post(attempt))
+		attempt.Edits[0].Card.Gen = 0
+		uError(t, desk.ErrInput)(post(attempt))
+	}
+	nested := uRequest("nested", "u")
+	nested.TargetDevice = u.Device
+	uError(t, desk.ErrGap)(d.Undo(nested))
+	p, err := d.Pull(desk.Query{View: desk.View{Room: "hall"}, Base: 2, Limit: 5})
+	if err != nil || len(p.Rows) != 1 || p.Rows[0].At != (desk.Mark{Rev: 3, Pos: 1}) || !p.Rows[0].Card.Equal(uCard("x", 6).Card.Canonical()) {
+		t.Fatal(p, err)
+	}
+}
+
+func TestUndoConcurrentRetry(t *testing.T) {
+	d := desk.New()
+	uCheck(t, desk.Receipt{Rev: 1, Added: 1, Live: 1})(d.PostReversible(uBatch("b", uCard("x", 1))))
+	type result struct {
+		r   desk.Receipt
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 16)
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			<-start
+			r, err := d.Undo(uRequest("u", "b"))
+			results <- result{r, err}
+		}()
+	}
+	close(start)
+	timeout := time.After(3 * time.Second)
+	for i := 0; i < cap(results); i++ {
+		select {
+		case got := <-results:
+			uCheck(t, desk.Receipt{Rev: 2, Removed: 1})(got.r, got.err)
+		case <-timeout:
+			t.Fatal("undo calls did not finish")
+		}
+	}
+	info, err := d.Status("hall")
+	if err != nil || info.Head != 2 || info.Receipts != 2 || info.Live != 0 {
+		t.Fatal(info, err)
+	}
+}
+
+// Keep the original ATLR fixture inline so this test needs no working files.
+func TestUndoLegacyTickets(t *testing.T) {
+	v2, err := base64.StdEncoding.DecodeString("QVRMUgIBAACpAgAARfo1K3siTmFtZSI6Im1hcmtldCIsIlBvb2wiOlsiIiwiZm9nIiwid2FsbCIsInByaW50IiwicHJlc3MiLCJmaWxlOjciLCJsaWdodC8yIiwiZmlsZTo5IiwibGFrZSIsImxhcmdlIiwiaGlsbCIsInBhdGgiXSwiQ3V0IjoxLCJTbmFwc2hvdCI6W3siYXQiOnsiUmV2IjoxLCJQb3MiOjF9LCJ2YWx1ZSI6eyJrIjoxLCJnIjoxLCJhIjoyLCJ0Ijoi5byA5biCIiwibCI6WzNdfX1dLCJPcGVyYXRpb25zIjpbeyJpIjp7InMiOjQsIm4iOjV9LCJkIjoiZjA3ODU5Yjg2NWQ4MTA3YjAzZmJkY2YxOWYzNGE2YjI3YmY4YjJjNGM5MTEyNTFiYmU2MjI1YWExMjAxNzU1NCIsImEiOjEsInMiOjF9LHsiaSI6eyJzIjo2LCJuIjo1fSwiZCI6IjVjNjVmN2U2ZTY3OTdmOWE3MTk3NGE4NTk3ODE5MWVhZWE4NDIxNzhkMjRmMmI1NGM4ZDJhZDYwYjNjOTdkMDciLCJhIjoyLCJzIjozfSx7ImkiOnsicyI6NCwibiI6N30sImQiOiI3NGI2NWY2ZGE2MWJmZTM1ZWNmYTIzZjdhMmMxZTg1MzY4N2ZlOWUyMzA5NDZhMzk2NGI5ODQ3OTEwYTZjOTI0IiwiYSI6MSwicyI6NH1dLCJUYWlsIjpbW3siayI6OCwiZyI6MiwiYSI6MiwidCI6IuaYoOWDjyIsImwiOls5LDNdfSx7ImsiOjEwLCJnIjoxLCJhIjoyLCJ0Ijoi6L+c5bGxIiwibCI6WzNdfV0sW3siayI6MTEsImciOjEsImEiOjIsInIiOi0xLCJ0Ijoi5YWl5Y+jIiwibCI6WzNdfV1dfQ==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := []byte(`{"Format":"atelier/1","Room":"market","Cut":1,"Batches":[{"Room":"market","Device":"press","Ticket":"file:7","Edits":[{"Card":{"Key":"fog","Album":"wall","Gen":1,"Title":"开市","Labels":["print"]}}]}]}`)
+	for _, data := range [][]byte{v1, v2} {
+		d, err := desk.Load("market", data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := desk.Batch{Room: "market", Device: "press", Ticket: "file:7", Edits: []desk.Edit{{Card: desk.Card{Key: "fog", Album: "wall", Gen: 1, Title: "开市", Labels: []string{"print"}}}}}
+		uCheck(t, desk.Receipt{Rev: 1, Added: 1, Live: 1})(d.Post(b))
+		uError(t, desk.ErrReused)(d.PostReversible(b))
+		uError(t, desk.ErrGap)(d.Undo(desk.UndoRequest{Room: "market", Device: "staff", Ticket: "u", TargetDevice: b.Device, TargetTicket: b.Ticket}))
+	}
+}
+
+func TestUndoRoomIsolation(t *testing.T) {
+	d := desk.New()
+	b := uBatch("r", uCard("x", 3))
+	uCheck(t, desk.Receipt{Rev: 1, Added: 1, Live: 1})(d.PostReversible(b))
+	b.Room = "east"
+	uCheck(t, desk.Receipt{Rev: 1, Added: 1, Live: 1})(d.PostReversible(b))
+	u := uRequest("same", "r")
+	u.Room = "east"
+	uCheck(t, desk.Receipt{Rev: 2, Removed: 1})(d.Undo(u))
+	data, err := d.Save("hall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Load("east", data); !errors.Is(err, desk.ErrImage) {
+		t.Fatal(err)
+	}
+	d, err = desk.Load("hall", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uError(t, desk.ErrGap)(d.Undo(u))
+	u.Room = "hall"
+	uCheck(t, desk.Receipt{Rev: 2, Removed: 1})(d.Undo(u))
+}
