@@ -1,0 +1,361 @@
+package main
+
+import (
+	"atelier/stream"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var root = context.Background()
+var failed = errors.New("render failed")
+
+type request struct{ Round, GuardMS, Keep, Producers int }
+type fact struct {
+	Key   string
+	Value any
+}
+type run struct {
+	request
+	evidence []fact
+}
+
+func (r *run) add(k string, v any) { r.evidence = append(r.evidence, fact{k, v}) }
+func (r *run) bound() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(root, time.Duration(r.GuardMS)*time.Millisecond)
+}
+func canceled() context.Context { c, stop := context.WithCancel(root); stop(); return c }
+func name(e error) string {
+	switch e {
+	case nil:
+		return "ok"
+	case stream.ErrClosed:
+		return "closed"
+	case stream.ErrStopped:
+		return "stopped"
+	case stream.ErrUnknown:
+		return "absent"
+	case context.Canceled:
+		return "canceled"
+	case context.DeadlineExceeded:
+		return "deadline"
+	case failed:
+		return "render"
+	default:
+		return "other"
+	}
+}
+func ready(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+func (r *run) await(f func(context.Context) error) string {
+	c, end := r.bound()
+	defer end()
+	return name(f(c))
+}
+func (r *run) send(b *stream.Board, tenant string, n int) (*stream.Receipt, string) {
+	c, end := r.bound()
+	defer end()
+	p, e := b.Send(c, "color", stream.Message{Tenant: tenant, ID: "folder", Text: fmt.Sprint(n)})
+	return p, name(e)
+}
+func (r *run) deliver(b *stream.Board, i int) string {
+	p, status := r.send(b, "new", i)
+	if p == nil {
+		return "send-" + status
+	}
+	return r.await(p.Wait)
+}
+func (r *run) collect(c chan struct{}, want int) int {
+	ctx, end := r.bound()
+	defer end()
+	for i := 0; i < want; i++ {
+		select {
+		case <-c:
+		case <-ctx.Done():
+			return i
+		}
+	}
+	return want
+}
+
+type generation struct {
+	label                    string
+	s                        *stream.Session
+	active, queue            []*stream.Receipt
+	start, interrupted, exit chan struct{}
+	finish                   func()
+}
+
+func (r *run) finish(g *generation) {
+	g.finish()
+	k := g.label
+	r.add(k+"stopped", r.await(g.s.Stop))
+	r.add(k+"closed", ready(g.s.Done()))
+	got := []string{}
+	for _, p := range g.active {
+		got = append(got, name(p.Wait(canceled())))
+	}
+	r.add(k+"receipts", got)
+	r.add(k+"final", g.s.Snapshot())
+	r.add(k+"again", name(g.s.Stop(canceled())))
+}
+func (r *run) generations() {
+	b := stream.New(8, 80)
+	var prior []*generation
+	for i := 0; i < 15; i++ {
+		k := fmt.Sprintf("generation.%02d.", i)
+		g := &generation{label: k, start: make(chan struct{}, 100), interrupted: make(chan struct{}, 100), exit: make(chan struct{})}
+		g.finish = sync.OnceFunc(func() { close(g.exit) })
+		defer g.finish()
+		s, err := b.Subscribe("color", func(ctx context.Context, m stream.Message) error {
+			g.start <- struct{}{}
+			select {
+			case <-ctx.Done():
+				g.interrupted <- struct{}{}
+				<-g.exit
+			case <-g.exit:
+			}
+			return failed
+		})
+		r.add(k+"open", name(err))
+		if s == nil {
+			return
+		}
+		g.s = s
+		prior = append(prior, g)
+		for j := 0; j < 8; j++ {
+			p, _ := r.send(b, fmt.Sprint(j), j)
+			if p == nil {
+				r.add(k+"write", j)
+				return
+			}
+			g.active = append(g.active, p)
+		}
+		count := r.collect(g.start, 8)
+		r.add(k+"started", count)
+		if count != 8 {
+			return
+		}
+		for j := 0; j < 80; j++ {
+			p, _ := r.send(b, fmt.Sprint((j+i)%8), j+8)
+			if p == nil {
+				r.add(k+"enqueue", j)
+				return
+			}
+			g.queue = append(g.queue, p)
+		}
+		r.add(k+"full", s.Snapshot())
+		if i == 0 {
+			ctx, end := context.WithTimeout(root, 20*time.Millisecond)
+			_, e := b.Send(ctx, "color", stream.Message{ID: "blocked", Tenant: "new"})
+			end()
+			r.add("generation.backlog", name(e))
+		}
+		r.add(k+"stop", name(s.Stop(canceled())))
+		seen := r.collect(g.interrupted, 8)
+		r.add(k+"cancel", seen)
+		if seen != 8 {
+			return
+		}
+		ctx, end := r.bound()
+		waiting := []string{}
+		for _, p := range g.queue {
+			status := name(p.Wait(ctx))
+			waiting = append(waiting, status)
+			if status == "deadline" {
+				break
+			}
+		}
+		end()
+		r.add(k+"queued", waiting)
+		r.add(k+"inflight", s.Snapshot())
+		r.add(k+"early", ready(s.Done()))
+		unfinished := 0
+		for _, p := range g.active {
+			if !ready(p.Done()) {
+				unfinished++
+			}
+		}
+		r.add(k+"still", unfinished)
+	}
+	live, e := b.Subscribe("color", func(context.Context, stream.Message) error { return nil })
+	r.add("live.open", name(e))
+	if live == nil {
+		return
+	}
+	r.add("live.first", r.deliver(b, 0))
+	// Different retirement order for each seed; leave one old call in progress.
+	for j := 0; j < 15; j++ {
+		i := (r.Round + j*7) % 15
+		if i == r.Keep {
+			continue
+		}
+		r.finish(prior[i])
+		r.add(prior[i].label+"next", r.deliver(b, j+1))
+	}
+	r.add("live.stats", live.Snapshot())
+	r.add("drain.begin", name(b.Close(canceled())))
+	ctx, end := r.bound()
+	select {
+	case <-live.Done():
+	case <-ctx.Done():
+	}
+	end()
+	r.add("drain.live", ready(live.Done()))
+	r.add("drain.old", ready(prior[r.Keep].s.Done()))
+	// The last handler is still held independently of all timers.
+	short, done := context.WithTimeout(root, 50*time.Millisecond)
+	r.add("drain.wait", name(b.Close(short)))
+	done()
+	r.finish(prior[r.Keep])
+	r.add("drain.complete", r.await(b.Close))
+	r.add("drain.again", name(b.Close(canceled())))
+}
+func (r *run) sequence() {
+	b := stream.New(8, 80)
+	var lock sync.Mutex
+	byUser := map[string][]string{}
+	busy := map[string]int{}
+	overlap, invalid := 0, 0
+	var s *stream.Session
+	start := make(chan struct{})
+	s, _ = b.Subscribe("color", func(ctx context.Context, m stream.Message) error {
+		<-start
+		lock.Lock()
+		busy[m.Tenant]++
+		if busy[m.Tenant] != 1 {
+			overlap++
+		}
+		byUser[m.Tenant] = append(byUser[m.Tenant], m.ID+"/"+m.Text)
+		lock.Unlock()
+		// Snapshot inside the callback must never wait on the callback itself.
+		x := s.Snapshot()
+		runtime.Gosched()
+		lock.Lock()
+		if x.Active > 8 || x.Queued > 80 || x.Active < 1 || x.Accepted != x.Active+x.Queued+x.Canceled+x.Failed+x.Succeeded || x.Started != x.Active+x.Failed+x.Succeeded {
+			invalid++
+		}
+		busy[m.Tenant]--
+		lock.Unlock()
+		if len(m.Text) > 0 && m.Text[len(m.Text)-1] == '7' {
+			return failed
+		}
+		return nil
+	})
+	close(start)
+	if s == nil {
+		r.add("fifo.open", "missing")
+		return
+	}
+	var accepted []*stream.Receipt
+	for i := 0; i < 2000; i++ {
+		p, status := r.send(b, fmt.Sprint((i*11+r.Round)%r.Producers), i)
+		if p == nil {
+			r.add("fifo.rejected", []any{i, status})
+			return
+		}
+		accepted = append(accepted, p)
+	}
+	ctx, end := r.bound()
+	statuses := make([]string, len(accepted))
+	for i, p := range accepted {
+		statuses[i] = name(p.Wait(ctx))
+	}
+	end()
+	r.add("fifo.status", statuses)
+	again := make([]string, len(accepted))
+	for i := len(accepted) - 1; i >= 0; i-- {
+		again[i] = name(accepted[i].Wait(canceled()))
+	}
+	r.add("fifo.repeat", again)
+	r.add("fifo.drain", r.await(b.Close))
+	lock.Lock()
+	frozen := map[string][]string{}
+	for k, v := range byUser {
+		frozen[k] = append([]string{}, v...)
+	}
+	r.add("fifo.order", frozen)
+	r.add("fifo.overlap", overlap)
+	r.add("fifo.invalid", invalid)
+	lock.Unlock()
+	r.add("fifo.stats", s.Snapshot())
+}
+
+type cut struct {
+	Offered     []string
+	Settled     []string
+	Calls       []int
+	State       stream.Snapshot
+	Stop, Close string
+	Done        bool
+}
+
+func (r *run) compete(step int) {
+	b := stream.New(8, 80)
+	const n = 64
+	counts := make([]atomic.Int32, n)
+	s, _ := b.Subscribe("color", func(ctx context.Context, m stream.Message) error {
+		var i int
+		if _, e := fmt.Sscan(m.Text, &i); e != nil || i < 0 || i >= n {
+			return failed
+		}
+		counts[i].Add(1)
+		runtime.Gosched()
+		return nil
+	})
+	if s == nil {
+		return
+	}
+	result := cut{Offered: make([]string, n), Settled: make([]string, n), Calls: make([]int, n)}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			p, status := r.send(b, fmt.Sprint(i%7), i)
+			result.Offered[i] = status
+			if p != nil {
+				result.Settled[i] = r.await(p.Wait)
+			}
+		}()
+	}
+	wg.Add(2)
+	go func() { defer wg.Done(); <-start; runtime.Gosched(); result.Stop = r.await(s.Stop) }()
+	go func() { defer wg.Done(); <-start; runtime.Gosched(); result.Close = r.await(b.Close) }()
+	close(start)
+	wg.Wait()
+	for i := range counts {
+		result.Calls[i] = int(counts[i].Load())
+	}
+	result.Done = ready(s.Done())
+	result.State = s.Snapshot()
+	r.add(fmt.Sprintf("cut.%02d", step), result)
+}
+func main() {
+	r := &run{}
+	if err := json.NewDecoder(os.Stdin).Decode(&r.request); err != nil {
+		panic(err)
+	}
+	r.generations()
+	r.sequence()
+	for i := 0; i < 8+r.Round; i++ {
+		r.compete(i)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(r.evidence); err != nil {
+		panic(err)
+	}
+}
