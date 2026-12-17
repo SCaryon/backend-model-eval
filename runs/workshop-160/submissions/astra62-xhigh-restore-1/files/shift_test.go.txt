@@ -1,0 +1,321 @@
+package desk_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+
+	"atelier/desk"
+)
+
+var shiftView = desk.View{Room: "stage"}
+
+func shiftPost(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	if _, err := db.Post(desk.Batch{Room: shiftView.Room, Device: "press", Ticket: ticket, Edits: edits}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shiftRequest(t *testing.T, dock *desk.Dock, size int, full bool) desk.Query {
+	t.Helper()
+	q, err := dock.Request(size, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func shiftPull(t *testing.T, db *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func shiftTake(t *testing.T, dock *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := dock.Take(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shiftPause(t *testing.T, dock *desk.Dock) []byte {
+	t.Helper()
+	data, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func shiftResume(t *testing.T, data []byte) *desk.Dock {
+	t.Helper()
+	dock, err := desk.Resume(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dock
+}
+
+func shiftPreview(t *testing.T, db *desk.Desk, rev uint64) desk.Sheet {
+	t.Helper()
+	s, err := db.Preview(shiftView, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// Both transfers have four rows. The delta removes hill and leaves path
+// untouched. The full transfer carries path and omits hill altogether.
+func shiftFixture(t *testing.T) (*desk.Desk, *desk.Dock) {
+	t.Helper()
+	db := desk.New()
+	dock, err := desk.Connect(shiftView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key, album string, gen uint64, labels ...string) desk.Edit {
+		return desk.Edit{Card: desk.Card{Key: key, Album: album, Title: key, Gen: gen, Labels: labels}}
+	}
+	shiftPost(t, db, "mount", put("fog", "east", 1), put("hill", "west", 1), put("path", "east", 1))
+	shiftTake(t, dock, shiftPull(t, db, shiftRequest(t, dock, 10, false)))
+	shiftPost(t, db, "replace", desk.Edit{Erase: true, Card: desk.Card{Key: "hill", Gen: 2}},
+		put("fog", "west", 2, "new"), put("pine", "east", 1), put("stone", "east", 1))
+	return db, dock
+}
+
+func shiftState(t *testing.T, dock *desk.Dock, want desk.Progress, sheet desk.Sheet) {
+	t.Helper()
+	if got := dock.Inspect(); got != want {
+		t.Fatalf("Inspect() = %+v, want %+v", got, want)
+	}
+	got := dock.Display()
+	if got.Rev != sheet.Rev || got.View != sheet.View || !slices.Equal(got.Sections, sheet.Sections) ||
+		!slices.EqualFunc(got.Cards, sheet.Cards, func(a, b desk.Card) bool { return a.Equal(b) }) {
+		t.Fatalf("Display() = %+v, want %+v", got, sheet)
+	}
+}
+
+type shiftHandoff struct {
+	Checkpoint []byte
+	Parcel     []byte
+	Previous   desk.Sheet
+	Target     desk.Sheet
+	Progress   desk.Progress
+	Last       desk.Page
+}
+
+func TestShiftHandoff(t *testing.T) {
+	// Pass only the files and expected observations to a fresh test process.
+	if slices.Contains(os.Args, "shift-receiver") {
+		var h shiftHandoff
+		if err := json.NewDecoder(os.Stdin).Decode(&h); err != nil {
+			t.Fatal(err)
+		}
+		dock := shiftResume(t, h.Checkpoint)
+		shiftState(t, dock, h.Progress, h.Previous)
+		shiftTake(t, dock, h.Last)
+		shiftState(t, dock, h.Progress, h.Previous)
+		q := shiftRequest(t, dock, 5, false)
+		want := desk.Query{View: shiftView, Base: h.Progress.Base, Until: h.Progress.End, Cursor: h.Progress.Cursor, Limit: 5}
+		if q != want {
+			t.Fatalf("resume request = %+v, want %+v", q, want)
+		}
+		if _, err := dock.Request(5, true); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("full request mid-transfer = %v, want ErrOrder", err)
+		}
+		finished, err := desk.Receive(h.Checkpoint, h.Parcel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shiftState(t, finished, desk.Progress{Rev: h.Target.Rev}, h.Target)
+		shiftState(t, shiftResume(t, h.Checkpoint), h.Progress, h.Previous)
+		return
+	}
+	for _, mode := range []string{"full", "delta"} {
+		t.Run(mode, func(t *testing.T) {
+			db, dock := shiftFixture(t)
+			base := uint64(1)
+			if mode == "full" {
+				base = 0
+			}
+			old := shiftPreview(t, db, 1)
+			first := shiftPull(t, db, shiftRequest(t, dock, 1, mode == "full"))
+			shiftTake(t, dock, first)
+			second := shiftPull(t, db, shiftRequest(t, dock, 1, false))
+			shiftTake(t, dock, second)
+			want := desk.Progress{Rev: 1, Staging: true, Base: base, End: 2, Cursor: second.Next, Received: 2, Remaining: 2}
+			shiftState(t, dock, want, old)
+
+			// A later post must not change the requested endpoint.
+			shiftPost(t, db, "later", desk.Edit{Erase: true, Card: desk.Card{Key: "fog", Gen: 3}})
+			_, parcel, err := db.Dispatch(shiftRequest(t, dock, 1, false), 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := shiftHandoff{
+				Checkpoint: shiftPause(t, dock), Parcel: parcel, Previous: old,
+				Target: shiftPreview(t, db, 2), Progress: want, Last: second,
+			}
+			data, err := json.Marshal(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestShiftHandoff$", "--", "shift-receiver")
+			cmd.Stdin = bytes.NewReader(data)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("receiving process: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestShiftReplayAndOrdering(t *testing.T) {
+	db, dock := shiftFixture(t)
+	old := shiftPreview(t, db, 1)
+	first := shiftPull(t, db, shiftRequest(t, dock, 2, false))
+	shiftTake(t, dock, first)
+	want := desk.Progress{Rev: 1, Base: 1, End: 2, Staging: true, Cursor: first.Next, Received: 2, Remaining: 2}
+
+	// Keep an independent copy in the dock, including the labels.
+	replay := first.Clone()
+	first.Rows[1].Card.Labels[0] = "other"
+	replay.Rows[0].Card.Labels = []string{}
+	shiftTake(t, dock, replay)
+	if err := dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("replay with modified input labels = %v, want ErrOrder", err)
+	}
+	next := shiftPull(t, db, shiftRequest(t, dock, 2, false))
+	for _, tc := range []struct {
+		name string
+		page desk.Page
+		edit func(*desk.Page)
+	}{
+		{"changed title", replay, func(p *desk.Page) { p.Rows[1].Card.Title += "!" }},
+		{"changed mark", replay, func(p *desk.Page) { p.Rows[1].At.Pos++ }},
+		{"changed erase", replay, func(p *desk.Page) { p.Rows[0].Erase = false }},
+		{"changed next", replay, func(p *desk.Page) { p.Next += "?" }},
+		{"changed count", replay, func(p *desk.Page) { p.Remaining++ }},
+		{"short replay", replay, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"wrong selection", next, func(p *desk.Page) { p.View.Album = "elsewhere" }},
+		{"wrong range", next, func(p *desk.Page) { p.Base = 0 }},
+		{"wrong end", next, func(p *desk.Page) { p.End++ }},
+		{"skipped cursor", next, func(p *desk.Page) { p.Start += "?" }},
+		{"missing row", next, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"earlier mark", next, func(p *desk.Page) { p.Rows[0].At = replay.Rows[1].At }},
+		{"unordered rows", next, func(p *desk.Page) { slices.Reverse(p.Rows) }},
+		{"repeated key", next, func(p *desk.Page) { p.Rows[1].Card.Key = replay.Rows[1].Card.Key }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := tc.page.Clone()
+			tc.edit(&bad)
+			if err := dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("Take() = %v, want ErrOrder", err)
+			}
+			shiftTake(t, dock, replay)
+			shiftState(t, dock, want, old)
+		})
+	}
+	shiftTake(t, dock, next)
+	shiftState(t, dock, desk.Progress{Rev: 2}, shiftPreview(t, db, 2))
+}
+
+func TestShiftEmptyDelta(t *testing.T) {
+	db, dock := shiftFixture(t)
+	shiftTake(t, dock, shiftPull(t, db, shiftRequest(t, dock, 10, false)))
+	shiftPost(t, db, "empty", desk.Edit{Erase: true, Card: desk.Card{Key: "absent", Gen: 1}})
+	p := shiftPull(t, db, shiftRequest(t, dock, 1, false))
+	if len(p.Rows) != 0 || p.Base != 2 || p.End != 3 {
+		t.Fatalf("expected an empty delta from 2 to 3, got %+v", p)
+	}
+	shiftTake(t, dock, p)
+	want := shiftPreview(t, db, 3)
+	shiftState(t, dock, desk.Progress{Rev: 3}, want)
+	dock = shiftResume(t, shiftPause(t, dock))
+	shiftTake(t, dock, p)
+	shiftState(t, dock, desk.Progress{Rev: 3}, want)
+	dock.Discard()
+	dock = shiftResume(t, shiftPause(t, dock))
+	if err := dock.Take(p); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded empty delta = %v, want ErrOrder", err)
+	}
+}
+
+func TestShiftRefreshSameRevision(t *testing.T) {
+	db, dock := shiftFixture(t)
+	// Re-open the same full range with a smaller page size after a
+	// single-page install. Its first page now starts a new transfer.
+	q := shiftRequest(t, dock, 1, true)
+	q.Until = 1
+	first := shiftPull(t, db, q)
+	shiftTake(t, dock, first)
+	old := shiftPreview(t, db, 1)
+	shiftState(t, dock, desk.Progress{Rev: 1, Staging: true, End: 1, Cursor: first.Next, Received: 1, Remaining: 2}, old)
+	second := shiftPull(t, db, shiftRequest(t, dock, 1, false))
+	shiftTake(t, dock, second)
+	if err := dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("replay of superseded page = %v, want ErrOrder", err)
+	}
+	shiftTake(t, dock, shiftPull(t, db, shiftRequest(t, dock, 1, false)))
+	shiftState(t, dock, desk.Progress{Rev: 1}, old)
+}
+
+func TestShiftFinalReplay(t *testing.T) {
+	db, dock := shiftFixture(t)
+	shiftTake(t, dock, shiftPull(t, db, shiftRequest(t, dock, 2, true)))
+	tail := shiftPull(t, db, shiftRequest(t, dock, 5, false))
+	shiftTake(t, dock, tail)
+	want := shiftPreview(t, db, 2)
+	for range 2 {
+		tail.Rows[0].Card.Labels = []string{}
+		shiftTake(t, dock, tail)
+		changed := tail.Clone()
+		changed.Rows[0].Card.Gen++
+		if err := dock.Take(changed); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("changed final page = %v, want ErrOrder", err)
+		}
+		shiftState(t, dock, desk.Progress{Rev: 2}, want)
+		dock = shiftResume(t, shiftPause(t, dock))
+	}
+	shiftTake(t, dock, tail)
+	dock.Discard()
+	if err := dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded final page = %v, want ErrOrder", err)
+	}
+	shiftState(t, dock, desk.Progress{Rev: 2}, want)
+}
+
+func TestShiftDiscardAndRestart(t *testing.T) {
+	db, dock := shiftFixture(t)
+	old := shiftPreview(t, db, 1)
+	first := shiftPull(t, db, shiftRequest(t, dock, 2, true))
+	for range 2 {
+		shiftTake(t, dock, first)
+		shiftState(t, dock, desk.Progress{Rev: 1, Staging: true, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}, old)
+		dock.Discard()
+		shiftState(t, dock, desk.Progress{Rev: 1}, old)
+	}
+	dock = shiftResume(t, shiftPause(t, dock))
+	q := shiftRequest(t, dock, 10, false)
+	if q != (desk.Query{View: shiftView, Base: 1, Limit: 10}) {
+		t.Fatalf("request after discard = %+v", q)
+	}
+	shiftTake(t, dock, shiftPull(t, db, q))
+	shiftState(t, dock, desk.Progress{Rev: 2}, shiftPreview(t, db, 2))
+}

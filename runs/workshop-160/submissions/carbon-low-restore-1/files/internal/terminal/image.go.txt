@@ -1,0 +1,256 @@
+package terminal
+
+import (
+	"atelier/desk/internal/bundle"
+	"atelier/desk/internal/contract"
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"io"
+	"slices"
+)
+
+type savedState struct {
+	View         contract.View
+	Watermark    uint64
+	Display      []contract.Card
+	Transit      []contract.Page
+	Acknowledged *contract.Page
+}
+
+func (s *Station) export() savedState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dst := savedState{View: s.view, Watermark: s.rev}
+	for _, c := range s.visible {
+		dst.Display = append(dst.Display, c.Clone())
+	}
+	if p := s.pending; p != nil {
+		dst.Transit = p.snapshot()
+	} else if s.last != nil {
+		ack := s.last.Clone()
+		dst.Acknowledged = &ack
+	}
+	return dst
+}
+
+func (s *Station) Pause() ([]byte, error) {
+	state := s.export()
+	slices.SortFunc(state.Display, func(a, b contract.Card) int { return cmp.Compare(a.Key, b.Key) })
+	return bundle.Seal(bundle.Viewer, state)
+}
+
+func checkFields(data []byte, required, optional, nullable []string) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	allowed := make(map[string]bool, len(required)+len(optional))
+	for _, k := range required {
+		allowed[k] = true
+	}
+	for _, k := range optional {
+		allowed[k] = true
+	}
+	canNull := make(map[string]bool, len(nullable))
+	for _, k := range nullable {
+		canNull[k] = true
+	}
+	fields := make(map[string]json.RawMessage, len(allowed))
+	for d.More() {
+		tok, err := d.Token()
+		name, ok := tok.(string)
+		if err != nil || !ok || !allowed[name] || fields[name] != nil {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return nil, false
+		}
+		if string(raw) == "null" && !canNull[name] {
+			return nil, false
+		}
+		fields[name] = raw
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') || d.Decode(new(any)) != io.EOF {
+		return nil, false
+	}
+	for _, k := range required {
+		if fields[k] == nil {
+			return nil, false
+		}
+	}
+	return fields, true
+}
+
+func validCardJSON(data json.RawMessage) bool {
+	_, ok := checkFields(data, []string{"Key", "Gen"}, []string{"Album", "Rank", "Title", "Labels"}, []string{"Labels"})
+	return ok
+}
+
+func validPageJSON(data json.RawMessage) bool {
+	pf, ok := checkFields(data, []string{"View", "Base", "End", "Start", "Next", "Remaining", "Rows"}, nil, []string{"Rows"})
+	if !ok {
+		return false
+	}
+	if _, ok := checkFields(pf["View"], []string{"Room"}, []string{"Album", "Label"}, nil); !ok {
+		return false
+	}
+	if string(pf["Rows"]) == "null" {
+		return true
+	}
+	var rows []json.RawMessage
+	if err := json.Unmarshal(pf["Rows"], &rows); err != nil {
+		return false
+	}
+	for _, row := range rows {
+		rf, ok := checkFields(row, []string{"At", "Erase", "Card"}, nil, nil)
+		if !ok {
+			return false
+		}
+		if _, ok := checkFields(rf["At"], []string{"Rev", "Pos"}, nil, nil); !ok || !validCardJSON(rf["Card"]) {
+			return false
+		}
+	}
+	return true
+}
+
+func validStateJSON(data []byte) bool {
+	top, ok := checkFields(data, []string{"View", "Watermark", "Display", "Transit", "Acknowledged"}, nil, []string{"Display", "Transit", "Acknowledged"})
+	if !ok {
+		return false
+	}
+	if _, ok := checkFields(top["View"], []string{"Room"}, []string{"Album", "Label"}, nil); !ok {
+		return false
+	}
+	if string(top["Display"]) != "null" {
+		var cards []json.RawMessage
+		if err := json.Unmarshal(top["Display"], &cards); err != nil {
+			return false
+		}
+		for _, c := range cards {
+			if !validCardJSON(c) {
+				return false
+			}
+		}
+	}
+	if string(top["Transit"]) != "null" {
+		var pages []json.RawMessage
+		if err := json.Unmarshal(top["Transit"], &pages); err != nil {
+			return false
+		}
+		for _, p := range pages {
+			if !validPageJSON(p) {
+				return false
+			}
+		}
+	}
+	if string(top["Acknowledged"]) != "null" && !validPageJSON(top["Acknowledged"]) {
+		return false
+	}
+	return true
+}
+
+func (s *Station) importCards(cards []contract.Card) error {
+	if s.rev == 0 && len(cards) > 0 {
+		return contract.ErrImage
+	}
+	for _, c := range cards {
+		if !c.Valid(false) || !s.view.Contains(c) || !c.Equal(c.Canonical()) {
+			return contract.ErrImage
+		}
+		if _, ok := s.visible[c.Key]; ok {
+			return contract.ErrImage
+		}
+		s.visible[c.Key] = c.Canonical()
+	}
+	return nil
+}
+
+func (s *Station) restorePages(pages []contract.Page) error {
+	for i, p := range pages {
+		if p.Next == "" {
+			return contract.ErrImage
+		}
+		if err := s.take(p); err != nil {
+			return contract.ErrImage
+		}
+		if s.pending == nil || len(s.pending.pages) != i+1 {
+			return contract.ErrImage
+		}
+	}
+	return nil
+}
+
+func (s *Station) restoreLast(last *contract.Page) error {
+	if last == nil {
+		return nil
+	}
+	if s.pending != nil || last.View != s.view || last.End != s.rev || last.Next != "" || checkBody(*last) != nil {
+		return contract.ErrImage
+	}
+	seen := make(map[string]struct{}, len(last.Rows))
+	prev := contract.Mark{}
+	for _, row := range last.Rows {
+		if !checkRow(s.view, row) || !prev.Less(row.At) || row.At.Rev <= last.Base || row.At.Rev > last.End {
+			return contract.ErrImage
+		}
+		if last.Base == 0 && row.Erase {
+			return contract.ErrImage
+		}
+		if _, dup := seen[row.Card.Key]; dup {
+			return contract.ErrImage
+		}
+		seen[row.Card.Key] = struct{}{}
+		c, exists := s.visible[row.Card.Key]
+		if row.Erase == exists {
+			return contract.ErrImage
+		}
+		if exists && !c.Equal(row.Card) {
+			return contract.ErrImage
+		}
+		prev = row.At
+	}
+	if last.Base == 0 {
+		if last.Start == "" && len(s.visible) != len(last.Rows) {
+			return contract.ErrImage
+		}
+		if last.Start != "" && len(s.visible) <= len(last.Rows) {
+			return contract.ErrImage
+		}
+	}
+	saved := canonicalPage(*last)
+	s.last = &saved
+	return nil
+}
+
+func Open(blob []byte) (*Station, error) {
+	var raw json.RawMessage
+	if err := bundle.Unseal(blob, bundle.Viewer, &raw); err != nil {
+		return nil, err
+	}
+	if !validStateJSON(raw) {
+		return nil, contract.ErrImage
+	}
+	var src savedState
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&src); err != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, contract.ErrImage
+	}
+	s, err := New(src.View)
+	if err != nil {
+		return nil, contract.ErrImage
+	}
+	s.rev = src.Watermark
+	if err := s.importCards(src.Display); err != nil {
+		return nil, err
+	}
+	if err := s.restorePages(src.Transit); err != nil {
+		return nil, err
+	}
+	if err := s.restoreLast(src.Acknowledged); err != nil {
+		return nil, err
+	}
+	return s, nil
+}

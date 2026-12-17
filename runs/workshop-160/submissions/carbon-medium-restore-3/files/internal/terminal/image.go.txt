@@ -1,0 +1,216 @@
+package terminal
+
+import (
+	"atelier/desk/internal/bundle"
+	"atelier/desk/internal/contract"
+	"cmp"
+	"slices"
+)
+
+type savedState struct {
+	View         contract.View
+	Watermark    uint64
+	Display      []contract.Card
+	Transit      []contract.Page
+	Acknowledged *contract.Page
+}
+
+func (s *Station) export() savedState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dst := savedState{View: s.view, Watermark: s.rev}
+	for _, c := range s.visible {
+		dst.Display = append(dst.Display, c.Clone())
+	}
+	if p := s.pending; p != nil {
+		dst.Transit = p.snapshot()
+	} else if s.last != nil {
+		ack := s.last.Clone()
+		dst.Acknowledged = &ack
+	}
+	return dst
+}
+
+func (s *Station) Pause() ([]byte, error) {
+	state := s.export()
+	slices.SortFunc(state.Display, func(a, b contract.Card) int { return cmp.Compare(a.Key, b.Key) })
+	return bundle.Seal(bundle.Viewer, state)
+}
+
+func checkViewJSON(data []byte) error {
+	_, err := bundle.CheckObject(data, []string{"Room"}, []string{"Album", "Label"}, nil)
+	return err
+}
+
+func checkCardJSON(data []byte) error {
+	fields, err := bundle.CheckObject(data, []string{"Key", "Gen", "Album", "Rank", "Title", "Labels"}, nil, []string{"Labels"})
+	if err != nil {
+		return err
+	}
+	_, err = bundle.CheckArray(fields["Labels"], true)
+	return err
+}
+
+func checkPageJSON(data []byte) error {
+	fields, err := bundle.CheckObject(data, []string{"View", "Base", "End", "Start", "Next", "Remaining", "Rows"}, nil, []string{"Rows"})
+	if err != nil {
+		return err
+	}
+	if err := checkViewJSON(fields["View"]); err != nil {
+		return err
+	}
+	rows, err := bundle.CheckArray(fields["Rows"], true)
+	if err != nil {
+		return err
+	}
+	for _, rRaw := range rows {
+		rf, err := bundle.CheckObject(rRaw, []string{"At", "Erase", "Card"}, nil, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := bundle.CheckObject(rf["At"], []string{"Rev", "Pos"}, nil, nil); err != nil {
+			return err
+		}
+		if err := checkCardJSON(rf["Card"]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkViewerJSON(data []byte) error {
+	top, err := bundle.CheckObject(data, []string{"View", "Watermark", "Display", "Transit"}, []string{"Acknowledged"}, []string{"Display", "Transit", "Acknowledged"})
+	if err != nil {
+		return err
+	}
+	if err := checkViewJSON(top["View"]); err != nil {
+		return err
+	}
+	cards, err := bundle.CheckArray(top["Display"], true)
+	if err != nil {
+		return err
+	}
+	for _, cRaw := range cards {
+		if err := checkCardJSON(cRaw); err != nil {
+			return err
+		}
+	}
+	pages, err := bundle.CheckArray(top["Transit"], true)
+	if err != nil {
+		return err
+	}
+	for _, pRaw := range pages {
+		if err := checkPageJSON(pRaw); err != nil {
+			return err
+		}
+	}
+	if ackRaw, ok := top["Acknowledged"]; ok && !bundle.IsNull(ackRaw) {
+		if err := checkPageJSON(ackRaw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Station) importCards(cards []contract.Card) error {
+	if s.rev == 0 && len(cards) > 0 {
+		return contract.ErrImage
+	}
+	for _, c := range cards {
+		if !c.Valid(false) || !s.view.Contains(c) || !c.Equal(c.Canonical()) {
+			return contract.ErrImage
+		}
+		if _, ok := s.visible[c.Key]; ok {
+			return contract.ErrImage
+		}
+		s.visible[c.Key] = c.Canonical()
+	}
+	return nil
+}
+
+func (s *Station) restorePages(pages []contract.Page) error {
+	for i, p := range pages {
+		if p.Next == "" {
+			return contract.ErrImage
+		}
+		if err := s.take(p); err != nil {
+			return contract.ErrImage
+		}
+		if s.pending == nil || len(s.pending.pages) != i+1 {
+			return contract.ErrImage
+		}
+	}
+	return nil
+}
+
+func (s *Station) restoreLast(last *contract.Page) error {
+	if last == nil {
+		return nil
+	}
+	if s.pending != nil || last.View != s.view || last.End != s.rev || last.Next != "" || checkBody(*last) != nil {
+		return contract.ErrImage
+	}
+	seen := make(map[string]struct{}, len(last.Rows))
+	prev := contract.Mark{}
+	for _, row := range last.Rows {
+		if !checkRow(s.view, row) || !prev.Less(row.At) || row.At.Rev <= last.Base || row.At.Rev > last.End {
+			return contract.ErrImage
+		}
+		if last.Base == 0 && row.Erase {
+			return contract.ErrImage
+		}
+		key := row.Card.Key
+		if _, dup := seen[key]; dup {
+			return contract.ErrImage
+		}
+		seen[key] = struct{}{}
+		c, exists := s.visible[key]
+		if row.Erase == exists {
+			return contract.ErrImage
+		}
+		if exists && !c.Equal(row.Card) {
+			return contract.ErrImage
+		}
+		prev = row.At
+	}
+	if last.Base == 0 {
+		if last.Start == "" && len(s.visible) != len(last.Rows) {
+			return contract.ErrImage
+		}
+		if last.Start != "" && len(s.visible) <= len(last.Rows) {
+			return contract.ErrImage
+		}
+	}
+	saved := canonicalPage(*last)
+	s.last = &saved
+	return nil
+}
+
+func Open(blob []byte) (*Station, error) {
+	payload, err := bundle.OpenPayload(blob, bundle.Viewer)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkViewerJSON(payload); err != nil {
+		return nil, err
+	}
+	var src savedState
+	if err := bundle.DecodeJSON(payload, &src); err != nil {
+		return nil, err
+	}
+	s, err := New(src.View)
+	if err != nil {
+		return nil, contract.ErrImage
+	}
+	s.rev = src.Watermark
+	if err := s.importCards(src.Display); err != nil {
+		return nil, err
+	}
+	if err := s.restorePages(src.Transit); err != nil {
+		return nil, err
+	}
+	if err := s.restoreLast(src.Acknowledged); err != nil {
+		return nil, err
+	}
+	return s, nil
+}

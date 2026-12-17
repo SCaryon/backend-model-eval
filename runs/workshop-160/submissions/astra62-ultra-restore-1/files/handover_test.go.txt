@@ -1,0 +1,276 @@
+package desk_test
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"atelier/desk"
+)
+
+var shiftView = desk.View{Room: "stage"}
+
+func shiftPut(key string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: "hall", Title: key}}
+}
+
+func shiftPost(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := db.Post(desk.Batch{Room: shiftView.Room, Device: "curator", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shiftPull(t *testing.T, db *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func shiftTake(t *testing.T, d *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := d.Take(p); err != nil {
+		t.Fatalf("Take [%d,%d], start %q: %v", p.Base, p.End, p.Start, err)
+	}
+}
+
+func shiftPause(t *testing.T, d *desk.Dock) []byte {
+	t.Helper()
+	b, err := d.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func shiftResume(t *testing.T, b []byte) *desk.Dock {
+	t.Helper()
+	d, err := desk.Resume(b)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	return d
+}
+
+func shiftRequest(t *testing.T, d *desk.Dock, limit int, full bool) desk.Query {
+	t.Helper()
+	q, err := d.Request(limit, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func shiftSetup(t *testing.T) (*desk.Desk, *desk.Dock) {
+	t.Helper()
+	db := desk.New()
+	shiftPost(t, db, "mount", shiftPut("hill", 1), shiftPut("old", 1), shiftPut("fog", 1))
+	d, err := desk.Connect(shiftView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shiftTake(t, d, shiftPull(t, db, shiftRequest(t, d, 8, false)))
+	shiftPost(t, db, "replace", shiftPut("fog", 2), shiftPut("pine", 1), shiftPut("stone", 1),
+		desk.Edit{Erase: true, Card: desk.Card{Key: "old", Gen: 2}})
+	return db, d
+}
+
+func checkShiftScreen(t *testing.T, db *desk.Desk, d *desk.Dock, rev uint64) {
+	t.Helper()
+	want, err := db.Preview(shiftView, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := d.Display()
+	if got.Rev != rev || got.View != want.View || !slices.EqualFunc(got.Cards, want.Cards, desk.Card.Equal) ||
+		!slices.Equal(got.Sections, want.Sections) {
+		t.Fatalf("Display() = %+v, want %+v", got, want)
+	}
+}
+
+func checkShiftProgress(t *testing.T, d *desk.Dock, want desk.Progress) {
+	t.Helper()
+	if got := d.Inspect(); got != want {
+		t.Fatalf("Inspect() = %+v, want %+v", got, want)
+	}
+}
+
+func TestHandoverAcrossTrips(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		full bool
+		base uint64
+	}{{"full", true, 0}, {"delta", false, 1}} {
+		t.Run(mode.name, func(t *testing.T) {
+			db, d := shiftSetup(t)
+			first := shiftPull(t, db, shiftRequest(t, d, 2, mode.full))
+			shiftTake(t, d, first)
+			want := desk.Progress{Rev: 1, Staging: true, Base: mode.base, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}
+			checkShiftProgress(t, d, want)
+			checkShiftScreen(t, db, d, 1)
+
+			checkpoint := shiftPause(t, d)
+			d = shiftResume(t, checkpoint)
+			checkShiftProgress(t, d, want)
+			checkShiftScreen(t, db, d, 1)
+			if _, err := d.Request(1, true); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("full request during transfer: %v", err)
+			}
+			// A new head must not change the handover already in progress.
+			shiftPost(t, db, "later", shiftPut("later", 1))
+			q := shiftRequest(t, d, 1, false)
+			if q != (desk.Query{View: shiftView, Base: mode.base, Until: 2, Cursor: first.Next, Limit: 1}) {
+				t.Fatalf("continuation request = %+v", q)
+			}
+			_, parcel, err := db.Dispatch(q, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, pages, err := desk.Unpack(parcel)
+			if err != nil || len(pages) != 2 {
+				t.Fatalf("expected two continuation pages, got %d (%v)", len(pages), err)
+			}
+			if err := d.Take(pages[1]); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("skipped a page: %v", err)
+			}
+			shiftTake(t, d, first)
+			checkShiftProgress(t, d, want)
+			complete, err := desk.Receive(shiftPause(t, d), parcel)
+			if err != nil {
+				t.Fatalf("Receive: %v", err)
+			}
+			checkShiftProgress(t, complete, desk.Progress{Rev: 2})
+			checkShiftScreen(t, db, complete, 2)
+			checkShiftProgress(t, shiftResume(t, checkpoint), want)
+
+			// The night shift can also stop after a continuation page.
+			shiftTake(t, d, pages[0])
+			d = shiftResume(t, shiftPause(t, d))
+			want.Cursor, want.Received, want.Remaining = pages[0].Next, 3, 1
+			if err := d.Take(first); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("replayed an earlier page after reopening: %v", err)
+			}
+			shiftTake(t, d, pages[0])
+			checkShiftProgress(t, d, want)
+			checkShiftScreen(t, db, d, 1)
+			shiftTake(t, d, pages[1])
+			checkShiftScreen(t, db, d, 2)
+
+			tail := pages[1]
+			shiftTake(t, complete, tail)
+			complete = shiftResume(t, shiftPause(t, complete))
+			shiftTake(t, complete, tail)
+			checkShiftScreen(t, db, complete, 2)
+			complete.Discard()
+			if err := complete.Take(tail); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("replayed a discarded tail: %v", err)
+			}
+			checkShiftProgress(t, complete, desk.Progress{Rev: 2})
+		})
+	}
+}
+
+func TestHandoverValidatesWholePage(t *testing.T) {
+	db, d := shiftSetup(t)
+	first := shiftPull(t, db, shiftRequest(t, d, 2, false))
+	if len(first.Rows) != 2 {
+		t.Fatalf("first page has %d rows, want 2", len(first.Rows))
+	}
+	shiftTake(t, d, first)
+	want := d.Inspect()
+	d = shiftResume(t, shiftPause(t, d))
+
+	// Interchange may encode a zero-length label list either way.
+	first.Rows[0].Card.Labels = []string{}
+	shiftTake(t, d, first)
+	for _, tc := range []struct {
+		name string
+		edit func(*desk.Page)
+	}{
+		{"cursor", func(p *desk.Page) { p.Next += "x" }},
+		{"remaining", func(p *desk.Page) { p.Remaining++ }},
+		{"mark", func(p *desk.Page) { p.Rows[1].At.Pos++ }},
+		{"erase", func(p *desk.Page) { p.Rows[1].Erase = true }},
+		{"key", func(p *desk.Page) { p.Rows[1].Card.Key += "x" }},
+		{"generation", func(p *desk.Page) { p.Rows[1].Card.Gen++ }},
+		{"album", func(p *desk.Page) { p.Rows[1].Card.Album += "x" }},
+		{"rank", func(p *desk.Page) { p.Rows[1].Card.Rank++ }},
+		{"title", func(p *desk.Page) { p.Rows[1].Card.Title += "x" }},
+		{"labels", func(p *desk.Page) { p.Rows[1].Card.Labels = []string{"print"} }},
+		{"length", func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"order", func(p *desk.Page) { p.Rows[0], p.Rows[1] = p.Rows[1], p.Rows[0] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := first.Clone()
+			tc.edit(&p)
+			if err := d.Take(p); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("altered replay: got %v, want ErrOrder", err)
+			}
+			checkShiftProgress(t, d, want)
+			shiftTake(t, d, first)
+		})
+	}
+	tail := shiftPull(t, db, shiftRequest(t, d, 8, false))
+	if len(tail.Rows) != 2 {
+		t.Fatalf("tail page has %d rows, want 2", len(tail.Rows))
+	}
+	for _, alter := range []func(*desk.Page){
+		func(p *desk.Page) { p.Start += "x" },
+		func(p *desk.Page) { p.View.Label = "other" },
+		func(p *desk.Page) { p.Base = 0 },
+		func(p *desk.Page) { p.End++ },
+		func(p *desk.Page) { p.Rows = p.Rows[:1] },
+		func(p *desk.Page) { p.Rows[0].At = first.Rows[1].At },
+		func(p *desk.Page) { p.Rows[1].Card.Key = first.Rows[0].Card.Key },
+	} {
+		bad := tail.Clone()
+		alter(&bad)
+		if err := d.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("invalid continuation %+v: %v", bad, err)
+		}
+		checkShiftProgress(t, d, want)
+	}
+	shiftTake(t, d, tail)
+	bad := tail.Clone()
+	bad.Rows[0].Card.Gen++
+	if err := d.Take(bad); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("altered tail replay: %v", err)
+	}
+	shiftTake(t, d, tail)
+	checkShiftScreen(t, db, d, 2)
+}
+
+func TestHandoverDiscardAndRestart(t *testing.T) {
+	db, d := shiftSetup(t)
+	first := shiftPull(t, db, shiftRequest(t, d, 1, true))
+	shiftTake(t, d, first)
+	tail := shiftPull(t, db, shiftRequest(t, d, 8, false))
+	d.Discard()
+	checkShiftProgress(t, d, desk.Progress{Rev: 1})
+	checkShiftScreen(t, db, d, 1)
+	if q := shiftRequest(t, d, 2, false); q != (desk.Query{View: shiftView, Base: 1, Limit: 2}) {
+		t.Fatalf("request after discard = %+v", q)
+	}
+	if err := d.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded continuation: %v", err)
+	}
+	shiftTake(t, d, first)
+	checkShiftProgress(t, d, desk.Progress{Rev: 1, Staging: true, Base: 0, End: 2, Cursor: first.Next, Received: 1, Remaining: 3})
+	shiftTake(t, d, tail)
+	checkShiftScreen(t, db, d, 2)
+
+	shiftPost(t, db, "empty", desk.Edit{Erase: true, Card: desk.Card{Key: "absent", Gen: 1}})
+	empty := shiftPull(t, db, shiftRequest(t, d, 1, false))
+	if len(empty.Rows) != 0 || empty.Base != 2 || empty.End != 3 {
+		t.Fatalf("expected empty delta advancing to revision 3: %+v", empty)
+	}
+	shiftTake(t, d, empty)
+	d = shiftResume(t, shiftPause(t, d))
+	shiftTake(t, d, empty)
+	checkShiftProgress(t, d, desk.Progress{Rev: 3})
+	checkShiftScreen(t, db, d, 3)
+}

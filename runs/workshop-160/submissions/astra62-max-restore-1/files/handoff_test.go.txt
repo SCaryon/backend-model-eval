@@ -1,0 +1,137 @@
+package desk_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"atelier/desk"
+)
+
+type shiftHandoff struct {
+	Staged, Parcel, Completed []byte
+	First                     desk.Page
+	Before, After             desk.Sheet
+}
+
+func (h shiftHandoff) verifyRestart(t *testing.T) {
+	t.Helper()
+	progress := stagedShift(h.Before.Rev, h.First, len(h.First.Rows))
+	d := resumeShift(t, h.Staged)
+	checkShift(t, d, h.Before, progress)
+	changed := h.First.Clone()
+	changed.Rows[1].Card.Title += "!"
+	if err := d.Take(changed); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed page after restart: got %v, want ErrOrder", err)
+	}
+	retry := h.First.Clone()
+	if retry.Rows[0].Card.Labels == nil {
+		retry.Rows[0].Card.Labels = []string{}
+	} else {
+		retry.Rows[0].Card.Labels = nil
+	}
+	takeShiftPage(t, d, retry)
+	checkShift(t, d, h.Before, progress)
+
+	_, pages, err := desk.Unpack(h.Parcel)
+	if err != nil || len(pages) != 2 {
+		t.Fatalf("Unpack remaining pages: got %d pages, %v", len(pages), err)
+	}
+	d = resumeShift(t, h.Completed)
+	checkShift(t, d, h.After, desk.Progress{Rev: h.After.Rev})
+	takeShiftPage(t, d, pages[1])
+	checkShift(t, d, h.After, desk.Progress{Rev: h.After.Rev})
+
+	original := bytes.Clone(h.Staged)
+	done, err := desk.Receive(h.Staged, h.Parcel)
+	if err != nil {
+		t.Fatalf("Receive remaining pages: %v", err)
+	}
+	if !bytes.Equal(h.Staged, original) {
+		t.Fatal("Receive modified the operator's checkpoint")
+	}
+	checkShift(t, done, h.After, desk.Progress{Rev: h.After.Rev})
+}
+
+func TestShiftHandoff(t *testing.T) {
+	// The standby device gets only the transferred files and the expected observations.
+	// Use the running test binary so the restart needs no external tools or fixture files.
+	if flag.Arg(0) == "reopen-r407" {
+		var h shiftHandoff
+		if err := json.NewDecoder(os.Stdin).Decode(&h); err != nil {
+			t.Fatal(err)
+		}
+		h.verifyRestart(t)
+		return
+	}
+
+	for _, mode := range []struct {
+		name string
+		full bool
+		base uint64
+	}{{"full", true, 0}, {"patch", false, 1}} {
+		t.Run(mode.name, func(t *testing.T) {
+			f := newShift(t)
+			first := f.nextPage(t, 2, mode.full)
+			if first.Base != mode.base || first.End != 2 || len(first.Rows) != 2 || first.Remaining != 2 || first.Next == "" {
+				t.Fatalf("unexpected first page: %+v", first)
+			}
+			takeShiftPage(t, f.dock, first)
+			checkShift(t, f.dock, f.before, stagedShift(1, first, 2))
+			h := shiftHandoff{Staged: pauseShift(t, f.dock), First: first, Before: f.before, After: f.after}
+
+			q, err := f.dock.Request(1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, h.Parcel, err = f.db.Dispatch(q, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, parts, err := desk.Unpack(h.Parcel)
+			if err != nil || len(parts) != 2 {
+				t.Fatalf("Unpack: got %d pages, %v", len(parts), err)
+			}
+			q.Cursor = parts[1].Start
+			_, skipped, err := f.db.Dispatch(q, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := desk.Receive(h.Staged, skipped); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("delivery skipped a page: got %v, want ErrOrder", err)
+			}
+			takeShiftPage(t, f.dock, parts[0])
+			if err := f.dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("replayed earlier page: got %v, want ErrOrder", err)
+			}
+			d := resumeShift(t, pauseShift(t, f.dock))
+			takeShiftPage(t, d, parts[0])
+			checkShift(t, d, f.before, stagedShift(1, parts[0], 3))
+			takeShiftPage(t, d, parts[1])
+			checkShift(t, d, f.after, desk.Progress{Rev: 2})
+			h.Completed = pauseShift(t, d)
+
+			data, err := json.Marshal(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestShiftHandoff$", "--", "reopen-r407")
+			cmd.Stdin = bytes.NewReader(data)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("standby device: %v\n%s", err, out)
+			}
+		})
+	}
+}

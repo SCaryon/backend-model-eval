@@ -1,0 +1,299 @@
+package desk_test
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"atelier/desk"
+)
+
+type shiftFixture struct {
+	db            *desk.Desk
+	dock          *desk.Dock
+	before, after desk.Sheet
+}
+
+func newShift(t *testing.T) shiftFixture {
+	t.Helper()
+	db := desk.New()
+	view := desk.View{Room: "stage"}
+	post := func(ticket string, edits ...desk.Edit) {
+		t.Helper()
+		_, err := db.Post(desk.Batch{Room: view.Room, Device: "press", Ticket: ticket, Edits: edits})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	post("opening",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 1, Album: "north", Title: "雾"}},
+		desk.Edit{Card: desk.Card{Key: "hill", Gen: 1, Album: "south", Rank: -1}},
+		desk.Edit{Card: desk.Card{Key: "reed", Gen: 1, Album: "south"}},
+	)
+	post("change",
+		desk.Edit{Erase: true, Card: desk.Card{Key: "hill", Gen: 2}},
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 2, Album: "south", Title: "晨雾", Labels: []string{"ink"}}},
+		desk.Edit{Card: desk.Card{Key: "pine", Gen: 1, Album: "north", Rank: 1}},
+		desk.Edit{Card: desk.Card{Key: "stone", Gen: 1, Album: "north", Rank: -1}},
+	)
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening, err := db.Pull(desk.Query{View: view, Until: 1, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	takeShiftPage(t, dock, opening)
+	return shiftFixture{db: db, dock: dock, before: before, after: after}
+}
+
+func (f shiftFixture) nextPage(t *testing.T, limit int, full bool) desk.Page {
+	t.Helper()
+	q, err := f.dock.Request(limit, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := f.db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func takeShiftPage(t *testing.T, d *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := d.Take(p); err != nil {
+		t.Fatalf("Take page [%d, %d] with %d remaining: %v", p.Base, p.End, p.Remaining, err)
+	}
+}
+
+func pauseShift(t *testing.T, d *desk.Dock) []byte {
+	t.Helper()
+	b, err := d.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func resumeShift(t *testing.T, b []byte) *desk.Dock {
+	t.Helper()
+	d, err := desk.Resume(b)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	return d
+}
+
+func stagedShift(rev uint64, p desk.Page, received int) desk.Progress {
+	return desk.Progress{Rev: rev, Staging: true, Base: p.Base, End: p.End, Cursor: p.Next, Received: received, Remaining: p.Remaining}
+}
+
+func checkShift(t *testing.T, d *desk.Dock, sheet desk.Sheet, progress desk.Progress) {
+	t.Helper()
+	if got := d.Inspect(); got != progress {
+		t.Fatalf("Inspect() = %+v, want %+v", got, progress)
+	}
+	got := d.Display()
+	if got.View != sheet.View || got.Rev != sheet.Rev ||
+		!slices.EqualFunc(got.Cards, sheet.Cards, desk.Card.Equal) || !slices.Equal(got.Sections, sheet.Sections) {
+		t.Fatalf("Display() = %+v, want %+v", got, sheet)
+	}
+	want := desk.Query{View: sheet.View, Limit: 1, Base: progress.Rev}
+	if progress.Staging {
+		want.Base, want.Until, want.Cursor = progress.Base, progress.End, progress.Cursor
+		if _, err := d.Request(want.Limit, true); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("full request while staging: got %v, want ErrOrder", err)
+		}
+	}
+	if q, err := d.Request(want.Limit, false); err != nil || q != want {
+		t.Fatalf("Request() = %+v, %v, want %+v", q, err, want)
+	}
+}
+
+func TestShiftPageReplay(t *testing.T) {
+	f := newShift(t)
+	first := f.nextPage(t, 2, false)
+	if len(first.Rows) != 2 || !first.Rows[0].Erase || len(first.Rows[1].Card.Labels) != 1 {
+		t.Fatalf("unexpected first patch page: %+v", first)
+	}
+	retry := first.Clone()
+	takeShiftPage(t, f.dock, first)
+	// The caller owns the original page. The receiver must remember the accepted contents.
+	first.Rows[1].Card.Labels[0] = "oil"
+	if err := f.dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("retry with changed label: got %v, want ErrOrder", err)
+	}
+	retry.Rows[0].Card.Labels = []string{}
+	takeShiftPage(t, f.dock, retry)
+
+	for _, change := range []struct {
+		name string
+		edit func(*desk.Page)
+	}{
+		{"next cursor", func(p *desk.Page) { p.Next += "x" }},
+		{"remaining count", func(p *desk.Page) { p.Remaining++ }},
+		{"row count", func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"mark", func(p *desk.Page) { p.Rows[1].At.Pos++ }},
+		{"erase", func(p *desk.Page) { p.Rows[0].Erase = false }},
+		{"generation", func(p *desk.Page) { p.Rows[1].Card.Gen++ }},
+		{"title", func(p *desk.Page) { p.Rows[1].Card.Title += "!" }},
+	} {
+		bad := retry.Clone()
+		change.edit(&bad)
+		if err := f.dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Errorf("retry with changed %s: got %v, want ErrOrder", change.name, err)
+		}
+	}
+	tail := f.nextPage(t, 2, false)
+	if len(tail.Rows) != 2 || tail.Next != "" {
+		t.Fatalf("unexpected patch tail: %+v", tail)
+	}
+	for _, change := range []struct {
+		name string
+		edit func(*desk.Page)
+	}{
+		{"other room", func(p *desk.Page) { p.View.Room = "annex" }},
+		{"other end", func(p *desk.Page) { p.End++ }},
+		{"missing cursor", func(p *desk.Page) { p.Start = "" }},
+		{"missing row", func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"unordered second row", func(p *desk.Page) { p.Rows[1].At = p.Rows[0].At }},
+		{"already received key", func(p *desk.Page) { p.Rows[1].Card.Key = retry.Rows[1].Card.Key }},
+	} {
+		bad := tail.Clone()
+		change.edit(&bad)
+		if err := f.dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("continuation with %s: got %v, want ErrOrder", change.name, err)
+		}
+		checkShift(t, f.dock, f.before, stagedShift(1, retry, 2))
+	}
+	takeShiftPage(t, f.dock, retry)
+	takeShiftPage(t, f.dock, tail)
+	takeShiftPage(t, f.dock, tail)
+	bad := tail.Clone()
+	bad.Rows[0].Card.Rank++
+	if err := f.dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed tail: got %v, want ErrOrder", err)
+	}
+	checkShift(t, f.dock, f.after, desk.Progress{Rev: 2})
+}
+
+func TestShiftDiscard(t *testing.T) {
+	f := newShift(t)
+	first := f.nextPage(t, 2, true)
+	takeShiftPage(t, f.dock, first)
+	tail := f.nextPage(t, 2, false)
+
+	f.dock.Discard()
+	checkShift(t, f.dock, f.before, desk.Progress{Rev: 1})
+	if err := f.dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("continuation after discard: got %v, want ErrOrder", err)
+	}
+	takeShiftPage(t, f.dock, first)
+	checkShift(t, f.dock, f.before, stagedShift(1, first, 2))
+
+	f.dock.Discard()
+	patch := f.nextPage(t, 2, false)
+	takeShiftPage(t, f.dock, patch)
+	if err := f.dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("full refresh tail during patch: got %v, want ErrOrder", err)
+	}
+	tail = f.nextPage(t, 2, false)
+	takeShiftPage(t, f.dock, tail)
+	f.dock.Discard()
+	if err := f.dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("replayed tail after discard: got %v, want ErrOrder", err)
+	}
+	d := resumeShift(t, pauseShift(t, f.dock))
+	if err := d.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded tail after restart: got %v, want ErrOrder", err)
+	}
+	checkShift(t, d, f.after, desk.Progress{Rev: 2})
+}
+
+func TestShiftRefreshWithDifferentPageSize(t *testing.T) {
+	f := newShift(t)
+	takeShiftPage(t, f.dock, f.nextPage(t, 100, true))
+	// This new first page has the same range and starting cursor as the completed refresh.
+	first := f.nextPage(t, 1, true)
+	takeShiftPage(t, f.dock, first)
+	checkShift(t, f.dock, f.after, stagedShift(2, first, 1))
+	takeShiftPage(t, f.dock, f.nextPage(t, 100, false))
+	checkShift(t, f.dock, f.after, desk.Progress{Rev: 2})
+}
+
+func TestShiftEmptyPatch(t *testing.T) {
+	f := newShift(t)
+	takeShiftPage(t, f.dock, f.nextPage(t, 100, false))
+	_, err := f.db.Post(desk.Batch{Room: f.before.View.Room, Device: "press", Ticket: "empty-patch",
+		Edits: []desk.Edit{{Erase: true, Card: desk.Card{Key: "absent", Gen: 1}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := f.nextPage(t, 1, false)
+	if empty.Base != 2 || empty.End != 3 || len(empty.Rows) != 0 || empty.Next != "" {
+		t.Fatalf("unexpected empty patch: %+v", empty)
+	}
+	takeShiftPage(t, f.dock, empty)
+	d := resumeShift(t, pauseShift(t, f.dock))
+	takeShiftPage(t, d, empty)
+	want := f.after
+	want.Rev = 3
+	checkShift(t, d, want, desk.Progress{Rev: 3})
+}
+
+func TestShiftPauseDuringCommit(t *testing.T) {
+	f := newShift(t)
+	first := f.nextPage(t, 2, false)
+	takeShiftPage(t, f.dock, first)
+	tail := f.nextPage(t, 2, false)
+
+	type snapshot struct {
+		image []byte
+		err   error
+	}
+	const readers = 4
+	start := make(chan struct{})
+	snapshots := make(chan snapshot, readers)
+	for range readers {
+		go func() {
+			<-start
+			b, err := f.dock.Pause()
+			snapshots <- snapshot{b, err}
+		}()
+	}
+	close(start)
+	takeShiftPage(t, f.dock, tail)
+
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for range readers {
+		select {
+		case snap := <-snapshots:
+			if snap.err != nil {
+				t.Fatal(snap.err)
+			}
+			d := resumeShift(t, snap.image)
+			if d.Inspect().Staging {
+				checkShift(t, d, f.before, stagedShift(1, first, 2))
+			} else {
+				checkShift(t, d, f.after, desk.Progress{Rev: 2})
+			}
+			// On either side of the commit, delivering the tail must succeed.
+			takeShiftPage(t, d, tail)
+			checkShift(t, d, f.after, desk.Progress{Rev: 2})
+		case <-timeout.C:
+			t.Fatal("timed out waiting for a checkpoint during commit")
+		}
+	}
+}

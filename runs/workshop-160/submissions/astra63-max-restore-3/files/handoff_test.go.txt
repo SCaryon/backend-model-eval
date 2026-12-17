@@ -1,0 +1,308 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+var shiftView = desk.View{Room: "stage"}
+
+func postShow(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := db.Post(desk.Batch{Room: shiftView.Room, Device: "press", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func showPage(t *testing.T, db *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func checkShiftTake(t *testing.T, dock *desk.Dock, p desk.Page, want error) {
+	t.Helper()
+	if err := dock.Take(p); !errors.Is(err, want) {
+		t.Fatalf("Take(%+v) = %v, want %v", p, err, want)
+	}
+}
+
+func shiftCheckpoint(t *testing.T, dock *desk.Dock) []byte {
+	t.Helper()
+	b, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func reopenDock(t *testing.T, dock *desk.Dock) *desk.Dock {
+	t.Helper()
+	next, err := desk.Resume(shiftCheckpoint(t, dock))
+	if err != nil {
+		t.Fatalf("Resume with progress %+v: %v", dock.Inspect(), err)
+	}
+	return next
+}
+
+func afterFirstPage(base uint64, cursor string) desk.Progress {
+	return desk.Progress{Rev: 1, Staging: true, Base: base, End: 2, Cursor: cursor, Received: 2, Remaining: 2}
+}
+
+func checkShow(t *testing.T, db *desk.Desk, dock *desk.Dock, progress desk.Progress) {
+	t.Helper()
+	if got := dock.Inspect(); got != progress {
+		t.Fatalf("Inspect = %+v, want %+v", got, progress)
+	}
+	want, err := db.Preview(shiftView, progress.Rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := dock.Display()
+	if got.View != want.View || got.Rev != want.Rev || !slices.Equal(got.Sections, want.Sections) ||
+		!slices.EqualFunc(got.Cards, want.Cards, desk.Card.Equal) {
+		t.Fatalf("Display = %+v, want %+v", got, want)
+	}
+}
+
+// Both the full and incremental manifests have four rows. Only the
+// incremental one has a removal, and only the full one repeats hill.
+func changeShow(t *testing.T) (*desk.Desk, *desk.Dock) {
+	t.Helper()
+	db := desk.New()
+	postShow(t, db, "day",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 1, Album: "wall", Title: "雾", Labels: []string{"blue"}}},
+		desk.Edit{Card: desk.Card{Key: "hill", Gen: 1, Album: "wall", Rank: -1}},
+		desk.Edit{Card: desk.Card{Key: "sand", Gen: 1, Album: "floor"}})
+	dock, err := desk.Connect(shiftView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkShiftTake(t, dock, showPage(t, db, desk.Query{View: shiftView, Limit: 10}), nil)
+	postShow(t, db, "night",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 2, Album: "wall", Title: "夜雾", Labels: []string{"gray"}}},
+		desk.Edit{Erase: true, Card: desk.Card{Key: "sand", Gen: 2}},
+		desk.Edit{Card: desk.Card{Key: "pine", Gen: 1, Album: "wall"}},
+		desk.Edit{Card: desk.Card{Key: "stone", Gen: 1, Album: "floor"}})
+	return db, dock
+}
+
+func TestShiftHandoff(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		base uint64
+	}{{"full", 0}, {"delta", 1}} {
+		t.Run(test.name, func(t *testing.T) {
+			db, dock := changeShow(t)
+			q, err := dock.Request(2, test.base == 0)
+			if err != nil || q != (desk.Query{View: shiftView, Base: test.base, Limit: 2}) {
+				t.Fatal(q, err)
+			}
+			first := showPage(t, db, q)
+			checkShiftTake(t, dock, first, nil)
+			p := afterFirstPage(test.base, first.Next)
+			checkShow(t, db, dock, p)
+			dock = reopenDock(t, dock)
+			checkShow(t, db, dock, p)
+			checkShiftTake(t, dock, first, nil)
+			if _, err := dock.Request(1, true); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("full request while staging: %v", err)
+			}
+
+			postShow(t, db, "morning", desk.Edit{Card: desk.Card{Key: "sun", Gen: 1, Album: "wall"}})
+			q, err = dock.Request(1, false)
+			if err != nil || q != (desk.Query{View: shiftView, Base: test.base, Until: 2, Cursor: first.Next, Limit: 1}) {
+				t.Fatal(q, err)
+			}
+			middle := showPage(t, db, q)
+			if len(middle.Rows) != 1 || len(middle.Rows[0].Card.Labels) != 0 {
+				t.Fatalf("expected one unlabeled card, got %+v", middle)
+			}
+			middle.Rows[0].Card.Labels = nil
+			checkShiftTake(t, dock, middle, nil)
+			p.Cursor, p.Received, p.Remaining = middle.Next, 3, 1
+			dock = reopenDock(t, dock)
+			checkShiftTake(t, dock, first, desk.ErrOrder)
+			middle.Rows[0].Card.Labels = []string{}
+			checkShiftTake(t, dock, middle, nil)
+			checkShow(t, db, dock, p)
+
+			q, err = dock.Request(5, false)
+			if err != nil || q.Cursor != middle.Next || q.Base != test.base || q.Until != 2 {
+				t.Fatal(q, err)
+			}
+			_, data, err := db.Dispatch(q, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			image := shiftCheckpoint(t, dock)
+			done, err := desk.Receive(image, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkShow(t, db, done, desk.Progress{Rev: 2})
+			original, err := desk.Resume(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkShow(t, db, original, p)
+
+			tail := showPage(t, db, q)
+			checkShiftTake(t, done, tail, nil)
+			done = reopenDock(t, done)
+			checkShiftTake(t, done, middle, desk.ErrOrder)
+			checkShiftTake(t, done, tail, nil)
+			checkShow(t, db, done, desk.Progress{Rev: 2})
+			done.Discard()
+			checkShiftTake(t, done, tail, desk.ErrOrder)
+			checkShow(t, db, done, desk.Progress{Rev: 2})
+		})
+	}
+}
+
+func TestShiftRejectBadPages(t *testing.T) {
+	db, dock := changeShow(t)
+	first := showPage(t, db, desk.Query{View: shiftView, Base: 1, Limit: 2})
+	tail := showPage(t, db, desk.Query{View: shiftView, Base: 1, Limit: 2, Cursor: first.Next})
+	if len(first.Rows) != 2 || len(first.Rows[0].Card.Labels) != 1 || len(tail.Rows) != 2 {
+		t.Fatalf("unexpected delta pages %+v, %+v", first, tail)
+	}
+	checkShiftTake(t, dock, tail, desk.ErrOrder)
+	input := first.Clone()
+	checkShiftTake(t, dock, input, nil)
+	input.Rows[0].Card.Labels[0] = "red"
+	checkShiftTake(t, dock, input, desk.ErrOrder)
+	checkShiftTake(t, dock, first, nil)
+	for _, test := range []struct {
+		name   string
+		page   desk.Page
+		change func(*desk.Page)
+	}{
+		{"replay/next", first, func(p *desk.Page) { p.Next += "x" }},
+		{"replay/remaining", first, func(p *desk.Page) { p.Remaining++ }},
+		{"replay/title", first, func(p *desk.Page) { p.Rows[0].Card.Title += "!" }},
+		{"replay/generation", first, func(p *desk.Page) { p.Rows[1].Card.Gen++ }},
+		{"replay/mark", first, func(p *desk.Page) { p.Rows[1].At.Pos++ }},
+		{"continuation/view", tail, func(p *desk.Page) { p.View.Room = "other" }},
+		{"continuation/base", tail, func(p *desk.Page) { p.Base = 0 }},
+		{"continuation/end", tail, func(p *desk.Page) { p.End++ }},
+		{"continuation/cursor", tail, func(p *desk.Page) { p.Start += "x" }},
+		{"continuation/count", tail, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"continuation/order", tail, func(p *desk.Page) { p.Rows[0].At = first.Rows[1].At }},
+		{"continuation/key", tail, func(p *desk.Page) { p.Rows[1].Card.Key = first.Rows[0].Card.Key }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			restored := reopenDock(t, dock)
+			changed := test.page.Clone()
+			test.change(&changed)
+			checkShiftTake(t, restored, changed, desk.ErrOrder)
+			checkShow(t, db, restored, afterFirstPage(1, first.Next))
+			checkShiftTake(t, restored, first, nil)
+			checkShiftTake(t, restored, tail, nil)
+			checkShow(t, db, restored, desk.Progress{Rev: 2})
+		})
+	}
+	checkShiftTake(t, dock, tail, nil)
+	changed := tail.Clone()
+	changed.Rows[1].Card.Rank++
+	checkShiftTake(t, dock, changed, desk.ErrOrder)
+	dock = reopenDock(t, dock)
+	checkShiftTake(t, dock, changed, desk.ErrOrder)
+	checkShiftTake(t, dock, tail, nil)
+	checkShow(t, db, dock, desk.Progress{Rev: 2})
+}
+
+func TestShiftDiscardAndRestart(t *testing.T) {
+	db, dock := changeShow(t)
+	for _, base := range []uint64{1, 0} {
+		first := showPage(t, db, desk.Query{View: shiftView, Base: base, Limit: 2})
+		checkShiftTake(t, dock, first, nil)
+		dock.Discard()
+		checkShow(t, db, dock, desk.Progress{Rev: 1})
+		if q, err := dock.Request(3, false); err != nil || q != (desk.Query{View: shiftView, Base: 1, Limit: 3}) {
+			t.Fatal(q, err)
+		}
+		checkShiftTake(t, dock, first, nil)
+		checkShow(t, db, dock, afterFirstPage(base, first.Next))
+		dock = reopenDock(t, dock)
+		dock.Discard()
+		dock = reopenDock(t, dock)
+		checkShow(t, db, dock, desk.Progress{Rev: 1})
+	}
+}
+
+func TestShiftSingleAndEmptyTail(t *testing.T) {
+	db, dock := changeShow(t)
+	delta := showPage(t, db, desk.Query{View: shiftView, Base: 1, Limit: 10})
+	checkShiftTake(t, dock, delta, nil)
+	dock = reopenDock(t, dock)
+	checkShiftTake(t, dock, delta, nil)
+	checkShow(t, db, dock, desk.Progress{Rev: 2})
+
+	postShow(t, db, "noop", desk.Edit{Erase: true, Card: desk.Card{Key: "sand", Gen: 3}})
+	empty := showPage(t, db, desk.Query{View: shiftView, Base: 2, Limit: 1})
+	if len(empty.Rows) != 0 || empty.End != 3 {
+		t.Fatalf("expected empty advance, got %+v", empty)
+	}
+	checkShiftTake(t, dock, empty, nil)
+	checkShow(t, db, dock, desk.Progress{Rev: 3})
+	dock = reopenDock(t, dock)
+	checkShiftTake(t, dock, delta, desk.ErrOrder)
+	checkShiftTake(t, dock, empty, nil)
+	dock.Discard()
+	checkShiftTake(t, reopenDock(t, dock), empty, desk.ErrOrder)
+	checkShow(t, db, dock, desk.Progress{Rev: 3})
+}
+
+func TestShiftPauseDuringCommit(t *testing.T) {
+	db, dock := changeShow(t)
+	first := showPage(t, db, desk.Query{View: shiftView, Base: 1, Limit: 2})
+	tail := showPage(t, db, desk.Query{View: shiftView, Base: 1, Limit: 2, Cursor: first.Next})
+	checkShiftTake(t, dock, first, nil)
+	type snapshot struct {
+		image []byte
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan snapshot, 8)
+	for range cap(results) {
+		go func() {
+			<-start
+			image, err := dock.Pause()
+			results <- snapshot{image, err}
+		}()
+	}
+	close(start)
+	checkShiftTake(t, dock, tail, nil)
+	deadline := time.After(3 * time.Second)
+	for range cap(results) {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			saved, err := desk.Resume(result.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Each image must represent one side of the commit. The tail
+			// either finishes the transfer or retries the completed page.
+			if saved.Inspect().Staging {
+				checkShow(t, db, saved, afterFirstPage(1, first.Next))
+			} else {
+				checkShow(t, db, saved, desk.Progress{Rev: 2})
+			}
+			checkShiftTake(t, saved, tail, nil)
+			checkShow(t, db, saved, desk.Progress{Rev: 2})
+		case <-deadline:
+			t.Fatal("concurrent Pause did not finish")
+		}
+	}
+}

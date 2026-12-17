@@ -1,0 +1,292 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+)
+
+var stageView = desk.View{Room: "stage"}
+
+func stageCard(key string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: "north", Title: key}}
+}
+
+func stagePost(t *testing.T, d *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := d.Post(desk.Batch{Room: stageView.Room, Device: "night", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stagePull(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func takePage(t *testing.T, v *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := v.Take(p); err != nil {
+		t.Fatalf("Take base %d end %d start %q: %v", p.Base, p.End, p.Start, err)
+	}
+}
+
+func checkpoint(t *testing.T, v *desk.Dock) []byte {
+	t.Helper()
+	b, err := v.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func restart(t *testing.T, b []byte) *desk.Dock {
+	t.Helper()
+	v, err := desk.Resume(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func stageFixture(t *testing.T) (*desk.Desk, *desk.Dock) {
+	t.Helper()
+	d := desk.New()
+	stagePost(t, d, "open", stageCard("fog", 1), stageCard("hill", 1), stageCard("oak", 1))
+	v, err := desk.Connect(stageView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	takePage(t, v, stagePull(t, d, desk.Query{View: stageView, Limit: 10}))
+	stagePost(t, d, "move", stageCard("fog", 2), desk.Edit{Erase: true, Card: desk.Card{Key: "hill", Gen: 2}}, stageCard("pine", 1), stageCard("stone", 1))
+	return d, v
+}
+
+func checkSheet(t *testing.T, v *desk.Dock, want desk.Sheet) {
+	t.Helper()
+	got := v.Display()
+	if got.Rev != want.Rev || got.View != want.View || !slices.Equal(got.Sections, want.Sections) ||
+		!slices.EqualFunc(got.Cards, want.Cards, desk.Card.Equal) {
+		t.Fatalf("Display = %+v, want %+v", got, want)
+	}
+}
+
+func stagePreview(t *testing.T, d *desk.Desk, rev uint64) desk.Sheet {
+	t.Helper()
+	s, err := d.Preview(stageView, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func checkProgress(t *testing.T, v *desk.Dock, want desk.Progress) {
+	t.Helper()
+	if got := v.Inspect(); got != want {
+		t.Fatalf("Inspect = %+v, want %+v", got, want)
+	}
+}
+
+func checkRequest(t *testing.T, v *desk.Dock, full bool, want desk.Query) {
+	t.Helper()
+	got, err := v.Request(want.Limit, full)
+	if err != nil || got != want {
+		t.Fatalf("Request = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func rejectPage(t *testing.T, v *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := v.Take(p); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("unexpected page %+v: got %v, want ErrOrder", p, err)
+	}
+}
+
+func TestShiftDelivery(t *testing.T) {
+	for _, mode := range []string{"full", "delta"} {
+		t.Run(mode, func(t *testing.T) {
+			d, v := stageFixture(t)
+			old, updated := stagePreview(t, d, 1), stagePreview(t, d, 2)
+			q := desk.Query{View: stageView, Limit: 1}
+			if mode == "delta" {
+				q.Base = 1
+			}
+			checkRequest(t, v, mode == "full", q)
+			first := stagePull(t, d, q)
+			takePage(t, v, first)
+			progress := desk.Progress{Rev: 1, Staging: true, Base: q.Base, End: 2, Cursor: first.Next, Received: 1, Remaining: 3}
+			checkSheet(t, v, old)
+			checkProgress(t, v, progress)
+			v = restart(t, checkpoint(t, v))
+			checkSheet(t, v, old)
+			checkProgress(t, v, progress)
+			takePage(t, v, first)
+			for _, edit := range []func(*desk.Page){
+				func(p *desk.Page) { p.Rows[0].Card.Title += "!" },
+				func(p *desk.Page) { p.Rows[0].Card.Labels = []string{"different"} },
+				func(p *desk.Page) { p.Rows[0].At.Pos++ },
+				func(p *desk.Page) { p.Next += "x" },
+				func(p *desk.Page) { p.Remaining++ },
+				func(p *desk.Page) { p.Rows = nil },
+				func(p *desk.Page) { p.View.Album = "south" },
+			} {
+				bad := first.Clone()
+				edit(&bad)
+				rejectPage(t, v, bad)
+			}
+			takePage(t, v, first)
+			if _, err := v.Request(5, true); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("full request during staging: %v", err)
+			}
+			q.Until, q.Cursor, q.Limit = 2, first.Next, 2
+			checkRequest(t, v, false, q)
+			middle := stagePull(t, d, q)
+			bad := middle.Clone()
+			if len(bad.Rows) != 2 {
+				t.Fatalf("middle page = %+v", middle)
+			}
+			bad.Rows[1].At = bad.Rows[0].At
+			rejectPage(t, v, bad)
+			checkProgress(t, v, progress)
+			takePage(t, v, middle)
+			rejectPage(t, v, first)
+			v = restart(t, checkpoint(t, v))
+			retry := middle.Clone()
+			retry.Rows[1].Card.Labels = []string{}
+			takePage(t, v, retry)
+			progress.Cursor, progress.Received, progress.Remaining = middle.Next, 3, 1
+			checkProgress(t, v, progress)
+			checkSheet(t, v, old)
+			q.Cursor = middle.Next
+			checkRequest(t, v, false, q)
+			last := stagePull(t, d, q)
+			takePage(t, v, last)
+			takePage(t, v, last)
+			v = restart(t, checkpoint(t, v))
+			takePage(t, v, last)
+			bad = last.Clone()
+			if len(bad.Rows) != 1 {
+				t.Fatalf("last page = %+v", last)
+			}
+			bad.Rows[0].Card.Title += "!"
+			rejectPage(t, v, bad)
+			takePage(t, v, last)
+			checkProgress(t, v, desk.Progress{Rev: 2})
+			checkSheet(t, v, updated)
+			v.Discard()
+			rejectPage(t, v, last)
+			rejectPage(t, restart(t, checkpoint(t, v)), last)
+		})
+	}
+}
+
+func TestShiftDiscardAndRestart(t *testing.T) {
+	d, v := stageFixture(t)
+	old := stagePreview(t, d, 1)
+	for _, base := range []uint64{1, 0} {
+		p := stagePull(t, d, desk.Query{View: stageView, Base: base, Limit: 1})
+		takePage(t, v, p)
+		v.Discard()
+		checkProgress(t, v, desk.Progress{Rev: 1})
+		checkSheet(t, v, old)
+		checkRequest(t, v, false, desk.Query{View: stageView, Base: 1, Limit: 7})
+		v = restart(t, checkpoint(t, v))
+		takePage(t, v, p)
+		checkProgress(t, v, desk.Progress{Rev: 1, Staging: true, Base: base, End: 2, Cursor: p.Next, Received: 1, Remaining: 3})
+		v.Discard()
+	}
+}
+
+// Pass only public file formats and expected observations to the fresh process.
+type shiftFiles struct {
+	State, Delivery []byte
+	First           desk.Page
+	Old, Updated    desk.Sheet
+}
+
+func TestShiftOnSpareTerminal(t *testing.T) {
+	if slices.Contains(os.Args, "shift-spare") {
+		var f shiftFiles
+		if err := json.NewDecoder(os.Stdin).Decode(&f); err != nil {
+			t.Fatal(err)
+		}
+		v := restart(t, f.State)
+		takePage(t, v, f.First)
+		checkSheet(t, v, f.Old)
+		next, err := desk.Receive(f.State, f.Delivery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSheet(t, next, f.Updated)
+		checkSheet(t, restart(t, f.State), f.Old)
+		return
+	}
+	d, v := stageFixture(t)
+	first := stagePull(t, d, desk.Query{View: stageView, Limit: 2})
+	takePage(t, v, first)
+	q, err := v.Request(1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, delivery, err := d.Dispatch(q, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(shiftFiles{checkpoint(t, v), delivery, first, stagePreview(t, d, 1), stagePreview(t, d, 2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestShiftOnSpareTerminal$", "--", "shift-spare")
+	cmd.Stdin = bytes.NewReader(data)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("spare terminal: %v\n%s", err, out)
+	}
+}
+
+func TestShiftEmptyDeltaAcknowledgment(t *testing.T) {
+	d := desk.New()
+	row := stageCard("fog", 1)
+	stagePost(t, d, "open", row)
+	view := desk.View{Room: stageView.Room, Album: row.Card.Album}
+	v, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	takePage(t, v, stagePull(t, d, desk.Query{View: view, Limit: 1}))
+	offscreen := stageCard("hill", 1)
+	offscreen.Card.Album = "south"
+	stagePost(t, d, "south", offscreen)
+	p := stagePull(t, d, desk.Query{View: view, Base: 1, Limit: 1})
+	if len(p.Rows) != 0 || p.End != 2 {
+		t.Fatalf("empty delta = %+v", p)
+	}
+	takePage(t, v, p)
+	v = restart(t, checkpoint(t, v))
+	takePage(t, v, p)
+	checkProgress(t, v, desk.Progress{Rev: 2})
+	s, err := d.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSheet(t, v, s)
+	v.Discard()
+	rejectPage(t, v, p)
+}

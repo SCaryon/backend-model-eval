@@ -1,0 +1,312 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"slices"
+	"testing"
+)
+
+func shiftPost(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := db.Post(desk.Batch{Room: "stage", Device: "press", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shiftPull(t *testing.T, db *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func shiftTake(t *testing.T, dock *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := dock.Take(p); err != nil {
+		t.Fatalf("Take(%+v): %v", p, err)
+	}
+}
+
+func shiftPause(t *testing.T, dock *desk.Dock) []byte {
+	t.Helper()
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return blob
+}
+
+func shiftResume(t *testing.T, blob []byte) *desk.Dock {
+	t.Helper()
+	dock, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	return dock
+}
+
+// The full manifest is hill, fog, pine, stone. The delta starts with an
+// update and a removal, so a partial install affects both albums.
+func shiftSetup(t *testing.T) (*desk.Desk, *desk.Dock, desk.View) {
+	t.Helper()
+	db := desk.New()
+	view := desk.View{Room: "stage"}
+	shiftPost(t, db, "morning",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 1, Album: "a", Labels: []string{"mist"}}},
+		desk.Edit{Card: desk.Card{Key: "hill", Gen: 1, Album: "b"}},
+		desk.Edit{Card: desk.Card{Key: "lake", Gen: 1, Album: "b", Rank: -1}})
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shiftTake(t, dock, shiftPull(t, db, desk.Query{View: view, Limit: 10}))
+	shiftPost(t, db, "evening",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 2, Album: "a", Title: "雾", Labels: []string{"mist", "new"}}},
+		desk.Edit{Erase: true, Card: desk.Card{Key: "lake", Gen: 2}},
+		desk.Edit{Card: desk.Card{Key: "pine", Gen: 1, Album: "a", Rank: -1, Labels: []string{"new"}}},
+		desk.Edit{Card: desk.Card{Key: "stone", Gen: 1, Album: "b"}})
+	return db, dock, view
+}
+
+func checkShift(t *testing.T, db *desk.Desk, dock *desk.Dock, view desk.View, want desk.Progress) {
+	t.Helper()
+	if got := dock.Inspect(); got != want {
+		t.Fatalf("Inspect = %+v, want %+v", got, want)
+	}
+	sheet, err := db.Preview(view, want.Rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := dock.Display()
+	if got.View != view || got.Rev != want.Rev || !slices.Equal(got.Sections, sheet.Sections) ||
+		!slices.EqualFunc(got.Cards, sheet.Cards, desk.Card.Equal) {
+		t.Fatalf("Display = %+v, want %+v", got, sheet)
+	}
+	query := desk.Query{View: view, Base: want.Rev, Limit: 7}
+	if want.Staging {
+		query.Base, query.Until, query.Cursor = want.Base, want.End, want.Cursor
+		if _, err := dock.Request(7, true); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("full refresh during transfer: got %v, want ErrOrder", err)
+		}
+	}
+	if q, err := dock.Request(7, false); err != nil || q != query {
+		t.Fatalf("Request = %+v, %v, want %+v", q, err, query)
+	}
+}
+
+func TestShiftCheckpointAndContinue(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		base uint64
+	}{{"full", 0}, {"delta", 1}} {
+		t.Run(mode.name, func(t *testing.T) {
+			db, dock, view := shiftSetup(t)
+			q, err := dock.Request(2, mode.base == 0)
+			if err != nil || q != (desk.Query{View: view, Base: mode.base, Limit: 2}) {
+				t.Fatalf("initial Request = %+v, %v", q, err)
+			}
+			first := shiftPull(t, db, q)
+			shiftTake(t, dock, first)
+			staged := desk.Progress{Rev: 1, Staging: true, Base: mode.base, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}
+			checkShift(t, db, dock, view, staged)
+			checkpoint := shiftPause(t, dock)
+			next := shiftResume(t, checkpoint)
+			checkShift(t, db, next, view, staged)
+			shiftTake(t, next, first)
+			checkShift(t, db, next, view, staged)
+
+			// New edits must not move the end of the interrupted transfer.
+			shiftPost(t, db, "tomorrow", desk.Edit{Card: desk.Card{Key: "rain", Album: "a", Gen: 1}})
+			q, err = next.Request(1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, delivery, err := db.Dispatch(q, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, pages, err := desk.Unpack(delivery)
+			if err != nil || len(pages) != 2 {
+				t.Fatalf("Unpack: %d pages, %v", len(pages), err)
+			}
+			done, err := desk.Receive(checkpoint, delivery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkShift(t, db, shiftResume(t, checkpoint), view, staged)
+			checkShift(t, db, done, view, desk.Progress{Rev: 2})
+			done = shiftResume(t, shiftPause(t, done))
+			shiftTake(t, done, pages[1])
+			checkShift(t, db, done, view, desk.Progress{Rev: 2})
+		})
+	}
+}
+
+func TestShiftOnlyLatestPageIsARetry(t *testing.T) {
+	db, dock, view := shiftSetup(t)
+	q := desk.Query{View: view, Base: 1, Limit: 2}
+	first := shiftPull(t, db, q)
+	q.Cursor, q.Limit = first.Next, 1
+	middle := shiftPull(t, db, q)
+	q.Cursor = middle.Next
+	tail := shiftPull(t, db, q)
+	if len(first.Rows) != 2 || len(first.Rows[0].Card.Labels) != 2 || len(middle.Rows) != 1 || len(tail.Rows) != 1 {
+		t.Fatal("expected the fog update and lake removal, then pine and stone")
+	}
+	staged := desk.Progress{Rev: 1, Staging: true, Base: 1, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}
+	input := first.Clone()
+	shiftTake(t, dock, input)
+	input.Rows[0].Card.Labels[0] = "edited by caller"
+	input.Rows[0].Card.Title = "edited by caller"
+	retry := first.Clone()
+	retry.Rows[1].Card.Labels = []string{}
+	shiftTake(t, dock, retry)
+	checkShift(t, db, dock, view, staged)
+
+	for _, tc := range []struct {
+		name string
+		page desk.Page
+		edit func(*desk.Page)
+	}{
+		{"title", first, func(p *desk.Page) { p.Rows[0].Card.Title = "changed" }},
+		{"labels", first, func(p *desk.Page) { p.Rows[0].Card.Labels[1] = "old" }},
+		{"generation", first, func(p *desk.Page) { p.Rows[1].Card.Gen++ }},
+		{"position", first, func(p *desk.Page) { p.Rows[1].At.Pos++ }},
+		{"erase", first, func(p *desk.Page) { p.Rows[1].Erase = false }},
+		{"shortened", first, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"next", first, func(p *desk.Page) { p.Next = middle.Next }},
+		{"count", first, func(p *desk.Page) { p.Remaining++ }},
+		{"view", middle, func(p *desk.Page) { p.View.Label = "new" }},
+		{"base", middle, func(p *desk.Page) { p.Base = 0 }},
+		{"end", middle, func(p *desk.Page) { p.End++ }},
+		{"cursor", middle, func(p *desk.Page) { p.Start = "" }},
+		{"remaining", middle, func(p *desk.Page) { p.Remaining++ }},
+		{"duplicate key", middle, func(p *desk.Page) { p.Rows[0].Card.Key = "fog" }},
+		{"out of order", middle, func(p *desk.Page) { p.Rows[0].At = first.Rows[1].At }},
+		{"skip", tail, func(*desk.Page) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := tc.page.Clone()
+			tc.edit(&bad)
+			if err := dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("Take = %v, want ErrOrder", err)
+			}
+			checkShift(t, db, dock, view, staged)
+			shiftTake(t, dock, first)
+		})
+	}
+
+	shiftTake(t, dock, middle)
+	staged.Cursor, staged.Received, staged.Remaining = middle.Next, 3, 1
+	dock = shiftResume(t, shiftPause(t, dock))
+	if err := dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("old page: got %v, want ErrOrder", err)
+	}
+	shiftTake(t, dock, middle)
+	checkShift(t, db, dock, view, staged)
+	shiftTake(t, dock, tail)
+	dock = shiftResume(t, shiftPause(t, dock))
+	bad := tail.Clone()
+	bad.Rows[0].Card.Rank++
+	if err := dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed tail: got %v, want ErrOrder", err)
+	}
+	tail.Rows[0].Card.Labels = []string{}
+	shiftTake(t, dock, tail)
+	checkShift(t, db, dock, view, desk.Progress{Rev: 2})
+}
+
+func TestShiftDiscardRestartsFirstPage(t *testing.T) {
+	db, dock, view := shiftSetup(t)
+	first := shiftPull(t, db, desk.Query{View: view, Base: 1, Limit: 2})
+	tail := shiftPull(t, db, desk.Query{View: view, Base: 1, Cursor: first.Next, Limit: 2})
+	shiftTake(t, dock, first)
+	dock.Discard()
+	checkShift(t, db, dock, view, desk.Progress{Rev: 1})
+	if err := dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded continuation: got %v, want ErrOrder", err)
+	}
+	shiftTake(t, dock, first)
+	checkShift(t, db, dock, view, desk.Progress{
+		Rev: 1, Staging: true, Base: 1, End: 2, Cursor: first.Next, Received: 2, Remaining: 2,
+	})
+	shiftTake(t, dock, tail)
+	shiftTake(t, dock, tail)
+	dock.Discard()
+	if err := dock.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded final page: got %v, want ErrOrder", err)
+	}
+	checkShift(t, db, shiftResume(t, shiftPause(t, dock)), view, desk.Progress{Rev: 2})
+}
+
+func TestShiftSwitchFromFullToDelta(t *testing.T) {
+	db, _, view := shiftSetup(t)
+	view.Label = "new"
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Nothing matched at revision 1, but it is still the completed version.
+	shiftTake(t, dock, shiftPull(t, db, desk.Query{View: view, Until: 1, Limit: 1}))
+	first := shiftPull(t, db, desk.Query{View: view, Limit: 1})
+	shiftTake(t, dock, first)
+	dock = shiftResume(t, shiftPause(t, dock))
+	checkShift(t, db, dock, view, desk.Progress{
+		Rev: 1, Staging: true, End: 2, Cursor: first.Next, Received: 1, Remaining: 1,
+	})
+	dock.Discard()
+	checkShift(t, db, dock, view, desk.Progress{Rev: 1})
+
+	delta := shiftPull(t, db, desk.Query{View: view, Base: 1, Limit: 10})
+	shiftTake(t, dock, delta)
+	dock = shiftResume(t, shiftPause(t, dock))
+	shiftTake(t, dock, delta)
+	checkShift(t, db, dock, view, desk.Progress{Rev: 2})
+
+	// An edit outside the selection advances the revision with an empty page.
+	shiftPost(t, db, "rain", desk.Edit{Card: desk.Card{Key: "rain", Gen: 1, Album: "a"}})
+	empty := shiftPull(t, db, desk.Query{View: view, Base: 2, Limit: 1})
+	if len(empty.Rows) != 0 {
+		t.Fatalf("unexpected rows: %+v", empty.Rows)
+	}
+	shiftTake(t, dock, empty)
+	dock = shiftResume(t, shiftPause(t, dock))
+	if err := dock.Take(delta); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("previous delta: got %v, want ErrOrder", err)
+	}
+	shiftTake(t, dock, empty)
+	checkShift(t, db, dock, view, desk.Progress{Rev: 3})
+}
+
+func TestShiftPauseDuringTail(t *testing.T) {
+	db, dock, view := shiftSetup(t)
+	first := shiftPull(t, db, desk.Query{View: view, Base: 1, Limit: 1})
+	tail := shiftPull(t, db, desk.Query{View: view, Base: 1, Cursor: first.Next, Limit: 3})
+	shiftTake(t, dock, first)
+	before := desk.Progress{Rev: 1, Staging: true, Base: 1, End: 2, Cursor: first.Next, Received: 1, Remaining: 3}
+	after := desk.Progress{Rev: 2}
+
+	// A checkpoint on either side of the commit must accept the same tail.
+	for range 2 {
+		t.Run("pause", func(t *testing.T) {
+			t.Parallel()
+			saved := shiftResume(t, shiftPause(t, dock))
+			if saved.Inspect().Staging {
+				checkShift(t, db, saved, view, before)
+			} else {
+				checkShift(t, db, saved, view, after)
+			}
+			shiftTake(t, saved, tail)
+			checkShift(t, db, saved, view, after)
+		})
+		t.Run("take", func(t *testing.T) {
+			t.Parallel()
+			shiftTake(t, dock, tail)
+			checkShift(t, db, dock, view, after)
+		})
+	}
+}

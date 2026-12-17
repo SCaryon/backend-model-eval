@@ -1,0 +1,252 @@
+package desk_test
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"atelier/desk"
+)
+
+func exhibit(key string, gen uint64) desk.Edit {
+	return desk.Edit{Card: desk.Card{Album: "wall", Key: key, Gen: gen, Title: key}}
+}
+
+func postEdits(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := db.Post(desk.Batch{Room: "stage", Device: "press", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pullPage(t *testing.T, db *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func takePage(t *testing.T, dock *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := dock.Take(p); err != nil {
+		t.Fatalf("Take(start %q, remaining %d): %v", p.Start, p.Remaining, err)
+	}
+}
+
+func handoffImage(t *testing.T, dock *desk.Dock) []byte {
+	t.Helper()
+	image, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return image
+}
+
+func reopenDock(t *testing.T, image []byte) *desk.Dock {
+	t.Helper()
+	dock, err := desk.Resume(image)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	return dock
+}
+
+func checkScreen(t *testing.T, dock *desk.Dock, want desk.Sheet, progress desk.Progress) {
+	t.Helper()
+	if got := dock.Inspect(); got != progress {
+		t.Fatalf("Inspect = %+v, want %+v", got, progress)
+	}
+	got := dock.Display()
+	if got.View != want.View || got.Rev != want.Rev || !slices.Equal(got.Sections, want.Sections) ||
+		!slices.EqualFunc(got.Cards, want.Cards, desk.Card.Equal) {
+		t.Fatalf("Display = %+v, want %+v", got, want)
+	}
+}
+
+func requestPage(t *testing.T, dock *desk.Dock, want desk.Query, full bool) desk.Query {
+	t.Helper()
+	got, err := dock.Request(want.Limit, full)
+	if err != nil || got != want {
+		t.Fatalf("Request(%d, %t) = %+v, %v, want %+v", want.Limit, full, got, err, want)
+	}
+	return got
+}
+
+func TestShiftHandoff(t *testing.T) {
+	for _, mode := range []string{"full", "incremental"} {
+		t.Run(mode, func(t *testing.T) {
+			db := desk.New()
+			view := desk.View{Room: "stage"}
+			postEdits(t, db, "install", exhibit("fog", 1), exhibit("hill", 1))
+			dock, err := desk.Connect(view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			takePage(t, dock, pullPage(t, db, desk.Query{View: view, Until: 1, Limit: 10}))
+			before, err := db.Preview(view, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			postEdits(t, db, "replace", desk.Edit{Erase: true, Card: desk.Card{Key: "fog", Gen: 2}},
+				exhibit("pine", 1), exhibit("stone", 1), exhibit("reed", 1))
+			target, err := db.Preview(view, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := uint64(1)
+			full := mode == "full"
+			if full {
+				base = 0
+			}
+			first := pullPage(t, db, requestPage(t, dock, desk.Query{View: view, Base: base, Limit: 1}, full))
+			if len(first.Rows) != 1 || first.Next == "" || first.Remaining != 3 {
+				t.Fatalf("unexpected first page: %+v", first)
+			}
+			takePage(t, dock, first)
+			partial := desk.Progress{Rev: 1, Base: base, End: 2, Cursor: first.Next, Staging: true, Received: 1, Remaining: 3}
+			checkScreen(t, dock, before, partial)
+			checkpoint := handoffImage(t, dock)
+			dock = reopenDock(t, checkpoint)
+			checkScreen(t, dock, before, partial)
+			if _, err := dock.Request(1, true); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("full refresh during transfer: %v", err)
+			}
+			retry := first.Clone()
+			retry.Rows[0].Card.Labels = []string{}
+			takePage(t, dock, retry)
+			checkScreen(t, dock, before, partial)
+
+			// A cancelled first page can immediately start another transfer.
+			cancelled := reopenDock(t, checkpoint)
+			cancelled.Discard()
+			checkScreen(t, cancelled, before, desk.Progress{Rev: 1})
+			requestPage(t, cancelled, desk.Query{View: view, Base: 1, Limit: 2}, false)
+			takePage(t, cancelled, first)
+			checkScreen(t, cancelled, before, partial)
+
+			postEdits(t, db, "next-show", exhibit("dune", 1))
+			next := requestPage(t, dock, desk.Query{View: view, Base: base, Until: 2, Limit: 1, Cursor: first.Next}, false)
+			second := pullPage(t, db, next)
+			if len(second.Rows) != 1 || second.Next == "" || second.Remaining != 2 {
+				t.Fatalf("unexpected middle page: %+v", second)
+			}
+			finalQuery := desk.Query{View: view, Base: base, Until: 2, Limit: 10, Cursor: second.Next}
+			last := pullPage(t, db, finalQuery)
+			if len(last.Rows) != 2 || last.Next != "" || last.Remaining != 0 {
+				t.Fatalf("unexpected tail: %+v", last)
+			}
+			for _, change := range []func(*desk.Page){
+				func(p *desk.Page) { p.Next = second.Next },
+				func(p *desk.Page) { p.Remaining++ },
+				func(p *desk.Page) { p.Rows[0].Card.Gen++ },
+				func(p *desk.Page) { p.Rows[0].At.Pos++ },
+				func(p *desk.Page) { p.Rows = nil },
+			} {
+				wrong := first.Clone()
+				change(&wrong)
+				if err := dock.Take(wrong); !errors.Is(err, desk.ErrOrder) {
+					t.Fatalf("altered repeat accepted (%+v): %v", wrong, err)
+				}
+				checkScreen(t, dock, before, partial)
+			}
+			if err := dock.Take(last); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("skipped middle page: %v", err)
+			}
+			for _, change := range []func(*desk.Page){
+				func(p *desk.Page) { p.View.Album = "other" },
+				func(p *desk.Page) { p.Base = 1 - base },
+				func(p *desk.Page) { p.End++ },
+				func(p *desk.Page) { p.Remaining++ },
+				func(p *desk.Page) { p.Rows[0].At = first.Rows[0].At },
+				func(p *desk.Page) { p.Rows[0].Card.Key = first.Rows[0].Card.Key },
+			} {
+				wrong := second.Clone()
+				change(&wrong)
+				if err := dock.Take(wrong); !errors.Is(err, desk.ErrOrder) {
+					t.Fatalf("invalid middle page (%+v): %v", wrong, err)
+				}
+				checkScreen(t, dock, before, partial)
+			}
+			takePage(t, dock, first)
+			takePage(t, dock, second)
+			partial.Cursor, partial.Received, partial.Remaining = second.Next, 2, 2
+			dock = reopenDock(t, handoffImage(t, dock))
+			checkScreen(t, dock, before, partial)
+			takePage(t, dock, second)
+			requestPage(t, dock, finalQuery, false)
+
+			// Fail on the second row after a valid first row.
+			bad := last.Clone()
+			bad.Rows[1].At = bad.Rows[0].At
+			if err := dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("unordered tail: %v", err)
+			}
+			checkScreen(t, dock, before, partial)
+			_, parcel, err := db.Dispatch(finalQuery, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dock, err = desk.Receive(handoffImage(t, dock), parcel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := desk.Progress{Rev: 2}
+			checkScreen(t, dock, target, done)
+			dock = reopenDock(t, handoffImage(t, dock))
+			takePage(t, dock, last)
+			checkScreen(t, dock, target, done)
+			altered := last.Clone()
+			altered.Rows[1].Card.Title += "!"
+			if err := dock.Take(altered); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("altered acknowledged tail: %v", err)
+			}
+			takePage(t, dock, last)
+			dock.Discard()
+			if err := dock.Take(last); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("discarded tail: %v", err)
+			}
+			checkScreen(t, dock, target, done)
+			requestPage(t, dock, desk.Query{View: view, Base: 2, Limit: 1}, false)
+			checkScreen(t, reopenDock(t, checkpoint), before, desk.Progress{
+				Rev: 1, Base: base, End: 2, Cursor: first.Next, Staging: true, Received: 1, Remaining: 3,
+			})
+		})
+	}
+}
+
+func TestEmptyPatchAdvancesScreen(t *testing.T) {
+	db := desk.New()
+	view := desk.View{Room: "stage", Album: "wall"}
+	postEdits(t, db, "install", exhibit("hill", 1))
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := pullPage(t, db, desk.Query{View: view, Limit: 1})
+	takePage(t, dock, initial)
+	before := dock.Display()
+	offscreen := exhibit("lake", 1)
+	offscreen.Card.Album = "store"
+	postEdits(t, db, "reserve", offscreen)
+
+	empty := pullPage(t, db, desk.Query{View: view, Base: 1, Limit: 1})
+	if len(empty.Rows) != 0 || empty.End != 2 || empty.Next != "" {
+		t.Fatalf("empty incremental page: %+v", empty)
+	}
+	takePage(t, dock, empty)
+	dock = reopenDock(t, handoffImage(t, dock))
+	takePage(t, dock, empty)
+	if err := dock.Take(initial); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("older full refresh: %v", err)
+	}
+	before.Rev = 2
+	checkScreen(t, dock, before, desk.Progress{Rev: 2})
+	dock.Discard()
+	if err := dock.Take(empty); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("obsolete incremental base after discard: %v", err)
+	}
+}
