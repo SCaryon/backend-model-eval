@@ -1,0 +1,242 @@
+// This adapter receives only the local traffic plan. The host replays the
+// observed calls and recomputes all ledger effects and thresholds separately.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"notify/relay"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Offer struct {
+	At  int
+	Job relay.Job
+}
+type Ticket struct {
+	Merchant, ID           string
+	Attempt, Status, Retry int
+}
+type Scenario struct {
+	Name                            string
+	Input                           []Offer
+	Down                            map[string]int
+	Route                           []Ticket
+	Delay, Slow, CancelAt, Deadline int
+	Open                            bool
+}
+type Call struct {
+	Job           relay.Job
+	Start, End    int64
+	Status, Retry int
+	Cancelled     bool
+}
+type Trace struct {
+	Name                             string
+	Sent                             []int64
+	Calls                            []*Call
+	Closed, Cancel, Return, Observed int64
+	Report                           relay.Report
+	Error                            string
+	Overflow                         bool
+	TimedOut                         bool
+}
+type Key struct{ Merchant, ID string }
+type Answer struct {
+	Stat relay.Report
+	Err  error
+}
+
+func run(plan Scenario) Trace {
+	var lock sync.Mutex
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in := make(chan relay.Job, len(plan.Input))
+	first := make(chan struct{}, 1)
+	t := Trace{Name: plan.Name, Sent: []int64{}, Calls: []*Call{}}
+	counts := map[Key]int{}
+	base := time.Now()
+	micros := func() int64 { return time.Since(base).Microseconds() + 1 }
+	stop := func() {
+		lock.Lock()
+		if t.Cancel == 0 {
+			t.Cancel = micros()
+			cancel()
+		}
+		lock.Unlock()
+	}
+	defer stop()
+	post := func(c context.Context, j relay.Job) relay.Result {
+		lock.Lock()
+		if len(t.Calls) >= 1500 {
+			t.Overflow = true
+			lock.Unlock()
+			stop()
+			return relay.Result{}
+		}
+		k := Key{j.Merchant, j.ID}
+		counts[k]++
+		call := &Call{Job: j, Start: micros(), Status: 204}
+		t.Calls = append(t.Calls, call)
+		delay := plan.Delay
+		if call.Start < int64(plan.Down[j.Merchant])*1000 {
+			call.Status = 503
+			delay = plan.Slow
+		} else {
+			for _, r := range plan.Route {
+				if r.Merchant == j.Merchant && r.ID == j.ID && r.Attempt == counts[k] {
+					call.Status = r.Status
+					call.Retry = r.Retry
+				}
+			}
+		}
+		lock.Unlock()
+		select {
+		case <-c.Done():
+			lock.Lock()
+			call.Cancelled = true
+			call.End = micros()
+			lock.Unlock()
+			return relay.Result{}
+		case <-time.After(time.Duration(delay) * time.Millisecond):
+		}
+		lock.Lock()
+		call.End = micros()
+		if call.Status == 200 || call.Status == 204 || call.Status == 422 {
+			select {
+			case first <- struct{}{}:
+			default:
+			}
+		}
+		lock.Unlock()
+		return relay.Result{Status: call.Status, RetryAfter: time.Duration(call.Retry) * time.Millisecond}
+	}
+	doneInput := make(chan struct{})
+	go func() {
+		defer close(doneInput)
+		for _, offer := range plan.Input {
+			until := time.Duration(offer.At)*time.Millisecond - time.Since(base)
+			if until > 0 {
+				select {
+				case <-time.After(until):
+				case <-ctx.Done():
+					return
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			lock.Lock()
+			t.Sent = append(t.Sent, micros())
+			in <- offer.Job
+			lock.Unlock()
+		}
+		if plan.Open {
+			select {
+			case <-first:
+			case <-ctx.Done():
+				return
+			}
+		}
+		lock.Lock()
+		t.Closed = micros()
+		close(in)
+		lock.Unlock()
+	}()
+	result := make(chan Answer, 1)
+	go func() {
+		rep, err := relay.Run(ctx, in, post)
+		lock.Lock()
+		t.Return = micros()
+		lock.Unlock()
+		result <- Answer{rep, err}
+	}()
+	expiry := time.NewTimer(time.Duration(plan.Deadline) * time.Millisecond)
+	defer expiry.Stop()
+	var abort <-chan time.Time
+	if plan.CancelAt > 0 {
+		abort = time.After(time.Duration(plan.CancelAt) * time.Millisecond)
+	}
+	for {
+		select {
+		case a := <-result:
+			lock.Lock()
+			t.Report = a.Stat
+			switch {
+			case a.Err == nil:
+			case errors.Is(a.Err, context.Canceled):
+				t.Error = "canceled"
+			default:
+				t.Error = "other"
+			}
+			lock.Unlock()
+			goto finished
+		case <-abort:
+			stop()
+			abort = nil
+		case <-expiry.C:
+			stop()
+			lock.Lock()
+			t.TimedOut = true
+			lock.Unlock()
+			select {
+			case <-result:
+			case <-time.After(500 * time.Millisecond):
+			}
+			goto finished
+		}
+	}
+finished:
+	// Observe late work without making post-return progress count as delivery.
+	time.Sleep(35 * time.Millisecond)
+	stop()
+	<-doneInput
+	lock.Lock()
+	t.Observed = micros()
+	out := t
+	out.Calls = make([]*Call, len(t.Calls))
+	for i, c := range t.Calls {
+		item := *c
+		out.Calls[i] = &item
+	}
+	lock.Unlock()
+	return out
+}
+func highWater() int {
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		if strings.HasPrefix(s.Text(), "VmHWM:") {
+			var kb int
+			fmt.Sscanf(s.Text(), "VmHWM: %d kB", &kb)
+			return kb
+		}
+	}
+	return 0
+}
+func main() {
+	var plans []Scenario
+	if err := json.NewDecoder(os.Stdin).Decode(&plans); err != nil {
+		panic(err)
+	}
+	traces := make([]Trace, 0, len(plans))
+	for _, p := range plans {
+		traces = append(traces, run(p))
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(struct {
+		Traces []Trace
+		PeakKB int
+	}{traces, highWater()}); err != nil {
+		panic(err)
+	}
+}

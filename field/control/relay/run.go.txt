@@ -1,0 +1,102 @@
+package relay
+
+import (
+	"context"
+	"time"
+)
+
+type businessKey struct{ shop, id string }
+type queue struct {
+	jobs    []Job
+	active  bool
+	blocked time.Time
+	delay   time.Duration
+}
+type outcome struct {
+	shop   string
+	result Result
+}
+
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	seen := map[businessKey]bool{}
+	byShop := map[string]*queue{}
+	var shops []string
+	next, active, waiting := 0, 0, 0
+	returns := make(chan outcome, 4)
+	for {
+		if ctx.Err() != nil {
+			for active > 0 {
+				<-returns
+				active--
+			}
+			return report, ctx.Err()
+		}
+		if input == nil && waiting == 0 {
+			return report, nil
+		}
+		var alarm time.Time
+		for i := 0; i < len(shops) && active < 4; i++ {
+			shop := shops[next]
+			next = (next + 1) % len(shops)
+			q := byShop[shop]
+			if q.active || len(q.jobs) == 0 {
+				continue
+			}
+			if time.Now().Before(q.blocked) {
+				if alarm.IsZero() || q.blocked.Before(alarm) {
+					alarm = q.blocked
+				}
+				continue
+			}
+			q.active = true
+			active++
+			go func(j Job) { returns <- outcome{j.Merchant, post(ctx, j)} }(q.jobs[0])
+		}
+		var wake <-chan time.Time
+		if !alarm.IsZero() {
+			wake = time.After(time.Until(alarm))
+		}
+		select {
+		case <-ctx.Done():
+		case <-wake:
+		case j, ok := <-input:
+			if !ok {
+				input = nil
+				continue
+			}
+			k := businessKey{j.Merchant, j.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			q := byShop[j.Merchant]
+			if q == nil {
+				q = &queue{}
+				byShop[j.Merchant] = q
+				shops = append(shops, j.Merchant)
+			}
+			q.jobs = append(q.jobs, j)
+			waiting++
+		case d := <-returns:
+			active--
+			q := byShop[d.shop]
+			q.active = false
+			r := d.result
+			switch r.Status {
+			case 200, 204, 422:
+				if r.Status == 422 {
+					report.Rejected++
+				} else {
+					report.Delivered++
+				}
+				q.jobs = q.jobs[1:]
+				waiting--
+				q.delay = 0
+			default:
+				q.delay = min(280*time.Millisecond, max(60*time.Millisecond, q.delay*2))
+				q.blocked = time.Now().Add(max(q.delay, r.RetryAfter))
+			}
+		}
+	}
+}
