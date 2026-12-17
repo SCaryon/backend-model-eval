@@ -1,0 +1,269 @@
+package desk_test
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"atelier/desk"
+)
+
+var stageView = desk.View{Room: "stage"}
+
+func stagePost(t *testing.T, db *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := db.Post(desk.Batch{Room: stageView.Room, Device: "north", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stageTake(t *testing.T, d *desk.Dock, p desk.Page) {
+	t.Helper()
+	if err := d.Take(p); err != nil {
+		t.Fatalf("Take(%+v): %v", p, err)
+	}
+}
+
+func stagePull(t *testing.T, db *desk.Desk, d *desk.Dock, limit int, full bool) desk.Page {
+	t.Helper()
+	q, err := d.Request(limit, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Both manifests have four entries. The delta removes a card on its first
+// page, while the full refresh must drop it by replacing the entire display.
+func startShift(t *testing.T) (*desk.Desk, *desk.Dock) {
+	t.Helper()
+	db := desk.New()
+	d, err := desk.Connect(stageView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagePost(t, db, "old",
+		desk.Edit{Card: desk.Card{Key: "fog", Album: "a", Gen: 1, Title: "雾"}},
+		desk.Edit{Card: desk.Card{Key: "hill", Album: "b", Gen: 1}},
+		desk.Edit{Card: desk.Card{Key: "old", Album: "a", Gen: 1}})
+	stageTake(t, d, stagePull(t, db, d, 10, false))
+	stagePost(t, db, "new",
+		desk.Edit{Card: desk.Card{Key: "fog", Album: "b", Gen: 2, Rank: -1, Labels: []string{"night"}}},
+		desk.Edit{Erase: true, Card: desk.Card{Key: "old", Gen: 2}},
+		desk.Edit{Card: desk.Card{Key: "pine", Album: "a", Gen: 1}},
+		desk.Edit{Card: desk.Card{Key: "stone", Album: "a", Gen: 1, Labels: []string{"print"}}})
+	return db, d
+}
+
+func stageSave(t *testing.T, d *desk.Dock) []byte {
+	t.Helper()
+	data, err := d.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func stageOpen(t *testing.T, data []byte) *desk.Dock {
+	t.Helper()
+	d, err := desk.Resume(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func checkShift(t *testing.T, db *desk.Desk, d *desk.Dock, want desk.Progress) {
+	t.Helper()
+	if got := d.Inspect(); got != want {
+		t.Fatalf("progress = %+v, want %+v", got, want)
+	}
+	sheet, err := db.Preview(stageView, want.Rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := d.Display()
+	if got.Rev != want.Rev || got.View != stageView || !slices.Equal(got.Sections, sheet.Sections) ||
+		!slices.EqualFunc(got.Cards, sheet.Cards, desk.Card.Equal) {
+		t.Fatalf("display = %+v, want %+v", got, sheet)
+	}
+	q := desk.Query{View: stageView, Base: want.Rev, Limit: 3}
+	if want.Staging {
+		q.Base, q.Until, q.Cursor = want.Base, want.End, want.Cursor
+		if _, err := d.Request(3, true); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("full request during transfer: got %v, want ErrOrder", err)
+		}
+	}
+	if got, err := d.Request(3, false); err != nil || got != q {
+		t.Fatalf("request = %+v, %v, want %+v", got, err, q)
+	}
+}
+
+func TestShiftCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		full bool
+		base uint64
+	}{{"full", true, 0}, {"delta", false, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, d := startShift(t)
+			first := stagePull(t, db, d, 2, tc.full)
+			stageTake(t, d, first)
+			want := desk.Progress{Rev: 1, Staging: true, Base: tc.base, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}
+			checkShift(t, db, d, want)
+			d = stageOpen(t, stageSave(t, d))
+			checkShift(t, db, d, want)
+			stageTake(t, d, first)
+			checkShift(t, db, d, want)
+
+			stagePost(t, db, "later", desk.Edit{Card: desk.Card{Key: "sun", Album: "a", Gen: 1}})
+			second := stagePull(t, db, d, 1, false)
+			stageTake(t, d, second)
+			want.Cursor, want.Received, want.Remaining = second.Next, 3, 1
+			saved := stageSave(t, d)
+			d = stageOpen(t, saved)
+			checkShift(t, db, d, want)
+			if err := d.Take(first); !errors.Is(err, desk.ErrOrder) {
+				t.Fatalf("older page: got %v, want ErrOrder", err)
+			}
+			stageTake(t, d, second)
+			checkShift(t, db, d, want)
+
+			q, err := d.Request(3, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, data, err := db.Dispatch(q, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := desk.Receive(saved, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkShift(t, db, next, desk.Progress{Rev: 2})
+			checkShift(t, db, stageOpen(t, saved), want)
+			retry, err := desk.Receive(stageSave(t, next), data)
+			if err != nil {
+				t.Fatalf("redelivered final parcel: %v", err)
+			}
+			checkShift(t, db, retry, desk.Progress{Rev: 2})
+		})
+	}
+}
+
+func TestShiftRetryAndInvalidContinuation(t *testing.T) {
+	db, d := startShift(t)
+	first := stagePull(t, db, d, 2, true)
+	if len(first.Rows) != 2 || len(first.Rows[1].Card.Labels) != 1 {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	input := first.Clone()
+	stageTake(t, d, input)
+	input.Rows[1].Card.Labels[0] = "changed"
+	if err := d.Take(input); !errors.Is(err, desk.ErrOrder) {
+		t.Errorf("modified input: got %v, want ErrOrder", err)
+	}
+	want := desk.Progress{Rev: 1, Staging: true, End: 2, Cursor: first.Next, Received: 2, Remaining: 2}
+	tail := stagePull(t, db, d, 2, false)
+	if len(tail.Rows) != 2 {
+		t.Fatalf("unexpected final page: %+v", tail)
+	}
+	saved := stageSave(t, d)
+	for _, tc := range []struct {
+		name   string
+		page   desk.Page
+		change func(*desk.Page)
+	}{
+		{"title", first, func(p *desk.Page) { p.Rows[0].Card.Title = "changed" }},
+		{"labels", first, func(p *desk.Page) { p.Rows[1].Card.Labels[0] = "day" }},
+		{"mark", first, func(p *desk.Page) { p.Rows[0].At.Pos++ }},
+		{"erase", first, func(p *desk.Page) { p.Rows[0].Erase = true }},
+		{"next", first, func(p *desk.Page) { p.Next += "x" }},
+		{"retry count", first, func(p *desk.Page) { p.Remaining++ }},
+		{"retry length", first, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"selection", tail, func(p *desk.Page) { p.View.Room = "south" }},
+		{"cursor", tail, func(p *desk.Page) { p.Start = "" }},
+		{"base", tail, func(p *desk.Page) { p.Base = 1 }},
+		{"end", tail, func(p *desk.Page) { p.End++ }},
+		{"count", tail, func(p *desk.Page) { p.Rows = p.Rows[:1] }},
+		{"order", tail, func(p *desk.Page) { p.Rows[0], p.Rows[1] = p.Rows[1], p.Rows[0] }},
+		{"old mark", tail, func(p *desk.Page) { p.Rows[0].At = first.Rows[1].At }},
+		{"repeated key", tail, func(p *desk.Page) { p.Rows[1].Card.Key = first.Rows[0].Card.Key }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viewer := stageOpen(t, saved)
+			bad := tc.page.Clone()
+			tc.change(&bad)
+			if err := viewer.Take(bad); !errors.Is(err, desk.ErrOrder) {
+				t.Errorf("Take = %v, want ErrOrder", err)
+			}
+			checkShift(t, db, viewer, want)
+			stageTake(t, viewer, first)
+			stageTake(t, viewer, tail)
+			checkShift(t, db, viewer, desk.Progress{Rev: 2})
+		})
+	}
+	retry := first.Clone()
+	retry.Rows[0].Card.Labels = []string{}
+	stageTake(t, d, retry)
+	checkShift(t, db, d, want)
+	stageTake(t, d, tail)
+	checkShift(t, db, d, desk.Progress{Rev: 2})
+}
+
+func TestShiftFinalRetry(t *testing.T) {
+	db, d := startShift(t)
+	stageTake(t, d, stagePull(t, db, d, 2, false))
+	last := stagePull(t, db, d, 2, false)
+	if len(last.Rows) != 2 || len(last.Rows[1].Card.Labels) != 1 {
+		t.Fatalf("unexpected final page: %+v", last)
+	}
+	input := last.Clone()
+	stageTake(t, d, input)
+	input.Rows[1].Card.Labels[0] = "changed"
+	last.Rows[0].Card.Labels = []string{}
+	stageTake(t, d, last)
+	d = stageOpen(t, stageSave(t, d))
+	changed := last.Clone()
+	changed.Rows[1].Card.Rank++
+	if err := d.Take(changed); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed tail: got %v, want ErrOrder", err)
+	}
+	stageTake(t, d, last)
+	checkShift(t, db, d, desk.Progress{Rev: 2})
+	d.Discard()
+	if err := d.Take(last); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded tail: got %v, want ErrOrder", err)
+	}
+	checkShift(t, db, d, desk.Progress{Rev: 2})
+}
+
+func TestShiftDiscardAndRestart(t *testing.T) {
+	db, d := startShift(t)
+	first := stagePull(t, db, d, 2, true)
+	stageTake(t, d, first)
+	tail := stagePull(t, db, d, 2, false)
+	d.Discard()
+	checkShift(t, db, d, desk.Progress{Rev: 1})
+	if err := d.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("orphaned tail: got %v, want ErrOrder", err)
+	}
+	stageTake(t, d, first)
+	checkShift(t, db, d, desk.Progress{Rev: 1, Staging: true, End: 2, Cursor: first.Next, Received: 2, Remaining: 2})
+	d.Discard()
+	stageTake(t, d, stagePull(t, db, d, 10, false))
+	checkShift(t, db, d, desk.Progress{Rev: 2})
+
+	stagePost(t, db, "empty", desk.Edit{Erase: true, Card: desk.Card{Key: "absent", Gen: 1}})
+	empty := stagePull(t, db, d, 1, false)
+	stageTake(t, d, empty)
+	d = stageOpen(t, stageSave(t, d))
+	stageTake(t, d, empty)
+	checkShift(t, db, d, desk.Progress{Rev: 3})
+}

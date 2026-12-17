@@ -1,0 +1,1000 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func postBatch(t *testing.T, d *desk.Desk, room, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	rc, err := d.Post(desk.Batch{
+		Room:   room,
+		Device: "console",
+		Ticket: ticket,
+		Edits:  edits,
+	})
+	if err != nil {
+		t.Fatalf("Post(%s, %s) failed: %v", room, ticket, err)
+	}
+	return rc
+}
+
+func assertSheetMatches(t *testing.T, got, want desk.Sheet) {
+	t.Helper()
+	cmp, err := desk.Compare(got, want)
+	if err != nil {
+		t.Fatalf("Compare failed: %v", err)
+	}
+	if cmp.Have != cmp.Want || len(cmp.Details) != 0 {
+		t.Fatalf("display mismatch: have rev=%d want rev=%d details=%+v", cmp.Have, cmp.Want, cmp.Details)
+	}
+	if !reflect.DeepEqual(got.Sections, want.Sections) {
+		t.Fatalf("sections mismatch: got=%+v want=%+v", got.Sections, want.Sections)
+	}
+}
+
+func assertIdleProgress(t *testing.T, got desk.Progress, wantRev uint64) {
+	t.Helper()
+	want := desk.Progress{Rev: wantRev}
+	if got != want {
+		t.Fatalf("expected idle progress %+v, got %+v", want, got)
+	}
+}
+
+func syncAll(t *testing.T, db *desk.Desk, dock *desk.Dock, limit int, full bool) {
+	t.Helper()
+	first := true
+	for {
+		q, err := dock.Request(limit, first && full)
+		if err != nil {
+			t.Fatalf("Request(limit=%d, full=%v) failed: %v", limit, first && full, err)
+		}
+		first = false
+		page, err := db.Pull(q)
+		if err != nil {
+			t.Fatalf("Pull(%+v) failed: %v", q, err)
+		}
+		if err := dock.Take(page); err != nil {
+			t.Fatalf("Take failed: %v", err)
+		}
+		if !dock.Inspect().Staging {
+			return
+		}
+	}
+}
+
+// TestShiftFullRefreshPauseResume reproduces the R-407 shift-handoff incident:
+// a viewer already displaying rev 1 starts a multi-page full refresh to rev 2,
+// pauses mid-transfer, resumes on a standby terminal, replays or continues,
+// and finishes the full refresh cleanly.
+func TestShiftFullRefreshPauseResume(t *testing.T) {
+	const room = "stage"
+	view := desk.View{Room: room}
+
+	db := desk.New()
+	postBatch(t, db, room, "rev-1",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 1, Album: "main", Title: "雾-初版"}},
+		desk.Edit{Card: desk.Card{Key: "hill", Gen: 1, Album: "main", Title: "山"}},
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncAll(t, db, dock, 10, false)
+
+	rev1Want, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, dock.Display(), rev1Want)
+	assertIdleProgress(t, dock.Inspect(), 1)
+
+	postBatch(t, db, room, "rev-2",
+		desk.Edit{Card: desk.Card{Key: "fog", Gen: 2, Album: "main", Title: "雾-新版", Labels: []string{"night"}}},
+		desk.Edit{Card: desk.Card{Key: "pine", Gen: 1, Album: "main", Title: "松"}},
+		desk.Edit{Card: desk.Card{Key: "stone", Gen: 1, Album: "main", Title: "石"}},
+	)
+
+	q1, err := dock.Request(2, true)
+	if err != nil {
+		t.Fatalf("Request full failed: %v", err)
+	}
+	if q1.Base != 0 || q1.Until != 0 || q1.Cursor != "" {
+		t.Fatalf("unexpected full query: %+v", q1)
+	}
+	page1, err := db.Pull(q1)
+	if err != nil {
+		t.Fatalf("Pull page 1 failed: %v", err)
+	}
+	if len(page1.Rows) != 2 || page1.Remaining != 2 || page1.Next == "" {
+		t.Fatalf("unexpected page 1: %+v", page1)
+	}
+
+	if err := dock.Take(page1); err != nil {
+		t.Fatalf("Take page 1 failed: %v", err)
+	}
+	assertSheetMatches(t, dock.Display(), rev1Want)
+	wantStaging := desk.Progress{
+		Rev:       1,
+		Staging:   true,
+		Base:      0,
+		End:       2,
+		Cursor:    page1.Next,
+		Received:  2,
+		Remaining: 2,
+	}
+	if got := dock.Inspect(); got != wantStaging {
+		t.Fatalf("staging progress mismatch: got=%+v want=%+v", got, wantStaging)
+	}
+	if _, err := dock.Request(2, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("full request while staging should return ErrOrder, got %v", err)
+	}
+
+	checkpoint, err := dock.Pause()
+	if err != nil {
+		t.Fatalf("Pause during full refresh failed: %v", err)
+	}
+
+	standby, err := desk.Resume(checkpoint)
+	if err != nil {
+		t.Fatalf("Resume on standby failed: %v", err)
+	}
+	assertSheetMatches(t, standby.Display(), rev1Want)
+	if got := standby.Inspect(); got != wantStaging {
+		t.Fatalf("resumed progress mismatch: got=%+v want=%+v", got, wantStaging)
+	}
+	if _, err := standby.Request(2, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("full request after resume while staging should return ErrOrder, got %v", err)
+	}
+
+	// Resending page 1 on the standby terminal must be an idempotent no-op.
+	if err := standby.Take(page1); err != nil {
+		t.Fatalf("duplicate page 1 after Resume failed: %v", err)
+	}
+	if got := standby.Inspect(); got != wantStaging {
+		t.Fatalf("progress changed after duplicate page 1: got=%+v want=%+v", got, wantStaging)
+	}
+	assertSheetMatches(t, standby.Display(), rev1Want)
+
+	// Continue using the resumed terminal's Request and Receive with a zipped delivery.
+	q2, err := standby.Request(2, false)
+	if err != nil {
+		t.Fatalf("Request page 2 after Resume failed: %v", err)
+	}
+	wantQ2 := desk.Query{View: view, Base: 0, Until: 2, Limit: 2, Cursor: page1.Next}
+	if q2 != wantQ2 {
+		t.Fatalf("unexpected continuation query: got=%+v want=%+v", q2, wantQ2)
+	}
+	_, zip2, err := db.Dispatch(q2, 1)
+	if err != nil {
+		t.Fatalf("Dispatch page 2 failed: %v", err)
+	}
+	finished, err := desk.Receive(checkpoint, zip2)
+	if err != nil {
+		t.Fatalf("Receive page 2 failed: %v", err)
+	}
+	assertIdleProgress(t, finished.Inspect(), 2)
+
+	rev2Want, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, finished.Display(), rev2Want)
+
+	// Original checkpoint must still be usable independently.
+	if _, err := desk.Resume(checkpoint); err != nil {
+		t.Fatalf("original checkpoint should remain readable: %v", err)
+	}
+}
+
+// TestIncrementalStagingKeepsDisplayStable verifies that incremental pages are
+// staged without leaking onto Display until the final page is applied, both
+// in memory and across Pause/Resume.
+func TestIncrementalStagingKeepsDisplayStable(t *testing.T) {
+	const room = "north"
+	view := desk.View{Room: room, Album: "wall"}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 1, Album: "wall", Title: "A1", Labels: []string{"oil"}}},
+		desk.Edit{Card: desk.Card{Key: "b", Gen: 1, Album: "wall", Title: "B1"}},
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncAll(t, db, dock, 10, false)
+
+	rev1Want, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, dock.Display(), rev1Want)
+
+	// Rev 2 updates "a", removes "b", and adds "c" and "d" -> 4 incremental rows.
+	postBatch(t, db, room, "t2",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 2, Album: "wall", Title: "A2", Labels: []string{"oil", "frame"}}},
+		desk.Edit{Erase: true, Card: desk.Card{Key: "b", Gen: 2}},
+		desk.Edit{Card: desk.Card{Key: "c", Gen: 1, Album: "wall", Title: "C1"}},
+		desk.Edit{Card: desk.Card{Key: "d", Gen: 1, Album: "wall", Title: "D1"}},
+	)
+
+	q1, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page1, err := db.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page1.Base != 1 || page1.End != 2 || len(page1.Rows) != 2 || page1.Remaining != 2 || page1.Next == "" {
+		t.Fatalf("unexpected incremental page 1: %+v", page1)
+	}
+
+	if err := dock.Take(page1); err != nil {
+		t.Fatalf("Take incremental page 1 failed: %v", err)
+	}
+	// Display MUST still reflect rev 1 untouched while staging incremental changes.
+	assertSheetMatches(t, dock.Display(), rev1Want)
+	wantProgress := desk.Progress{
+		Rev:       1,
+		Staging:   true,
+		Base:      1,
+		End:       2,
+		Cursor:    page1.Next,
+		Received:  2,
+		Remaining: 2,
+	}
+	if got := dock.Inspect(); got != wantProgress {
+		t.Fatalf("progress mismatch: got=%+v want=%+v", got, wantProgress)
+	}
+
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, resumed.Display(), rev1Want)
+	if got := resumed.Inspect(); got != wantProgress {
+		t.Fatalf("resumed progress mismatch: got=%+v want=%+v", got, wantProgress)
+	}
+
+	// Pull and apply the final page; now all 4 changes take effect atomically.
+	q2, err := resumed.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := db.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Take(page2); err != nil {
+		t.Fatalf("Take incremental page 2 failed: %v", err)
+	}
+	assertIdleProgress(t, resumed.Inspect(), 2)
+	rev2Want, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, resumed.Display(), rev2Want)
+}
+
+// TestTailPageRetryAcrossShiftAndDiscard verifies that the latest successful
+// tail page remains idempotently retryable across Pause/Resume (including
+// nil vs empty label slices), and that Discard clears retry memory.
+func TestTailPageRetryAcrossShiftAndDiscard(t *testing.T) {
+	const room = "east"
+	view := desk.View{Room: room}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "k1", Gen: 1, Album: "a", Title: "one"}},
+	)
+	postBatch(t, db, room, "t2",
+		desk.Edit{Card: desk.Card{Key: "k2", Gen: 1, Album: "a", Title: "two"}},
+		desk.Edit{Card: desk.Card{Key: "k3", Gen: 1, Album: "a", Title: "three"}},
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sync rev 1 first.
+	pRev1, err := db.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(pRev1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental rev 1 -> rev 2 in 2 pages (limit 1).
+	q1, err := dock.Request(1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc1, err := db.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(inc1); err != nil {
+		t.Fatal(err)
+	}
+	q2, err := dock.Request(1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc2, err := db.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(inc2); err != nil {
+		t.Fatal(err)
+	}
+	assertIdleProgress(t, dock.Inspect(), 2)
+
+	// Pause after completion and resume on a fresh terminal.
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact tail page resend after Resume must succeed.
+	if err := resumed.Take(inc2); err != nil {
+		t.Fatalf("tail page retry after Resume failed: %v", err)
+	}
+	// Equivalent empty label slice ([]string{} vs nil) must also be accepted as exact retry.
+	inc2EmptyLabels := clonePage(inc2)
+	inc2EmptyLabels.Rows[0].Card.Labels = []string{}
+	if err := resumed.Take(inc2EmptyLabels); err != nil {
+		t.Fatalf("tail page retry with empty non-nil labels failed: %v", err)
+	}
+	// Earlier page inc1 is NOT the latest page and must be rejected.
+	if err := resumed.Take(inc1); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("stale page inc1 should fail with ErrOrder, got %v", err)
+	}
+	// Resending tail page via Receive must also succeed.
+	_, zipTail, err := db.Dispatch(q2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.Receive(blob, zipTail); err != nil {
+		t.Fatalf("Receive with duplicate tail page failed: %v", err)
+	}
+
+	// Discard must clear retry memory while preserving the completed display.
+	resumed.Discard()
+	assertIdleProgress(t, resumed.Inspect(), 2)
+	rev2Want, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, resumed.Display(), rev2Want)
+
+	if err := resumed.Take(inc2); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("tail page retry after Discard should fail with ErrOrder, got %v", err)
+	}
+
+	// Persist after Discard and verify retry memory stays cleared on reopen.
+	afterDiscard, err := resumed.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := desk.Resume(afterDiscard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Take(inc2); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("tail page retry after Discard+Pause+Resume should fail with ErrOrder, got %v", err)
+	}
+}
+
+// TestExactPageMatchRequiredForRetry verifies that only an identical copy of
+// the latest accepted page is treated as an idempotent retry. Pages sharing
+// (Base, End, Start) with altered rows, metadata, or limits must not be
+// silently swallowed.
+func TestExactPageMatchRequiredForRetry(t *testing.T) {
+	const room = "south"
+	view := desk.View{Room: room}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "k1", Gen: 1, Album: "a", Title: "one"}},
+		desk.Edit{Card: desk.Card{Key: "k2", Gen: 1, Album: "a", Title: "two", Labels: []string{"p"}}},
+		desk.Edit{Card: desk.Card{Key: "k3", Gen: 1, Album: "a", Title: "three"}},
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := db.Pull(desk.Query{View: view, Base: 0, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(p1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Check modified pages sharing (View, Base, End, Start) during staging.
+	checkRejected := func(target *desk.Dock, label string, bad desk.Page) {
+		t.Helper()
+		beforeProg := target.Inspect()
+		beforeDisp := target.Display()
+		if err := target.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("%s: expected ErrOrder, got %v", label, err)
+		}
+		if target.Inspect() != beforeProg {
+			t.Fatalf("%s: progress mutated on error: got=%+v want=%+v", label, target.Inspect(), beforeProg)
+		}
+		assertSheetMatches(t, target.Display(), beforeDisp)
+	}
+
+	badTitle := clonePage(p1)
+	badTitle.Rows[0].Card.Title = "tampered"
+	checkRejected(dock, "modified title", badTitle)
+
+	badLabels := clonePage(p1)
+	badLabels.Rows[0].Card.Labels = []string{"extra"}
+	checkRejected(dock, "modified labels", badLabels)
+
+	badRem := clonePage(p1)
+	badRem.Remaining = p1.Remaining + 1
+	checkRejected(dock, "modified remaining", badRem)
+
+	badNext := clonePage(p1)
+	badNext.Next = p1.Next + "x"
+	checkRejected(dock, "modified next cursor", badNext)
+
+	shorterPull, err := db.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRejected(dock, "different limit same start", shorterPull)
+
+	// Equivalent empty label slice on k1 (nil -> []string{}) must succeed.
+	equiv := clonePage(p1)
+	equiv.Rows[0].Card.Labels = []string{}
+	if err := dock.Take(equiv); err != nil {
+		t.Fatalf("equivalent empty label slice retry failed: %v", err)
+	}
+
+	// Complete the transfer with page 2, then verify modified tail page is rejected
+	// both before and after Pause/Resume.
+	p2, err := db.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 2, Cursor: p1.Next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(p2); err != nil {
+		t.Fatal(err)
+	}
+
+	badTail := clonePage(p2)
+	badTail.Rows[0].Card.Title = "altered-tail"
+	checkRejected(dock, "modified tail before pause", badTail)
+
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRejected(resumed, "modified tail after resume", badTail)
+	if err := resumed.Take(p2); err != nil {
+		t.Fatalf("exact tail retry after resume failed: %v", err)
+	}
+
+	// Single-page full sync at rev 1 followed by a new multi-page full refresh
+	// at the same rev 1 must NOT be swallowed as a duplicate of the single-page sync.
+	singleDock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullAll, err := db.Pull(desk.Query{View: view, Base: 0, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := singleDock.Take(fullAll); err != nil {
+		t.Fatal(err)
+	}
+	qRefresh, err := singleDock.Request(1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshP1, err := db.Pull(qRefresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := singleDock.Take(refreshP1); err != nil {
+		t.Fatalf("new multi-page full refresh at same rev failed: %v", err)
+	}
+	if !singleDock.Inspect().Staging || singleDock.Inspect().Received != 1 || singleDock.Inspect().Remaining != 2 {
+		t.Fatalf("expected staging for new full refresh, got %+v", singleDock.Inspect())
+	}
+}
+
+// TestDiscardAllowsRestartAndModeSwitch verifies that Discard resets both
+// staged pages and the last-page retry record, allowing the operator to resend
+// the first page or switch between full refresh and incremental delivery.
+func TestDiscardAllowsRestartAndModeSwitch(t *testing.T) {
+	const room = "gallery"
+	view := desk.View{Room: room}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 1, Album: "x", Title: "A1"}},
+		desk.Edit{Card: desk.Card{Key: "b", Gen: 1, Album: "x", Title: "B1"}},
+	)
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncAll(t, db, dock, 10, false)
+	rev1Want, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postBatch(t, db, room, "t2",
+		desk.Edit{Card: desk.Card{Key: "c", Gen: 1, Album: "x", Title: "C1"}},
+		desk.Edit{Card: desk.Card{Key: "d", Gen: 1, Album: "x", Title: "D1"}},
+	)
+
+	// Start a 2-page full refresh, take page 1, Pause/Resume, then Discard.
+	qFull1, err := dock.Request(2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullP1, err := db.Pull(qFull1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(fullP1); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dock, err = desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dock.Discard()
+	assertIdleProgress(t, dock.Inspect(), 1)
+	assertSheetMatches(t, dock.Display(), rev1Want)
+
+	// Resending the exact same first page fullP1 after Discard must actually
+	// start a new staging session (not be ignored as a duplicate).
+	if err := dock.Take(fullP1); err != nil {
+		t.Fatalf("re-sending first page after Discard failed: %v", err)
+	}
+	if !dock.Inspect().Staging || dock.Inspect().Received != 2 || dock.Inspect().Remaining != 2 {
+		t.Fatalf("first page after Discard was not staged: %+v", dock.Inspect())
+	}
+
+	// Discard again and switch from full refresh to incremental delivery.
+	dock.Discard()
+	qInc1, err := dock.Request(1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qInc1.Base != 1 || qInc1.Until != 0 || qInc1.Cursor != "" {
+		t.Fatalf("expected incremental query from rev 1 after Discard, got %+v", qInc1)
+	}
+	incP1, err := db.Pull(qInc1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(incP1); err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, dock.Display(), rev1Want)
+
+	// Discard mid-incremental and switch back to full refresh to completion.
+	dock.Discard()
+	assertIdleProgress(t, dock.Inspect(), 1)
+	assertSheetMatches(t, dock.Display(), rev1Want)
+
+	syncAll(t, db, dock, 2, true)
+	assertIdleProgress(t, dock.Inspect(), 2)
+	rev2Want, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, dock.Display(), rev2Want)
+}
+
+// TestEmptyTailAndEmptyFullSyncAcrossShift checks version advancement via an
+// empty incremental page and clearing a non-empty screen via an empty full sync.
+func TestEmptyTailAndEmptyFullSyncAcrossShift(t *testing.T) {
+	const room = "hall"
+	viewA := desk.View{Room: room, Album: "a"}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "x", Gen: 1, Album: "a", Title: "X1"}},
+	)
+	dock, err := desk.Connect(viewA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncAll(t, db, dock, 10, false)
+
+	// Rev 2 edits only album "b", so viewA gets an empty incremental page advancing rev 1 -> 2.
+	postBatch(t, db, room, "t2",
+		desk.Edit{Card: desk.Card{Key: "y", Gen: 1, Album: "b", Title: "Y1"}},
+	)
+	qEmpty, err := dock.Request(10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyInc, err := db.Pull(qEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyInc.Rows) != 0 || emptyInc.Base != 1 || emptyInc.End != 2 {
+		t.Fatalf("unexpected empty incremental page: %+v", emptyInc)
+	}
+	if err := dock.Take(emptyInc); err != nil {
+		t.Fatal(err)
+	}
+	assertIdleProgress(t, dock.Inspect(), 2)
+	rev2Want, err := db.Preview(viewA, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, dock.Display(), rev2Want)
+
+	// Pause + Resume preserves retry semantics for the empty tail page.
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Take(emptyInc); err != nil {
+		t.Fatalf("empty tail retry after Resume failed: %v", err)
+	}
+	resumed.Discard()
+	if err := resumed.Take(emptyInc); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("empty tail retry after Discard should fail with ErrOrder, got %v", err)
+	}
+
+	// Rev 3 erases "x"; a full refresh delivers an empty page that clears the screen.
+	postBatch(t, db, room, "t3",
+		desk.Edit{Erase: true, Card: desk.Card{Key: "x", Gen: 2}},
+	)
+	qFullEmpty, err := resumed.Request(10, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyFull, err := db.Pull(qFullEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyFull.Rows) != 0 || emptyFull.Base != 0 || emptyFull.End != 3 {
+		t.Fatalf("unexpected empty full page: %+v", emptyFull)
+	}
+	if err := resumed.Take(emptyFull); err != nil {
+		t.Fatal(err)
+	}
+	assertIdleProgress(t, resumed.Inspect(), 3)
+	if len(resumed.Display().Cards) != 0 || resumed.Display().Rev != 3 {
+		t.Fatalf("expected empty display at rev 3, got %+v", resumed.Display())
+	}
+
+	blob3, err := resumed.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened3, err := desk.Resume(blob3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened3.Take(emptyFull); err != nil {
+		t.Fatalf("empty full tail retry after Resume failed: %v", err)
+	}
+}
+
+// TestReceiveMisoperationsAndImageValidation checks error recovery on invalid
+// pages, overlapping zipped deliveries, caller mutation isolation, and corrupt
+// checkpoints.
+func TestReceiveMisoperationsAndImageValidation(t *testing.T) {
+	const room = "vault"
+	view := desk.View{Room: room, Album: "main"}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 1, Album: "main", Title: "A", Labels: []string{"l1"}}},
+		desk.Edit{Card: desk.Card{Key: "b", Gen: 1, Album: "main", Title: "B"}},
+		desk.Edit{Card: desk.Card{Key: "c", Gen: 1, Album: "main", Title: "C"}},
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := db.Pull(desk.Query{View: view, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := db.Pull(desk.Query{View: view, Until: p1.End, Limit: 1, Cursor: p1.Next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3, err := db.Pull(desk.Query{View: view, Until: p1.End, Limit: 1, Cursor: p2.Next})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating caller's Page after Take must not corrupt internal state.
+	p1Input := clonePage(p1)
+	if err := dock.Take(p1Input); err != nil {
+		t.Fatal(err)
+	}
+	p1Input.Rows[0].Card.Title = "MUTATED"
+	p1Input.Rows[0].Card.Labels[0] = "MUTATED"
+
+	// Invalid subsequent pages must return ErrOrder and preserve staging progress.
+	badCases := []struct {
+		name string
+		page desk.Page
+	}{
+		{"skip to page 3", p3},
+		{"wrong view", func() desk.Page {
+			x := clonePage(p2)
+			x.View.Album = "other"
+			return x
+		}()},
+		{"erase in full sync", func() desk.Page {
+			x := clonePage(p2)
+			x.Rows[0].Erase = true
+			x.Rows[0].Card = desk.Card{Key: x.Rows[0].Card.Key, Gen: x.Rows[0].Card.Gen}
+			return x
+		}()},
+		{"duplicate key from earlier page", func() desk.Page {
+			x := clonePage(p2)
+			x.Rows[0].Card.Key = p1.Rows[0].Card.Key
+			return x
+		}()},
+		{"non-monotonic mark", func() desk.Page {
+			x := clonePage(p2)
+			x.Rows[0].At = p1.Rows[0].At
+			return x
+		}()},
+		{"wrong remaining", func() desk.Page {
+			x := clonePage(p2)
+			x.Remaining = p2.Remaining + 1
+			return x
+		}()},
+		{"wrong end", func() desk.Page {
+			x := clonePage(p2)
+			x.End = p2.End + 1
+			return x
+		}()},
+		{"wrong base", func() desk.Page {
+			x := clonePage(p2)
+			x.Base = 1
+			return x
+		}()},
+	}
+	for _, tc := range badCases {
+		if err := dock.Take(tc.page); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("%s: expected ErrOrder, got %v", tc.name, err)
+		}
+	}
+
+	// Original p1 must still match (caller mutation did not leak).
+	if err := dock.Take(p1); err != nil {
+		t.Fatalf("exact p1 retry failed after caller mutation: %v", err)
+	}
+
+	// Overlapping delivery [p1, p2, p3] applied via Receive onto checkpoint at p1 succeeds.
+	cp1, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, zipAll, err := db.Dispatch(desk.Query{View: view, Limit: 1}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed, err := desk.Receive(cp1, zipAll)
+	if err != nil {
+		t.Fatalf("Receive overlapping delivery [p1,p2,p3] failed: %v", err)
+	}
+	assertIdleProgress(t, completed.Inspect(), 1)
+	wantSheet, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSheetMatches(t, completed.Display(), wantSheet)
+
+	// Mutating Display result must not affect future Display calls.
+	shown := completed.Display()
+	shown.Cards[0].Title = "CORRUPT"
+	shown.Cards[0].Labels[0] = "CORRUPT"
+	assertSheetMatches(t, completed.Display(), wantSheet)
+
+	// Rewinding End below current Rev must be rejected.
+	if err := completed.Take(desk.Page{View: view, Base: 0, End: 0}); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("rewinding End below Rev should return ErrOrder, got %v", err)
+	}
+
+	// Rejecting a mismatched zip in Receive must leave checkpoint untouched.
+	_, wrongViewZip, err := db.Dispatch(desk.Query{View: desk.View{Room: room, Album: "other"}, Limit: 1}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.Receive(cp1, wrongViewZip); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("Receive with wrong view should return ErrOrder, got %v", err)
+	}
+
+	// Cross-type and truncated images must fail with ErrImage.
+	roomBlob, err := db.Save(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.Resume(roomBlob); !errors.Is(err, desk.ErrImage) {
+		t.Fatalf("Resume(roomBlob) expected ErrImage, got %v", err)
+	}
+	if _, err := desk.Open(cp1); !errors.Is(err, desk.ErrImage) {
+		t.Fatalf("Open(viewerBlob) expected ErrImage, got %v", err)
+	}
+	if _, err := desk.Resume(cp1[:len(cp1)-1]); !errors.Is(err, desk.ErrImage) {
+		t.Fatalf("Resume(truncated) expected ErrImage, got %v", err)
+	}
+	if _, err := desk.Resume(nil); !errors.Is(err, desk.ErrImage) {
+		t.Fatalf("Resume(nil) expected ErrImage, got %v", err)
+	}
+}
+
+// TestDockConcurrentSafety exercises concurrent reads, pauses, takes, and
+// discards on a single Dock to verify race safety and atomic display snapshots.
+func TestDockConcurrentSafety(t *testing.T) {
+	const room = "conc"
+	view := desk.View{Room: room}
+
+	db := desk.New()
+	postBatch(t, db, room, "t1",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 1, Album: "m", Title: "A1"}},
+		desk.Edit{Card: desk.Card{Key: "b", Gen: 1, Album: "m", Title: "B1"}},
+	)
+	postBatch(t, db, room, "t2",
+		desk.Edit{Card: desk.Card{Key: "a", Gen: 2, Album: "m", Title: "A2"}},
+		desk.Edit{Card: desk.Card{Key: "c", Gen: 1, Album: "m", Title: "C1"}},
+		desk.Edit{Card: desk.Card{Key: "d", Gen: 1, Album: "m", Title: "D1"}},
+	)
+
+	rev1, err := db.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev2, err := db.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pRev1, err := db.Pull(desk.Query{View: view, Until: 1, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc1, err := db.Pull(desk.Query{View: view, Base: 1, Until: 2, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full1, err := db.Pull(desk.Query{View: view, Base: 0, Until: 2, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full2, err := db.Pull(desk.Query{View: view, Base: 0, Until: 2, Limit: 2, Cursor: full1.Next})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(pRev1); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	done := make(chan struct{})
+
+	// Readers continuously inspect, display, and pause/resume while writer cycles states.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				sheet := dock.Display()
+				switch sheet.Rev {
+				case 1:
+					if cmp, err := desk.Compare(sheet, rev1); err != nil || len(cmp.Details) != 0 {
+						errCh <- errors.New("rev 1 display leaked staged changes")
+						return
+					}
+				case 2:
+					if cmp, err := desk.Compare(sheet, rev2); err != nil || len(cmp.Details) != 0 {
+						errCh <- errors.New("rev 2 display mismatch")
+						return
+					}
+				default:
+					errCh <- errors.New("unexpected rev in display")
+					return
+				}
+				_ = dock.Inspect()
+				_, _ = dock.Request(2, false)
+				blob, err := dock.Pause()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := desk.Resume(blob); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+
+	// Writer repeatedly stages incremental and full refreshes, discards, and finishes.
+	for i := 0; i < 20; i++ {
+		_ = dock.Take(inc1)
+		dock.Discard()
+		_ = dock.Take(full1)
+		_ = dock.Take(full1)
+		dock.Discard()
+	}
+	if err := dock.Take(full1); err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(full2); err != nil {
+		t.Fatal(err)
+	}
+
+	close(done)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	assertIdleProgress(t, dock.Inspect(), 2)
+	assertSheetMatches(t, dock.Display(), rev2)
+}
+
+func clonePage(p desk.Page) desk.Page {
+	out := p
+	out.Rows = slices.Clone(p.Rows)
+	for i := range out.Rows {
+		out.Rows[i].Card.Labels = slices.Clone(out.Rows[i].Card.Labels)
+	}
+	return out
+}

@@ -1,0 +1,997 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func encodeP1(parts ...string) string {
+	data, err := json.Marshal(parts)
+	if err != nil {
+		panic(err)
+	}
+	return "p1." + base64.RawURLEncoding.EncodeToString(data)
+}
+
+func encodeRawCursor(prefix, rawJSON string) string {
+	return prefix + base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+}
+
+func mustPost(t *testing.T, d *desk.Desk, room, device, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(desk.Batch{Room: room, Device: device, Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatalf("Post(%s/%s/%s): %v", room, device, ticket, err)
+	}
+	return r
+}
+
+func putCard(key string, gen uint64, album string, rank int, title string, labels ...string) desk.Edit {
+	return desk.Edit{
+		Card: desk.Card{
+			Key:    key,
+			Gen:    gen,
+			Album:  album,
+			Rank:   rank,
+			Title:  title,
+			Labels: labels,
+		},
+	}
+}
+
+func dropCard(key string, gen uint64) desk.Edit {
+	return desk.Edit{
+		Erase: true,
+		Card:  desk.Card{Key: key, Gen: gen},
+	}
+}
+
+func rowKeys(rows []desk.Change) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.Card.Key
+	}
+	return out
+}
+
+func TestLegacyRiverHandover(t *testing.T) {
+	const riverArchive = `{
+  "Format": "atelier/1",
+  "Room": "river",
+  "Cut": 1,
+  "Batches": [
+    {
+      "Room": "river",
+      "Device": "east",
+      "Ticket": "a7",
+      "Edits": [
+        {"Card": {"Key": "pier", "Gen": 1, "Album": "private", "Labels": ["paper"]}},
+        {"Card": {"Key": "dawn", "Gen": 1, "Album": "ink", "Labels": ["paper"]}},
+        {"Card": {"Key": "plum", "Gen": 1, "Album": "ink", "Labels": ["paper"]}},
+        {"Card": {"Key": "fern", "Gen": 1, "Album": "ink", "Labels": ["paper"]}},
+        {"Card": {"Key": "hill", "Gen": 1, "Album": "ink", "Labels": ["paper"]}}
+      ]
+    },
+    {
+      "Room": "river",
+      "Device": "east",
+      "Ticket": "a8",
+      "Edits": [
+        {"Card": {"Key": "breeze", "Gen": 1, "Album": "ink", "Labels": ["paper"]}}
+      ]
+    }
+  ]
+}`
+
+	db, err := desk.Load("river", []byte(riverArchive))
+	if err != nil {
+		t.Fatalf("Load legacy river archive: %v", err)
+	}
+	view := desk.View{Room: "river", Album: "ink"}
+
+	// Also verify round-tripping through Save/Open preserves legacy continuation behavior.
+	saved, err := db.Save("river")
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reopened, err := desk.Open(saved)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	p1Cursor := encodeP1("river", "ink", "", "0", "1", "1")
+	for _, tc := range []struct {
+		name string
+		src  *desk.Desk
+	}{
+		{name: "legacy-loaded", src: db},
+		{name: "saved-reopened", src: reopened},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Page 2 via p1. cursor, limit changed to 2, Until omitted (0).
+			p2, err := tc.src.Pull(desk.Query{
+				View:   view,
+				Base:   0,
+				Until:  0,
+				Limit:  2,
+				Cursor: p1Cursor,
+			})
+			if err != nil {
+				t.Fatalf("Pull with p1 cursor: %v", err)
+			}
+			if p2.View != view || p2.Base != 0 || p2.End != 1 {
+				t.Fatalf("unexpected header: %+v", p2)
+			}
+			if p2.Start != p1Cursor {
+				t.Fatalf("Start = %q, want %q", p2.Start, p1Cursor)
+			}
+			if p2.Remaining != 1 {
+				t.Fatalf("Remaining = %d, want 1", p2.Remaining)
+			}
+			if !strings.HasPrefix(p2.Next, "p2.") {
+				t.Fatalf("Next = %q, want p2. prefix", p2.Next)
+			}
+			if got := rowKeys(p2.Rows); !reflect.DeepEqual(got, []string{"plum", "fern"}) {
+				t.Fatalf("page 2 keys = %v, want [plum fern]", got)
+			}
+
+			// Page 3 via returned p2. cursor, still with Until=0: must remain pinned to rev 1 (no breeze).
+			p3, err := tc.src.Pull(desk.Query{
+				View:   view,
+				Base:   0,
+				Until:  0,
+				Limit:  2,
+				Cursor: p2.Next,
+			})
+			if err != nil {
+				t.Fatalf("Pull with p2 cursor: %v", err)
+			}
+			if p3.View != view || p3.Base != 0 || p3.End != 1 {
+				t.Fatalf("unexpected final header: %+v", p3)
+			}
+			if p3.Start != p2.Next || p3.Next != "" || p3.Remaining != 0 {
+				t.Fatalf("unexpected final pagination: Start=%q Next=%q Remaining=%d", p3.Start, p3.Next, p3.Remaining)
+			}
+			if got := rowKeys(p3.Rows); !reflect.DeepEqual(got, []string{"hill"}) {
+				t.Fatalf("page 3 keys = %v, want [hill]", got)
+			}
+
+			// Full handover end-to-end on a Dock paused after receiving page 1 (dawn) with p1. cursor.
+			firstPage, err := tc.src.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 1})
+			if err != nil {
+				t.Fatalf("Pull first page: %v", err)
+			}
+			firstPage.Next = p1Cursor
+
+			dock, err := desk.Connect(view)
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			if err := dock.Take(firstPage); err != nil {
+				t.Fatalf("Take first page: %v", err)
+			}
+			checkpoint, err := dock.Pause()
+			if err != nil {
+				t.Fatalf("Pause: %v", err)
+			}
+			resumed, err := desk.Resume(checkpoint)
+			if err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			req, err := resumed.Request(2, false)
+			if err != nil {
+				t.Fatalf("Request: %v", err)
+			}
+			req.Until = 0 // Simulate operator omitting Until on new device.
+			delivery, zipData, err := tc.src.Dispatch(req, 10)
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if delivery.End != 1 || delivery.Files != 2 || delivery.Entries != 3 || delivery.Next != "" {
+				t.Fatalf("unexpected delivery: %+v", delivery)
+			}
+			doneDock, err := desk.Receive(checkpoint, zipData)
+			if err != nil {
+				t.Fatalf("Receive: %v", err)
+			}
+			if doneDock.Inspect().Staging || doneDock.Display().Rev != 1 {
+				t.Fatalf("unexpected dock state: %+v", doneDock.Inspect())
+			}
+			wantRev1, err := tc.src.Preview(view, 1)
+			if err != nil {
+				t.Fatalf("Preview(1): %v", err)
+			}
+			cmp1, err := desk.Compare(doneDock.Display(), wantRev1)
+			if err != nil || cmp1.Have != 1 || cmp1.Want != 1 || len(cmp1.Details) != 0 {
+				t.Fatalf("Compare rev 1: %+v err=%v", cmp1, err)
+			}
+
+			// Incremental sync from rev 1 -> rev 2 now brings in breeze cleanly.
+			incQ, err := doneDock.Request(10, false)
+			if err != nil {
+				t.Fatalf("Request incremental: %v", err)
+			}
+			incPage, err := tc.src.Pull(incQ)
+			if err != nil {
+				t.Fatalf("Pull incremental: %v", err)
+			}
+			if incPage.Base != 1 || incPage.End != 2 || !reflect.DeepEqual(rowKeys(incPage.Rows), []string{"breeze"}) {
+				t.Fatalf("unexpected incremental page: %+v", incPage)
+			}
+			if err := doneDock.Take(incPage); err != nil {
+				t.Fatalf("Take incremental: %v", err)
+			}
+			wantRev2, err := tc.src.Preview(view, 2)
+			if err != nil {
+				t.Fatalf("Preview(2): %v", err)
+			}
+			cmp2, err := desk.Compare(doneDock.Display(), wantRev2)
+			if err != nil || cmp2.Have != 2 || cmp2.Want != 2 || len(cmp2.Details) != 0 {
+				t.Fatalf("Compare rev 2: %+v err=%v", cmp2, err)
+			}
+		})
+	}
+}
+
+func TestP1DeltaWithRemovalsAndReopen(t *testing.T) {
+	d := desk.New()
+	const room = "harbor"
+	view := desk.View{Room: room, Album: "hall", Label: "fine"}
+
+	// Rev 1: baseline with two visible cards (keep, leave) and one outside view (side).
+	mustPost(t, d, room, "d1", "t1",
+		putCard("side", 1, "other", 0, "outside", "fine"),
+		putCard("leave", 1, "hall", 0, "will leave", "fine"),
+		putCard("erase_me", 1, "hall", 1, "will erase", "fine"),
+		putCard("keep", 1, "hall", 2, "stays", "fine"),
+	)
+
+	// Rev 2:
+	// - pos 1: outside card updated (must not count in p1 offset)
+	// - pos 2: transient card enters view (will leave in rev 3 -> omitted)
+	// - pos 3: leave moves out of label "fine" -> Erase at (2,3)
+	// - pos 4: fresh enters view -> updated again in rev 3 -> final at (3,3)
+	mustPost(t, d, room, "d1", "t2",
+		putCard("side", 2, "other", 0, "still outside", "fine"),
+		putCard("temp", 1, "hall", 0, "brief", "fine"),
+		putCard("leave", 2, "hall", 0, "moved label", "draft"),
+		putCard("fresh", 1, "hall", 3, "v1", "fine"),
+	)
+
+	// Rev 3:
+	// - pos 1: temp leaves view -> omitted completely
+	// - pos 2: erase_me deleted -> Erase at (3,2)
+	// - pos 3: fresh updated -> Put at (3,3)
+	// - pos 4: join enters view -> Put at (3,4)
+	mustPost(t, d, room, "d1", "t3",
+		dropCard("temp", 2),
+		dropCard("erase_me", 2),
+		putCard("fresh", 2, "hall", 3, "v2", "fine"),
+		putCard("join", 1, "hall", 4, "new", "fine"),
+	)
+
+	// Rev 4 (after handover End=3): must NOT leak into Base=1..End=3 continuations.
+	mustPost(t, d, room, "d1", "t4",
+		putCard("late", 1, "hall", 5, "after handover", "fine"),
+		dropCard("keep", 2),
+	)
+
+	// Trim to Base=1 (keeps rev 1 snapshot + frames 2,3,4) and reopen across process boundary.
+	if err := d.Trim(room, 1); err != nil {
+		t.Fatalf("Trim(1): %v", err)
+	}
+	blob, err := d.Save(room)
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	d, err = desk.Load(room, blob)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Expected full delta manifest for Base=1..End=3:
+	// 0: leave (Erase @ 2:3)
+	// 1: erase_me (Erase @ 3:2)
+	// 2: fresh (Put @ 3:3)
+	// 3: join (Put @ 3:4)
+	fullDelta, err := d.Pull(desk.Query{View: view, Base: 1, Until: 3, Limit: 10})
+	if err != nil {
+		t.Fatalf("Pull full delta: %v", err)
+	}
+	wantKeys := []string{"leave", "erase_me", "fresh", "join"}
+	if got := rowKeys(fullDelta.Rows); !reflect.DeepEqual(got, wantKeys) {
+		t.Fatalf("full delta keys = %v, want %v", got, wantKeys)
+	}
+	if !fullDelta.Rows[0].Erase || !fullDelta.Rows[1].Erase || fullDelta.Rows[2].Erase || fullDelta.Rows[3].Erase {
+		t.Fatalf("unexpected erase flags: %+v", fullDelta.Rows)
+	}
+
+	// Verify p1. continuation from every valid offset (1, 2, 3) with Until=0 and varying limits.
+	for offset := 1; offset < len(wantKeys); offset++ {
+		cursor := encodeP1(room, "hall", "fine", "1", "3", strconv.Itoa(offset))
+		q := desk.Query{View: view, Base: 1, Until: 0, Limit: 1, Cursor: cursor}
+		var collected []desk.Change
+		first := true
+		for {
+			p, err := d.Pull(q)
+			if err != nil {
+				t.Fatalf("offset=%d Pull: %v", offset, err)
+			}
+			if p.Base != 1 || p.End != 3 || p.Start != q.Cursor {
+				t.Fatalf("offset=%d unexpected page meta: %+v", offset, p)
+			}
+			if first && offset < len(wantKeys)-1 && !strings.HasPrefix(p.Next, "p2.") {
+				t.Fatalf("offset=%d expected p2. Next cursor, got %q", offset, p.Next)
+			}
+			if first && offset == len(wantKeys)-1 && p.Next != "" {
+				t.Fatalf("offset=%d expected empty Next on final page, got %q", offset, p.Next)
+			}
+			collected = append(collected, p.Rows...)
+			if p.Next == "" {
+				if p.Remaining != 0 {
+					t.Fatalf("offset=%d Remaining=%d with empty Next", offset, p.Remaining)
+				}
+				break
+			}
+			first = false
+			q.Cursor = p.Next
+			q.Until = 0 // Keep Until=0 on subsequent p2. pages too.
+			q.Limit = 2 // Change limit mid-handover.
+		}
+		if !reflect.DeepEqual(collected, fullDelta.Rows[offset:]) {
+			t.Fatalf("offset=%d collected=%+v, want %+v", offset, collected, fullDelta.Rows[offset:])
+		}
+	}
+
+	// Offset equal to total count or beyond must fail with ErrCursor.
+	for _, badOffset := range []string{"4", "5", "100"} {
+		c := encodeP1(room, "hall", "fine", "1", "3", badOffset)
+		if _, err := d.Pull(desk.Query{View: view, Base: 1, Until: 0, Limit: 2, Cursor: c}); !errors.Is(err, desk.ErrCursor) {
+			t.Fatalf("offset=%s err=%v, want ErrCursor", badOffset, err)
+		}
+	}
+}
+
+func TestP2UntilZeroFrozenEndAcrossEditsTrimAndReopen(t *testing.T) {
+	d := desk.New()
+	const room = "studio"
+	view := desk.View{Room: room, Album: "main"}
+
+	mustPost(t, d, room, "dev", "r1",
+		putCard("a", 1, "main", 1, "A1"),
+		putCard("b", 1, "main", 2, "B1"),
+	)
+	mustPost(t, d, room, "dev", "r2",
+		putCard("c", 1, "main", 3, "C1"),
+		putCard("d", 1, "main", 4, "D1"),
+		putCard("e", 1, "main", 5, "E1"),
+	)
+
+	// Start both a full pull (Base=0, End=2) and a delta pull (Base=1, End=2) with Until=0.
+	fullP1, err := d.Pull(desk.Query{View: view, Base: 0, Until: 0, Limit: 2})
+	if err != nil || fullP1.End != 2 || fullP1.Next == "" {
+		t.Fatalf("full page 1: %+v err=%v", fullP1, err)
+	}
+	deltaP1, err := d.Pull(desk.Query{View: view, Base: 1, Until: 0, Limit: 1})
+	if err != nil || deltaP1.End != 2 || deltaP1.Next == "" {
+		t.Fatalf("delta page 1: %+v err=%v", deltaP1, err)
+	}
+
+	// Now post rev 3 modifying/deleting rev 2 items and adding a new item.
+	mustPost(t, d, room, "dev", "r3",
+		putCard("f", 1, "main", 6, "F1"),
+		putCard("d", 2, "main", 4, "D2-mutated"),
+		dropCard("e", 2),
+	)
+
+	// Trim to 1 (keeps rev 1 and rev 2 readable) and reopen via Save/Open.
+	if err := d.Trim(room, 1); err != nil {
+		t.Fatalf("Trim(1): %v", err)
+	}
+	blob, err := d.Save(room)
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	d, err = desk.Open(blob)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Finish full pull with Until=0 and varying Limit.
+	dockFull, err := desk.Connect(view)
+	if err != nil {
+		t.Fatalf("Connect full: %v", err)
+	}
+	if err := dockFull.Take(fullP1); err != nil {
+		t.Fatalf("Take fullP1: %v", err)
+	}
+	cur := fullP1.Next
+	for cur != "" {
+		p, err := d.Pull(desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: cur})
+		if err != nil {
+			t.Fatalf("Pull full continuation: %v", err)
+		}
+		if p.End != 2 {
+			t.Fatalf("full continuation End=%d, want frozen End=2", p.End)
+		}
+		raw, err := desk.Pack(p)
+		if err != nil {
+			t.Fatalf("Pack: %v", err)
+		}
+		rt, err := desk.ReadPage(raw)
+		if err != nil {
+			t.Fatalf("ReadPage: %v", err)
+		}
+		if err := dockFull.Take(rt); err != nil {
+			t.Fatalf("Take full continuation: %v", err)
+		}
+		cur = p.Next
+	}
+	wantRev2, err := d.Preview(view, 2)
+	if err != nil {
+		t.Fatalf("Preview(2): %v", err)
+	}
+	cmpFull, err := desk.Compare(dockFull.Display(), wantRev2)
+	if err != nil || cmpFull.Have != 2 || cmpFull.Want != 2 || len(cmpFull.Details) != 0 {
+		t.Fatalf("full display mismatch: %+v err=%v", cmpFull, err)
+	}
+
+	// Finish delta pull (Base=1 -> End=2) with Until=0 onto a Dock at rev 1.
+	dockDelta, err := desk.Connect(view)
+	if err != nil {
+		t.Fatalf("Connect delta: %v", err)
+	}
+	rev1Page, err := d.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 10})
+	if err != nil {
+		t.Fatalf("Pull rev 1: %v", err)
+	}
+	if err := dockDelta.Take(rev1Page); err != nil {
+		t.Fatalf("Take rev 1: %v", err)
+	}
+	if err := dockDelta.Take(deltaP1); err != nil {
+		t.Fatalf("Take deltaP1: %v", err)
+	}
+	cur = deltaP1.Next
+	for cur != "" {
+		p, err := d.Pull(desk.Query{View: view, Base: 1, Until: 0, Limit: 2, Cursor: cur})
+		if err != nil {
+			t.Fatalf("Pull delta continuation: %v", err)
+		}
+		if p.End != 2 {
+			t.Fatalf("delta continuation End=%d, want frozen End=2", p.End)
+		}
+		if err := dockDelta.Take(p); err != nil {
+			t.Fatalf("Take delta continuation: %v", err)
+		}
+		cur = p.Next
+	}
+	cmpDelta, err := desk.Compare(dockDelta.Display(), wantRev2)
+	if err != nil || cmpDelta.Have != 2 || cmpDelta.Want != 2 || len(cmpDelta.Details) != 0 {
+		t.Fatalf("delta display mismatch: %+v err=%v", cmpDelta, err)
+	}
+}
+
+func TestP1CursorValidation(t *testing.T) {
+	d := desk.New()
+	const room = "river"
+	view := desk.View{Room: room, Album: "ink"}
+	mustPost(t, d, room, "d1", "t1",
+		putCard("k1", 1, "ink", 1, "one"),
+		putCard("k2", 1, "ink", 2, "two"),
+		putCard("k3", 1, "ink", 3, "three"),
+	)
+	mustPost(t, d, room, "d1", "t2",
+		putCard("k4", 1, "ink", 4, "four"),
+	)
+
+	// Valid p1. with JSON whitespace must succeed and echo Start verbatim.
+	wsCursor := encodeRawCursor("p1.", " [ \"river\" ,\n\t\"ink\" , \"\" , \"0\" , \"1\" , \"1\" ] ")
+	p, err := d.Pull(desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: wsCursor})
+	if err != nil {
+		t.Fatalf("valid whitespace p1 cursor failed: %v", err)
+	}
+	if p.Start != wsCursor || p.End != 1 || !reflect.DeepEqual(rowKeys(p.Rows), []string{"k2"}) {
+		t.Fatalf("unexpected page: %+v", p)
+	}
+
+	validPayload := base64.RawURLEncoding.EncodeToString([]byte(`["river","ink","","0","1","1"]`))
+	// Construct a base64 string with non-zero unused trailing bits (non-canonical).
+	nonZeroBitPayload := base64.RawURLEncoding.EncodeToString([]byte(`["a"]`))
+	// For 5 bytes, base64 has 7 chars; last char has 2 unused low bits. Flip bit 0.
+	badLast := byte('B')
+	if nonZeroBitPayload[len(nonZeroBitPayload)-1] == 'B' {
+		badLast = 'C'
+	}
+	nonCanonicalB64 := "p1." + nonZeroBitPayload[:len(nonZeroBitPayload)-1] + string(badLast)
+
+	cases := []struct {
+		name   string
+		query  desk.Query
+		cursor string
+	}{
+		{"empty-payload", desk.Query{View: view, Limit: 1}, "p1."},
+		{"no-dot", desk.Query{View: view, Limit: 1}, "p1" + validPayload},
+		{"upper-prefix", desk.Query{View: view, Limit: 1}, "P1." + validPayload},
+		{"unknown-prefix", desk.Query{View: view, Limit: 1}, "p3." + validPayload},
+		{"std-base64-padding", desk.Query{View: view, Limit: 1}, "p1." + base64.URLEncoding.EncodeToString([]byte(` ["river","ink","","0","1","1"]`))},
+		{"std-base64-plus-slash", desk.Query{View: view, Limit: 1}, "p1." + strings.ReplaceAll(validPayload, "A", "+")},
+		{"newline-in-b64", desk.Query{View: view, Limit: 1}, "p1." + validPayload[:4] + "\n" + validPayload[4:]},
+		{"cr-in-b64", desk.Query{View: view, Limit: 1}, "p1." + validPayload[:4] + "\r" + validPayload[4:]},
+		{"non-canonical-b64", desk.Query{View: view, Limit: 1}, nonCanonicalB64},
+		{"too-long-cursor", desk.Query{View: view, Limit: 1}, "p1." + strings.Repeat("A", 8200)},
+
+		{"json-null", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `null`)},
+		{"json-object", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `{}`)},
+		{"trailing-token", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0","1","1"] 1`)},
+		{"too-few-items", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0","1"]`)},
+		{"too-many-items", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0","1","1","extra"]`)},
+
+		{"null-room", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `[null,"ink","","0","1","1"]`)},
+		{"null-album", desk.Query{View: desk.View{Room: room}, Limit: 1}, encodeRawCursor("p1.", `["river",null,"","0","1","1"]`)},
+		{"null-label", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink",null,"0","1","1"]`)},
+		{"null-base", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","",null,"1","1"]`)},
+		{"null-end", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0",null,"1"]`)},
+		{"null-count", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0","1",null]`)},
+
+		{"number-base", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","",0,"1","1"]`)},
+		{"number-end", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0",1,"1"]`)},
+		{"number-count", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink","","0","1",1]`)},
+		{"bool-label", desk.Query{View: view, Limit: 1}, encodeRawCursor("p1.", `["river","ink",false,"0","1","1"]`)},
+
+		{"leading-zero-base", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "00", "1", "1")},
+		{"leading-zero-end", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "01", "1")},
+		{"leading-zero-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "01")},
+		{"zero-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "0")},
+		{"negative-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "-1")},
+		{"plus-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "+1")},
+		{"space-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", " 1")},
+		{"float-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "1.0")},
+		{"overflow-base", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "18446744073709551616", "1", "1")},
+		{"overflow-count", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "18446744073709551616")},
+
+		{"end-equals-base-0", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "0", "1")},
+		{"end-equals-base-1", desk.Query{View: view, Base: 1, Limit: 1}, encodeP1("river", "ink", "", "1", "1", "1")},
+		{"end-less-than-base", desk.Query{View: view, Base: 2, Limit: 1}, encodeP1("river", "ink", "", "2", "1", "1")},
+		{"count-at-end", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "3")},
+		{"count-past-end", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "4")},
+
+		{"wrong-room", desk.Query{View: view, Limit: 1}, encodeP1("other", "ink", "", "0", "1", "1")},
+		{"wrong-album", desk.Query{View: view, Limit: 1}, encodeP1("river", "other", "", "0", "1", "1")},
+		{"wrong-label", desk.Query{View: view, Limit: 1}, encodeP1("river", "ink", "paper", "0", "1", "1")},
+		{"wrong-base", desk.Query{View: view, Base: 1, Limit: 1}, encodeP1("river", "ink", "", "0", "2", "1")},
+		{"wrong-until", desk.Query{View: view, Base: 0, Until: 2, Limit: 1}, encodeP1("river", "ink", "", "0", "1", "1")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := tc.query
+			q.Cursor = tc.cursor
+			if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+				t.Fatalf("Pull(%s) err = %v, want ErrCursor", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestP2CursorValidation(t *testing.T) {
+	d := desk.New()
+	const room = "river"
+	allView := desk.View{Room: room}
+	albumView := desk.View{Room: room, Album: "ink"}
+	labelView := desk.View{Room: room, Label: "paper"}
+
+	// Rev 1:
+	// (1,1) pier (other, paper)
+	// (1,2) dawn (ink, paper) -- updated at (1,3) so (1,2) is superseded!
+	// (1,3) dawn (ink, paper)
+	// (1,4) plum (ink, paper)
+	// (1,5) hill (ink, draft)
+	mustPost(t, d, room, "d1", "t1",
+		putCard("pier", 1, "other", 1, "p", "paper"),
+		putCard("dawn", 1, "ink", 2, "d1", "paper"),
+		putCard("dawn", 2, "ink", 2, "d2", "paper"),
+		putCard("plum", 1, "ink", 3, "pl", "paper"),
+		putCard("hill", 1, "ink", 4, "h", "draft"),
+	)
+	mustPost(t, d, room, "d1", "t2",
+		putCard("breeze", 1, "ink", 5, "b", "paper"),
+	)
+
+	// Valid variations: field order, whitespace, optional Album/Label omission.
+	validCases := []struct {
+		name     string
+		view     desk.View
+		until    uint64
+		rawJSON  string
+		wantKeys []string
+	}{
+		{
+			name:     "reordered-and-whitespace-omitting-album-label",
+			view:     allView,
+			until:    0,
+			rawJSON:  "{\n  \"After\": { \"Pos\": 1, \"Rev\": 1 },\n  \"End\": 1,\n  \"View\": { \"Room\": \"river\" },\n  \"Base\": 0\n}",
+			wantKeys: []string{"dawn"},
+		},
+		{
+			name:     "omit-label-with-album",
+			view:     albumView,
+			until:    0,
+			rawJSON:  `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`,
+			wantKeys: []string{"plum"},
+		},
+		{
+			name:     "omit-album-with-label",
+			view:     labelView,
+			until:    1,
+			rawJSON:  `{"View":{"Room":"river","Label":"paper"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`,
+			wantKeys: []string{"dawn"},
+		},
+		{
+			name:     "explicit-empty-album-and-label",
+			view:     allView,
+			until:    1,
+			rawJSON:  `{"View":{"Room":"river","Album":"","Label":""},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`,
+			wantKeys: []string{"dawn"},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			cur := encodeRawCursor("p2.", tc.rawJSON)
+			p, err := d.Pull(desk.Query{View: tc.view, Base: 0, Until: tc.until, Limit: 1, Cursor: cur})
+			if err != nil {
+				t.Fatalf("Pull(%s) unexpected error: %v", tc.name, err)
+			}
+			if p.Start != cur || p.End != 1 || !reflect.DeepEqual(rowKeys(p.Rows), tc.wantKeys) {
+				t.Fatalf("Pull(%s) got %+v, want End=1 keys=%v", tc.name, p, tc.wantKeys)
+			}
+		})
+	}
+
+	validP2Payload := base64.RawURLEncoding.EncodeToString([]byte(`{"View":{"Room":"river","Album":"ink","Label":""},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`))
+
+	invalidCases := []struct {
+		name   string
+		query  desk.Query
+		cursor string
+	}{
+		// Encoding / framing errors.
+		{"empty-payload", desk.Query{View: albumView, Limit: 1}, "p2."},
+		{"upper-prefix", desk.Query{View: albumView, Limit: 1}, "P2." + validP2Payload},
+		{"padded-b64", desk.Query{View: albumView, Limit: 1}, "p2." + base64.URLEncoding.EncodeToString([]byte(`{"View":{"Room":"river"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`))},
+		{"newline-in-b64", desk.Query{View: albumView, Limit: 1}, "p2." + validP2Payload[:5] + "\n" + validP2Payload[5:]},
+		{"trailing-json", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}} {}`)},
+		{"trailing-comma", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3},}`)},
+		{"missing-colon", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base" 0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"top-null", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `null`)},
+		{"top-array", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `[]`)},
+
+		// Case-sensitive field names at all 3 levels.
+		{"lower-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"view":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"lower-base", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"lower-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"end":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"lower-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"after":{"Rev":1,"Pos":3}}`)},
+		{"lower-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"lower-album", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"lower-label", desk.Query{View: labelView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","label":"paper"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		{"lower-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"rev":1,"Pos":3}}`)},
+		{"lower-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"pos":3}}`)},
+
+		// Unknown fields at all 3 levels.
+		{"unknown-top", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3},"Extra":1}`)},
+		{"unknown-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink","Extra":""},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"unknown-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3,"Extra":0}}`)},
+
+		// Duplicate fields at all 3 levels (same and different values, plus unicode-escaped).
+		{"dup-base-same", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-base-diff", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":9,"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-base-escaped", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"\u0042ase":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3},"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-album", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"dup-label", desk.Query{View: allView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Label":"","Label":""},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		{"dup-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Rev":1,"Pos":3}}`)},
+		{"dup-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3,"Pos":3}}`)},
+
+		// Null fields at all 3 levels.
+		{"null-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":null,"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"null-base", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":null,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"null-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":null,"After":{"Rev":1,"Pos":3}}`)},
+		{"null-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":null}`)},
+		{"null-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":null,"Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"null-album", desk.Query{View: allView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":null},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		{"null-label", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink","Label":null},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"null-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":null,"Pos":3}}`)},
+		{"null-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":null}}`)},
+
+		// Missing required fields (notably Base:0 must be written explicitly!).
+		{"missing-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"missing-base-zero", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"missing-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"After":{"Rev":1,"Pos":3}}`)},
+		{"missing-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1}`)},
+		{"missing-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"missing-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Pos":3}}`)},
+		{"missing-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1}}`)},
+
+		// Type mismatches.
+		{"string-base", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":"0","End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"string-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":"1","After":{"Rev":1,"Pos":3}}`)},
+		{"string-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":"1","Pos":3}}`)},
+		{"string-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":"3"}}`)},
+		{"float-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1.0,"After":{"Rev":1,"Pos":3}}`)},
+		{"float-pos", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3.0}}`)},
+		{"exp-rev", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1e0,"Pos":3}}`)},
+		{"negative-base", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":-1,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"negative-zero-base", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":-0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"overflow-end", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":18446744073709551616,"After":{"Rev":1,"Pos":3}}`)},
+		{"int-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":1,"Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"int-album", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":1},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"bool-label", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink","Label":false},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"array-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":[],"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"array-after", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":[1,3]}`)},
+
+		// Ownership & range mismatches.
+		{"omitted-album-mismatch", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"omitted-label-mismatch", desk.Query{View: labelView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		{"wrong-room", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"other","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"wrong-base", desk.Query{View: albumView, Base: 1, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":2,"After":{"Rev":1,"Pos":3}}`)},
+		{"wrong-until", desk.Query{View: albumView, Base: 0, Until: 2, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+		{"end-equals-base", desk.Query{View: albumView, Base: 1, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":1,"End":1,"After":{"Rev":1,"Pos":3}}`)},
+
+		// Invalid After mark or invalid manifest position.
+		{"after-rev-zero", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":0,"Pos":3}}`)},
+		{"after-pos-zero", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":0}}`)},
+		{"after-pos-neg", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":-1}}`)},
+		{"after-pos-over-64", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":65}}`)},
+		{"after-rev-le-base", desk.Query{View: albumView, Base: 1, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":1,"End":2,"After":{"Rev":1,"Pos":3}}`)},
+		{"after-rev-gt-end", desk.Query{View: albumView, Base: 0, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":2,"Pos":1}}`)},
+		{"after-outside-view", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		{"after-superseded-edit", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":2}}`)},
+		{"after-last-item", desk.Query{View: albumView, Limit: 1}, encodeRawCursor("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":5}}`)},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			q := tc.query
+			q.Cursor = tc.cursor
+			if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+				t.Fatalf("Pull(%s) err = %v, want ErrCursor", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestErrorPrecedenceAndHistoryGap(t *testing.T) {
+	d := desk.New()
+	const room = "vault"
+	view := desk.View{Room: room, Album: "ink"}
+
+	mustPost(t, d, room, "d1", "r1",
+		putCard("a", 1, "ink", 1, "A"),
+		putCard("b", 1, "ink", 2, "B"),
+	)
+	mustPost(t, d, room, "d1", "r2",
+		putCard("c", 1, "ink", 3, "C"),
+		putCard("d", 1, "ink", 4, "D"),
+	)
+	mustPost(t, d, room, "d1", "r3",
+		putCard("e", 1, "ink", 5, "E"),
+	)
+
+	// Capture valid p2. cursors before trimming to Floor=2.
+	p1Full := encodeP1(room, "ink", "", "0", "1", "1")
+	p1Delta := encodeP1(room, "ink", "", "1", "2", "1")
+	pageFull, err := d.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 1})
+	if err != nil || pageFull.Next == "" {
+		t.Fatalf("prepare full cursor: %+v err=%v", pageFull, err)
+	}
+	pageDelta, err := d.Pull(desk.Query{View: view, Base: 1, Until: 2, Limit: 1})
+	if err != nil || pageDelta.Next == "" {
+		t.Fatalf("prepare delta cursor: %+v err=%v", pageDelta, err)
+	}
+
+	// Trim to rev 2: rev 1 is gone (Floor=2, Head=3).
+	if err := d.Trim(room, 2); err != nil {
+		t.Fatalf("Trim(2): %v", err)
+	}
+
+	// 1. Invalid query must return ErrInput even when cursor is broken.
+	if _, err := d.Pull(desk.Query{View: desk.View{Room: ""}, Limit: 1, Cursor: "broken"}); !errors.Is(err, desk.ErrInput) {
+		t.Fatalf("invalid room err=%v, want ErrInput", err)
+	}
+	if _, err := d.Pull(desk.Query{View: view, Limit: 0, Cursor: "broken"}); !errors.Is(err, desk.ErrInput) {
+		t.Fatalf("limit=0 err=%v, want ErrInput", err)
+	}
+	if _, err := d.Pull(desk.Query{View: view, Limit: 101, Cursor: "broken"}); !errors.Is(err, desk.ErrInput) {
+		t.Fatalf("limit=101 err=%v, want ErrInput", err)
+	}
+
+	// 2. On trimmed range (End=1 < Floor=2, or Base=1 < Floor=2):
+	//    Format & ownership checks run BEFORE history availability -> ErrCursor!
+	precedenceCursorErrors := []struct {
+		name  string
+		query desk.Query
+	}{
+		{
+			name:  "p1-zero-count-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeP1(room, "ink", "", "0", "1", "0")},
+		},
+		{
+			name:  "p1-null-elem-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p1.", `["vault","ink",null,"0","1","1"]`)},
+		},
+		{
+			name:  "p1-wrong-album-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeP1(room, "other", "", "0", "1", "1")},
+		},
+		{
+			name:  "p1-wrong-until-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 2, Limit: 1, Cursor: p1Full},
+		},
+		{
+			name:  "p2-missing-base-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		},
+		{
+			name:  "p2-dup-field-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"Base":0,"End":1,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		},
+		{
+			name:  "p2-wrong-case-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)},
+		},
+		{
+			name:  "p2-after-rev-le-base-on-trimmed-delta",
+			query: desk.Query{View: view, Base: 1, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"Base":1,"End":2,"After":{"Rev":1,"Pos":1}}`)},
+		},
+		{
+			name:  "p2-after-pos-0-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":0}}`)},
+		},
+		{
+			name:  "p2-wrong-room-on-future-end",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"other","Album":"ink"},"Base":0,"End":9,"After":{"Rev":1,"Pos":1}}`)},
+		},
+	}
+	for _, tc := range precedenceCursorErrors {
+		t.Run("cursor-before-gap/"+tc.name, func(t *testing.T) {
+			if _, err := d.Pull(tc.query); !errors.Is(err, desk.ErrCursor) {
+				t.Fatalf("Pull(%s) err = %v, want ErrCursor", tc.name, err)
+			}
+		})
+	}
+
+	// 3. History availability check runs BEFORE manifest position check -> ErrGap!
+	gapCases := []struct {
+		name  string
+		query desk.Query
+	}{
+		{
+			name:  "p1-full-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: p1Full},
+		},
+		{
+			name:  "p1-delta-trimmed",
+			query: desk.Query{View: view, Base: 1, Until: 0, Limit: 1, Cursor: p1Delta},
+		},
+		{
+			name:  "p1-large-offset-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeP1(room, "ink", "", "0", "1", "99")},
+		},
+		{
+			name:  "p2-full-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: pageFull.Next},
+		},
+		{
+			name:  "p2-delta-trimmed",
+			query: desk.Query{View: view, Base: 1, Until: 0, Limit: 1, Cursor: pageDelta.Next},
+		},
+		{
+			name:  "p2-unmatched-but-valid-mark-on-trimmed",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":42}}`)},
+		},
+		{
+			name:  "p1-future-end",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeP1(room, "ink", "", "0", "9", "1")},
+		},
+		{
+			name:  "p2-future-end",
+			query: desk.Query{View: view, Base: 0, Until: 0, Limit: 1, Cursor: encodeRawCursor("p2.", `{"View":{"Room":"vault","Album":"ink"},"Base":0,"End":9,"After":{"Rev":1,"Pos":1}}`)},
+		},
+	}
+	for _, tc := range gapCases {
+		t.Run("gap-before-pos/"+tc.name, func(t *testing.T) {
+			if _, err := d.Pull(tc.query); !errors.Is(err, desk.ErrGap) {
+				t.Fatalf("Pull(%s) err = %v, want ErrGap", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestConcurrentContinuations(t *testing.T) {
+	d := desk.New()
+	const room = "gallery"
+	view := desk.View{Room: room, Album: "ink"}
+
+	mustPost(t, d, room, "seed", "s1",
+		putCard("other", 1, "private", 0, "skip"),
+		putCard("c1", 1, "ink", 1, "one"),
+		putCard("c2", 1, "ink", 2, "two"),
+		putCard("c3", 1, "ink", 3, "three"),
+		putCard("c4", 1, "ink", 4, "four"),
+	)
+
+	p1Cursor := encodeP1(room, "ink", "", "0", "1", "1")
+	firstPage, err := d.Pull(desk.Query{View: view, Base: 0, Until: 1, Limit: 1})
+	if err != nil || firstPage.Next == "" {
+		t.Fatalf("Pull seed page: %+v err=%v", firstPage, err)
+	}
+
+	const readers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, readers+1)
+
+	// Writer adds new revisions concurrently; readers must remain pinned to End=1.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 12; i++ {
+			_, err := d.Post(desk.Batch{
+				Room:   room,
+				Device: "writer",
+				Ticket: "w-" + strconv.Itoa(i),
+				Edits:  []desk.Edit{putCard("later-"+strconv.Itoa(i), 1, "ink", 10+i, "late")},
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		useP1 := i%2 == 0
+		go func(useLegacy bool) {
+			defer wg.Done()
+			for round := 0; round < 5; round++ {
+				cur := firstPage.Next
+				if useLegacy {
+					cur = p1Cursor
+				}
+				var keys []string
+				for cur != "" {
+					p, err := d.Pull(desk.Query{View: view, Base: 0, Until: 0, Limit: 2, Cursor: cur})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if p.End != 1 {
+						errCh <- errors.New("cursor end drifted past rev 1")
+						return
+					}
+					keys = append(keys, rowKeys(p.Rows)...)
+					cur = p.Next
+				}
+				if !reflect.DeepEqual(keys, []string{"c2", "c3", "c4"}) {
+					errCh <- errors.New("unexpected continuation keys")
+					return
+				}
+			}
+		}(useP1)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

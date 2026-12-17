@@ -1,0 +1,317 @@
+package feed
+
+import (
+	"atelier/desk/internal/contract"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Desktop clients store a byte string. First generation terminals used
+// an array so they would not need a JSON object decoder.
+const (
+	prefixLegacy  = "p1."
+	prefixCurrent = "p2."
+)
+
+type boundary struct {
+	Range
+	After contract.Mark
+}
+
+type resume struct {
+	span   Range
+	after  contract.Mark
+	offset int
+	legacy bool
+}
+
+func encode(span Range, at contract.Mark) string {
+	w := boundary{Range: span, After: at}
+	data, err := json.Marshal(w)
+	if err != nil {
+		panic(err)
+	}
+	return prefixCurrent + base64.RawURLEncoding.EncodeToString(data)
+}
+
+func match(q contract.Query, s Range) bool {
+	if s.View != q.View || q.Base != s.Base {
+		return false
+	}
+	if q.Until != 0 && q.Until != s.End {
+		return false
+	}
+	return s.End > s.Base
+}
+
+func number(s string) (uint64, error) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != s {
+		return 0, contract.ErrCursor
+	}
+	return n, nil
+}
+
+func decodeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, contract.ErrCursor
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, contract.ErrCursor
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, contract.ErrCursor
+		}
+		if _, dup := fields[key]; dup {
+			return nil, contract.ErrCursor
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, contract.ErrCursor
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+			return nil, contract.ErrCursor
+		}
+		fields[key] = raw
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != json.Delim('}') {
+		return nil, contract.ErrCursor
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, contract.ErrCursor
+	}
+	return fields, nil
+}
+
+func decodeString(raw json.RawMessage) (string, error) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", contract.ErrCursor
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", contract.ErrCursor
+	}
+	return s, nil
+}
+
+func decodeUint64(raw json.RawMessage) (uint64, error) {
+	var n uint64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, contract.ErrCursor
+	}
+	return n, nil
+}
+
+func decodeInt(raw json.RawMessage) (int, error) {
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, contract.ErrCursor
+	}
+	return n, nil
+}
+
+func decodeView(data []byte) (contract.View, error) {
+	fields, err := decodeObject(data)
+	if err != nil {
+		return contract.View{}, err
+	}
+	var v contract.View
+	hasRoom := false
+	for key, raw := range fields {
+		s, err := decodeString(raw)
+		if err != nil {
+			return contract.View{}, err
+		}
+		switch key {
+		case "Room":
+			v.Room = s
+			hasRoom = true
+		case "Album":
+			v.Album = s
+		case "Label":
+			v.Label = s
+		default:
+			return contract.View{}, contract.ErrCursor
+		}
+	}
+	if !hasRoom {
+		return contract.View{}, contract.ErrCursor
+	}
+	return v, nil
+}
+
+func decodeMark(data []byte) (contract.Mark, error) {
+	fields, err := decodeObject(data)
+	if err != nil {
+		return contract.Mark{}, err
+	}
+	var m contract.Mark
+	var hasRev, hasPos bool
+	for key, raw := range fields {
+		switch key {
+		case "Rev":
+			rev, err := decodeUint64(raw)
+			if err != nil {
+				return contract.Mark{}, err
+			}
+			m.Rev = rev
+			hasRev = true
+		case "Pos":
+			pos, err := decodeInt(raw)
+			if err != nil {
+				return contract.Mark{}, err
+			}
+			m.Pos = pos
+			hasPos = true
+		default:
+			return contract.Mark{}, contract.ErrCursor
+		}
+	}
+	if !hasRev || !hasPos {
+		return contract.Mark{}, contract.ErrCursor
+	}
+	return m, nil
+}
+
+func legacy(q contract.Query, data []byte) (resume, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return resume{}, contract.ErrCursor
+	}
+	var parts [6]string
+	n := 0
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return resume{}, contract.ErrCursor
+		}
+		s, ok := tok.(string)
+		if !ok || n >= len(parts) {
+			return resume{}, contract.ErrCursor
+		}
+		parts[n] = s
+		n++
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != json.Delim(']') || n != len(parts) {
+		return resume{}, contract.ErrCursor
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return resume{}, contract.ErrCursor
+	}
+	base, err := number(parts[3])
+	if err != nil {
+		return resume{}, err
+	}
+	end, err := number(parts[4])
+	if err != nil {
+		return resume{}, err
+	}
+	count, err := number(parts[5])
+	if err != nil || count == 0 || count > uint64(math.MaxInt) {
+		return resume{}, contract.ErrCursor
+	}
+	span := Range{View: contract.View{Room: parts[0], Album: parts[1], Label: parts[2]}, Base: base, End: end}
+	if !match(q, span) {
+		return resume{}, contract.ErrCursor
+	}
+	return resume{span: span, legacy: true, offset: int(count)}, nil
+}
+
+func modern(q contract.Query, data []byte) (resume, error) {
+	fields, err := decodeObject(data)
+	if err != nil {
+		return resume{}, err
+	}
+	var w boundary
+	var hasView, hasBase, hasEnd, hasAfter bool
+	for key, raw := range fields {
+		switch key {
+		case "View":
+			v, err := decodeView(raw)
+			if err != nil {
+				return resume{}, err
+			}
+			w.View = v
+			hasView = true
+		case "Base":
+			base, err := decodeUint64(raw)
+			if err != nil {
+				return resume{}, err
+			}
+			w.Base = base
+			hasBase = true
+		case "End":
+			end, err := decodeUint64(raw)
+			if err != nil {
+				return resume{}, err
+			}
+			w.End = end
+			hasEnd = true
+		case "After":
+			after, err := decodeMark(raw)
+			if err != nil {
+				return resume{}, err
+			}
+			w.After = after
+			hasAfter = true
+		default:
+			return resume{}, contract.ErrCursor
+		}
+	}
+	if !hasView || !hasBase || !hasEnd || !hasAfter {
+		return resume{}, contract.ErrCursor
+	}
+	if !match(q, w.Range) || !w.After.Valid() || w.After.Rev <= w.Base || w.After.Rev > w.End {
+		return resume{}, contract.ErrCursor
+	}
+	return resume{span: w.Range, after: w.After}, nil
+}
+
+// Resolve checks the request and freezes the upper end of the interval.
+func resolve(q contract.Query, head uint64) (resume, error) {
+	if !q.View.Valid() || q.Limit < 1 || q.Limit > 100 {
+		return resume{}, contract.ErrInput
+	}
+	if q.Cursor == "" {
+		end := q.Until
+		if end == 0 {
+			end = head
+		}
+		return resume{span: Range{View: q.View, Base: q.Base, End: end}}, nil
+	}
+	if len(q.Cursor) > 8192 {
+		return resume{}, contract.ErrCursor
+	}
+	prefix, payload, ok := strings.Cut(q.Cursor, ".")
+	if !ok || payload == "" || strings.ContainsAny(payload, "\r\n") {
+		return resume{}, contract.ErrCursor
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(payload)
+	if err != nil || !utf8.Valid(raw) {
+		return resume{}, contract.ErrCursor
+	}
+	switch prefix + "." {
+	case prefixCurrent:
+		return modern(q, raw)
+	case prefixLegacy:
+		return legacy(q, raw)
+	default:
+		return resume{}, contract.ErrCursor
+	}
+}

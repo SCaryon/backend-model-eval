@@ -1,0 +1,789 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func mustPost(t *testing.T, d *desk.Desk, batch desk.Batch) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(batch)
+	if err != nil {
+		t.Fatalf("Post(%q, %q, %q) failed: %v", batch.Room, batch.Device, batch.Ticket, err)
+	}
+	return r
+}
+
+func reopenRoom(t *testing.T, d *desk.Desk, room string) (*desk.Desk, *desk.Desk) {
+	t.Helper()
+	blob, err := d.Save(room)
+	if err != nil {
+		t.Fatalf("Save(%q) failed: %v", room, err)
+	}
+	opened, err := desk.Open(blob)
+	if err != nil {
+		t.Fatalf("Open(%q) failed: %v", room, err)
+	}
+	loaded, err := desk.Load(room, blob)
+	if err != nil {
+		t.Fatalf("Load(%q) failed: %v", room, err)
+	}
+	return opened, loaded
+}
+
+func TestReplayReceiptPreservesExactCountsAcrossTrimAndReopen(t *testing.T) {
+	const room = "hall"
+	d := desk.New()
+
+	// Follows incidents/shift.txt: rev 1 adds two cards (Live=2), rev 2 erases one (Live=1).
+	batch1 := desk.Batch{
+		Room:   room,
+		Device: "stand/3",
+		Ticket: "a-1",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "pine", Gen: 1, Album: "east", Title: "松", Labels: []string{"ink"}}},
+			{Card: desk.Card{Key: "orchid", Gen: 1, Album: "east", Title: "兰", Labels: []string{"ink"}}},
+		},
+	}
+	r1 := mustPost(t, d, batch1)
+	want1 := desk.Receipt{Rev: 1, Added: 2, Changed: 0, Removed: 0, Live: 2}
+	if r1 != want1 {
+		t.Fatalf("rev 1 receipt = %+v, want %+v", r1, want1)
+	}
+
+	batch2 := desk.Batch{
+		Room:   room,
+		Device: "stand/3",
+		Ticket: "a-2",
+		Edits: []desk.Edit{
+			{Erase: true, Card: desk.Card{Key: "pine", Gen: 2}},
+		},
+	}
+	r2 := mustPost(t, d, batch2)
+	want2 := desk.Receipt{Rev: 2, Added: 0, Changed: 0, Removed: 1, Live: 1}
+	if r2 != want2 {
+		t.Fatalf("rev 2 receipt = %+v, want %+v", r2, want2)
+	}
+
+	// Rev 3 exercises add, change, remove, and erase-absent in a single batch.
+	batch3 := desk.Batch{
+		Room:   room,
+		Device: "stand/3",
+		Ticket: "a-3",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "orchid", Gen: 2, Album: "east", Title: "墨兰"}},
+			{Card: desk.Card{Key: "bamboo", Gen: 1, Album: "east", Title: "竹"}},
+			{Card: desk.Card{Key: "plum", Gen: 1, Album: "east", Title: "梅"}},
+			{Erase: true, Card: desk.Card{Key: "ghost", Gen: 1}},
+		},
+	}
+	r3 := mustPost(t, d, batch3)
+	want3 := desk.Receipt{Rev: 3, Added: 2, Changed: 1, Removed: 0, Live: 3}
+	if r3 != want3 {
+		t.Fatalf("rev 3 receipt = %+v, want %+v", r3, want3)
+	}
+
+	checkAll := func(stage string, target *desk.Desk, wantFloor uint64, wantRetained int) {
+		t.Helper()
+		for _, tc := range []struct {
+			name  string
+			batch desk.Batch
+			want  desk.Receipt
+		}{
+			{"batch1", batch1, want1},
+			{"batch2", batch2, want2},
+			{"batch3", batch3, want3},
+		} {
+			got := mustPost(t, target, tc.batch)
+			if got != tc.want {
+				t.Fatalf("%s: replay %s = %+v, want %+v", stage, tc.name, got, tc.want)
+			}
+		}
+		st, err := target.Status(room)
+		if err != nil {
+			t.Fatalf("%s: Status failed: %v", stage, err)
+		}
+		if st.Head != 3 || st.Floor != wantFloor || st.Live != 3 || st.Keys != 5 || st.Receipts != 3 || st.Retained != wantRetained {
+			t.Fatalf("%s: unexpected status %+v", stage, st)
+		}
+		// Modifying an already-archived ticket must still return ErrReused.
+		altered := batch1
+		altered.Edits = []desk.Edit{batch1.Edits[0]}
+		if _, err := target.Post(altered); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("%s: altered replay error = %v, want ErrReused", stage, err)
+		}
+	}
+
+	// Trim to rev 2 (matches shift.txt) and verify before and after save/reopen.
+	if err := d.Trim(room, 2); err != nil {
+		t.Fatalf("Trim(2) failed: %v", err)
+	}
+	checkAll("after Trim(2)", d, 2, 1)
+
+	opened, loaded := reopenRoom(t, d, room)
+	checkAll("Open after Trim(2)", opened, 2, 1)
+	checkAll("Load after Trim(2)", loaded, 2, 1)
+
+	// Re-trimming at the same floor and advancing floor to head must keep all receipts exact.
+	if err := opened.Trim(room, 2); err != nil {
+		t.Fatalf("repeat Trim(2) failed: %v", err)
+	}
+	checkAll("after repeat Trim(2)", opened, 2, 1)
+
+	if err := opened.Trim(room, 3); err != nil {
+		t.Fatalf("Trim(3) failed: %v", err)
+	}
+	checkAll("after Trim(3)", opened, 3, 0)
+
+	reopened, reloaded := reopenRoom(t, opened, room)
+	checkAll("Open after Trim(3)", reopened, 3, 0)
+	checkAll("Load after Trim(3)", reloaded, 3, 0)
+}
+
+func TestTicketIdentitySeparatesDeviceAndTicketWithDelimiters(t *testing.T) {
+	const room = "gallery"
+	d := desk.New()
+
+	// Addresses whose naive concatenations with "/", ":", "|", or "-" collide.
+	type entry struct {
+		batch   desk.Batch
+		receipt desk.Receipt
+	}
+	batches := []desk.Batch{
+		{
+			Room: room, Device: "stand/3", Ticket: "a-1",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k1", Gen: 1, Album: "wall", Title: "one"}}},
+		},
+		{
+			Room: room, Device: "stand", Ticket: "3/a-1",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k2", Gen: 1, Album: "wall", Title: "two"}}},
+		},
+		{
+			Room: room, Device: "a/b/c", Ticket: "d",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k3", Gen: 1, Album: "wall", Title: "three"}}},
+		},
+		{
+			Room: room, Device: "a/b", Ticket: "c/d",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k4", Gen: 1, Album: "wall", Title: "four"}}},
+		},
+		{
+			Room: room, Device: "cam:1", Ticket: "t",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k5", Gen: 1, Album: "wall", Title: "five"}}},
+		},
+		{
+			Room: room, Device: "cam", Ticket: "1:t",
+			Edits: []desk.Edit{{Card: desk.Card{Key: "k6", Gen: 1, Album: "wall", Title: "six"}}},
+		},
+	}
+
+	entries := make([]entry, 0, len(batches))
+	for i, b := range batches {
+		r := mustPost(t, d, b)
+		want := desk.Receipt{Rev: uint64(i + 1), Added: 1, Live: i + 1}
+		if r != want {
+			t.Fatalf("initial commit %d (%q, %q) = %+v, want %+v", i, b.Device, b.Ticket, r, want)
+		}
+		entries = append(entries, entry{batch: b, receipt: r})
+	}
+
+	verify := func(stage string, target *desk.Desk) {
+		t.Helper()
+		for i, e := range entries {
+			got := mustPost(t, target, e.batch)
+			if got != e.receipt {
+				t.Fatalf("%s: replay (%q, %q) = %+v, want %+v", stage, e.batch.Device, e.batch.Ticket, got, e.receipt)
+			}
+			// Submitting a sibling's edits under this (Device, Ticket) must be ErrReused.
+			other := entries[(i+1)%len(entries)].batch
+			cross := desk.Batch{
+				Room:   room,
+				Device: e.batch.Device,
+				Ticket: e.batch.Ticket,
+				Edits:  other.Edits,
+			}
+			if _, err := target.Post(cross); !errors.Is(err, desk.ErrReused) {
+				t.Fatalf("%s: cross-edits (%q, %q) err = %v, want ErrReused", stage, cross.Device, cross.Ticket, err)
+			}
+		}
+	}
+
+	verify("before trim", d)
+
+	if err := d.Trim(room, uint64(len(entries))); err != nil {
+		t.Fatalf("Trim failed: %v", err)
+	}
+	verify("after trim", d)
+
+	opened, loaded := reopenRoom(t, d, room)
+	verify("after Open", opened)
+	verify("after Load", loaded)
+
+	// New ticket after trim/reopen whose Device+Ticket would collide under "/" join with an archived ticket.
+	d2 := desk.New()
+	first := desk.Batch{
+		Room:   room,
+		Device: "stand/3",
+		Ticket: "a-1",
+		Edits:  []desk.Edit{{Card: desk.Card{Key: "pine", Gen: 1, Album: "wall", Title: "松"}}},
+	}
+	rFirst := mustPost(t, d2, first)
+	if err := d2.Trim(room, 1); err != nil {
+		t.Fatalf("Trim(1) failed: %v", err)
+	}
+	d2, _ = reopenRoom(t, d2, room)
+
+	// Same edits under distinct ("stand", "3/a-1") must NOT match ("stand/3", "a-1"):
+	// it must be treated as a brand-new batch and fail with ErrStale without consuming the ticket.
+	sameEditsOtherAddr := desk.Batch{
+		Room:   room,
+		Device: "stand",
+		Ticket: "3/a-1",
+		Edits:  first.Edits,
+	}
+	if _, err := d2.Post(sameEditsOtherAddr); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("distinct address with stale edits err = %v, want ErrStale", err)
+	}
+
+	// Ticket ("stand", "3/a-1") was not consumed, so committing with a newer gen must succeed as rev 2.
+	second := desk.Batch{
+		Room:   room,
+		Device: "stand",
+		Ticket: "3/a-1",
+		Edits:  []desk.Edit{{Card: desk.Card{Key: "pine", Gen: 2, Album: "wall", Title: "青松"}}},
+	}
+	rSecond := mustPost(t, d2, second)
+	wantSecond := desk.Receipt{Rev: 2, Changed: 1, Live: 1}
+	if rSecond != wantSecond {
+		t.Fatalf("second commit = %+v, want %+v", rSecond, wantSecond)
+	}
+	// Original ticket still returns rev 1.
+	if got := mustPost(t, d2, first); got != rFirst {
+		t.Fatalf("first replay = %+v, want %+v", got, rFirst)
+	}
+
+	// Same (Device, Ticket) in two different rooms are completely independent.
+	otherRoom := desk.Batch{
+		Room:   "annex",
+		Device: "stand/3",
+		Ticket: "a-1",
+		Edits:  []desk.Edit{{Card: desk.Card{Key: "lotus", Gen: 1, Album: "wall", Title: "莲"}}},
+	}
+	rOther := mustPost(t, d2, otherRoom)
+	if rOther != (desk.Receipt{Rev: 1, Added: 1, Live: 1}) {
+		t.Fatalf("other room commit = %+v, want rev 1", rOther)
+	}
+}
+
+func TestEditOrderSensitivityAndLabelSetEquivalence(t *testing.T) {
+	const room = "studio"
+	d := desk.New()
+
+	// Independent keys intentionally placed in reverse alphabetical order ("pine" before "orchid").
+	batch1 := desk.Batch{
+		Room:   room,
+		Device: "press/1",
+		Ticket: "batch-order",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "pine", Gen: 1, Album: "main", Title: "松", Labels: []string{"b", "a", "b"}}},
+			{Card: desk.Card{Key: "orchid", Gen: 1, Album: "main", Title: "兰", Labels: nil}},
+		},
+	}
+	r1 := mustPost(t, d, batch1)
+	want1 := desk.Receipt{Rev: 1, Added: 2, Live: 2}
+	if r1 != want1 {
+		t.Fatalf("rev 1 = %+v, want %+v", r1, want1)
+	}
+
+	// Interleaved duplicate key: [a(1), b(1), a(2)] vs [a(1), a(2), b(1)] share per-key relative order
+	// but have different batch sequences.
+	batch2 := desk.Batch{
+		Room:   room,
+		Device: "press/1",
+		Ticket: "interleaved",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "alpha", Gen: 1, Album: "main", Title: "甲"}},
+			{Card: desk.Card{Key: "beta", Gen: 1, Album: "main", Title: "乙"}},
+			{Card: desk.Card{Key: "alpha", Gen: 2, Album: "main", Title: "甲二"}},
+		},
+	}
+	r2 := mustPost(t, d, batch2)
+	want2 := desk.Receipt{Rev: 2, Added: 2, Changed: 1, Live: 4}
+	if r2 != want2 {
+		t.Fatalf("rev 2 = %+v, want %+v", r2, want2)
+	}
+
+	// Verify Pull marks reflect the committed edit order (pine=Pos 1, orchid=Pos 2).
+	page, err := d.Pull(desk.Query{View: desk.View{Room: room}, Until: 1, Limit: 10})
+	if err != nil || len(page.Rows) != 2 {
+		t.Fatalf("Pull rev 1 = %+v, err=%v", page, err)
+	}
+	if page.Rows[0].Card.Key != "pine" || page.Rows[0].At != (desk.Mark{Rev: 1, Pos: 1}) ||
+		page.Rows[1].Card.Key != "orchid" || page.Rows[1].At != (desk.Mark{Rev: 1, Pos: 2}) {
+		t.Fatalf("unexpected marks in rev 1: %+v", page.Rows)
+	}
+
+	checkBehavior := func(stage string, target *desk.Desk) {
+		t.Helper()
+
+		// Swapping independent edits must be rejected as ErrReused.
+		swapped := desk.Batch{
+			Room:   room,
+			Device: batch1.Device,
+			Ticket: batch1.Ticket,
+			Edits:  []desk.Edit{batch1.Edits[1], batch1.Edits[0]},
+		}
+		if _, err := target.Post(swapped); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("%s: swapped edit order err = %v, want ErrReused", stage, err)
+		}
+
+		// Reordering interleaved duplicate-key edits must also be rejected as ErrReused.
+		reordered := desk.Batch{
+			Room:   room,
+			Device: batch2.Device,
+			Ticket: batch2.Ticket,
+			Edits:  []desk.Edit{batch2.Edits[0], batch2.Edits[2], batch2.Edits[1]},
+		}
+		if _, err := target.Post(reordered); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("%s: reordered interleaved edits err = %v, want ErrReused", stage, err)
+		}
+
+		// Equivalent label sets (different order, deduplicated) and nil vs []string{} must match.
+		equivalent := desk.Batch{
+			Room:   room,
+			Device: batch1.Device,
+			Ticket: batch1.Ticket,
+			Edits: []desk.Edit{
+				{Card: desk.Card{Key: "pine", Gen: 1, Album: "main", Title: "松", Labels: []string{"a", "b"}}},
+				{Card: desk.Card{Key: "orchid", Gen: 1, Album: "main", Title: "兰", Labels: []string{}}},
+			},
+		}
+		if got := mustPost(t, target, equivalent); got != want1 {
+			t.Fatalf("%s: equivalent label replay = %+v, want %+v", stage, got, want1)
+		}
+
+		// Changing the label set must be rejected as ErrReused.
+		diffLabels := desk.Batch{
+			Room:   room,
+			Device: batch1.Device,
+			Ticket: batch1.Ticket,
+			Edits: []desk.Edit{
+				{Card: desk.Card{Key: "pine", Gen: 1, Album: "main", Title: "松", Labels: []string{"a"}}},
+				{Card: desk.Card{Key: "orchid", Gen: 1, Album: "main", Title: "兰"}},
+			},
+		}
+		if _, err := target.Post(diffLabels); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("%s: different labels err = %v, want ErrReused", stage, err)
+		}
+
+		// Exact replay of batch2 still returns want2.
+		if got := mustPost(t, target, batch2); got != want2 {
+			t.Fatalf("%s: batch2 replay = %+v, want %+v", stage, got, want2)
+		}
+	}
+
+	checkBehavior("before trim", d)
+
+	if err := d.Trim(room, 2); err != nil {
+		t.Fatalf("Trim(2) failed: %v", err)
+	}
+	checkBehavior("after trim", d)
+
+	opened, loaded := reopenRoom(t, d, room)
+	checkBehavior("after Open", opened)
+	checkBehavior("after Load", loaded)
+
+	// Saved labels are deduplicated and sorted in Go string order.
+	sheet, err := opened.Preview(desk.View{Room: room}, 0)
+	if err != nil {
+		t.Fatalf("Preview failed: %v", err)
+	}
+	var foundPine, foundOrchid bool
+	for _, c := range sheet.Cards {
+		switch c.Key {
+		case "pine":
+			foundPine = true
+			if !slices.Equal(c.Labels, []string{"a", "b"}) {
+				t.Fatalf("pine labels = %v, want [a b]", c.Labels)
+			}
+		case "orchid":
+			foundOrchid = true
+			if len(c.Labels) != 0 {
+				t.Fatalf("orchid labels = %v, want empty", c.Labels)
+			}
+		}
+	}
+	if !foundPine || !foundOrchid {
+		t.Fatalf("missing expected cards in preview: %+v", sheet.Cards)
+	}
+}
+
+func TestReplayErrorPrecedenceAndAtomicFailure(t *testing.T) {
+	const room = "prec"
+	d := desk.New()
+
+	b1 := desk.Batch{
+		Room:   room,
+		Device: "dev/1",
+		Ticket: "t-1",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "x", Gen: 2, Album: "a", Title: "first"}},
+		},
+	}
+	r1 := mustPost(t, d, b1)
+
+	// Invalid request with an existing ticket must return ErrInput, not ErrReused.
+	invalidCases := []desk.Batch{
+		{Room: room, Device: "dev/1", Ticket: "t-1", Edits: nil},
+		{Room: room, Device: "dev/1", Ticket: "t-1", Edits: []desk.Edit{{Card: desk.Card{Key: "x", Gen: 0, Album: "a"}}}},
+		{Room: room, Device: "dev/1", Ticket: "t-1", Edits: []desk.Edit{{Erase: true, Card: desk.Card{Key: "x", Gen: 3, Album: "a"}}}},
+		{Room: room, Device: "dev/1", Ticket: "t-1", Edits: []desk.Edit{{Card: desk.Card{Key: " x", Gen: 3, Album: "a"}}}},
+	}
+	for i, bad := range invalidCases {
+		if _, err := d.Post(bad); !errors.Is(err, desk.ErrInput) {
+			t.Fatalf("invalid case %d err = %v, want ErrInput", i, err)
+		}
+	}
+
+	// Reused ticket whose edits would also be stale must return ErrReused (receipt checked before stage).
+	reusedAndStale := desk.Batch{
+		Room:   room,
+		Device: "dev/1",
+		Ticket: "t-1",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "x", Gen: 1, Album: "a", Title: "older"}},
+		},
+	}
+	if _, err := d.Post(reusedAndStale); !errors.Is(err, desk.ErrReused) {
+		t.Fatalf("reused+stale err = %v, want ErrReused", err)
+	}
+
+	// Multi-edit batch failing on second item must be atomic and not consume ticket.
+	partialFail := desk.Batch{
+		Room:   room,
+		Device: "dev/1",
+		Ticket: "t-2",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "y", Gen: 1, Album: "a", Title: "new"}},
+			{Card: desk.Card{Key: "x", Gen: 2, Album: "a", Title: "stale"}},
+		},
+	}
+	if _, err := d.Post(partialFail); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("partialFail err = %v, want ErrStale", err)
+	}
+	st, err := d.Status(room)
+	if err != nil || st.Head != 1 || st.Live != 1 || st.Keys != 1 || st.Receipts != 1 {
+		t.Fatalf("state mutated after failed batch: %+v, err=%v", st, err)
+	}
+
+	// Retry same ticket "t-2" with valid gen must now succeed as rev 2.
+	b2 := desk.Batch{
+		Room:   room,
+		Device: "dev/1",
+		Ticket: "t-2",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "y", Gen: 1, Album: "a", Title: "new"}},
+			{Erase: true, Card: desk.Card{Key: "x", Gen: 3}},
+		},
+	}
+	r2 := mustPost(t, d, b2)
+	if r2 != (desk.Receipt{Rev: 2, Added: 1, Removed: 1, Live: 1}) {
+		t.Fatalf("rev 2 = %+v", r2)
+	}
+
+	// Trim and reopen; verify error precedence and exact replay still hold.
+	if err := d.Trim(room, 2); err != nil {
+		t.Fatalf("Trim failed: %v", err)
+	}
+	opened, _ := reopenRoom(t, d, room)
+	if _, err := opened.Post(invalidCases[0]); !errors.Is(err, desk.ErrInput) {
+		t.Fatalf("post-reopen invalid err = %v, want ErrInput", err)
+	}
+	if _, err := opened.Post(reusedAndStale); !errors.Is(err, desk.ErrReused) {
+		t.Fatalf("post-reopen reused+stale err = %v, want ErrReused", err)
+	}
+	if got := mustPost(t, opened, b1); got != r1 {
+		t.Fatalf("post-reopen b1 replay = %+v, want %+v", got, r1)
+	}
+	if got := mustPost(t, opened, b2); got != r2 {
+		t.Fatalf("post-reopen b2 replay = %+v, want %+v", got, r2)
+	}
+}
+
+func TestLegacyAtelier1ReplayOrderAndUpgrade(t *testing.T) {
+	legacyJSON := []byte(`{
+  "Format": "atelier/1",
+  "Room": "market",
+  "Cut": 2,
+  "Batches": [
+    {
+      "Room": "market",
+      "Device": "stand/3",
+      "Ticket": "file:7",
+      "Edits": [
+        {"Card":{"Key":"pine","Album":"wall","Gen":1,"Title":"松","Labels":["print","large","print"]}},
+        {"Card":{"Key":"orchid","Album":"wall","Gen":1,"Title":"兰","Labels":[]}}
+      ]
+    },
+    {
+      "Room": "market",
+      "Device": "stand",
+      "Ticket": "3/file:7",
+      "Edits": [
+        {"Erase":true,"Card":{"Key":"pine","Gen":2}}
+      ]
+    },
+    {
+      "Room": "market",
+      "Device": "press",
+      "Ticket": "file:9",
+      "Edits": [
+        {"Card":{"Key":"path","Album":"wall","Gen":1,"Rank":-1,"Title":"入口","Labels":["print"]}}
+      ]
+    }
+  ]
+}`)
+
+	d, err := desk.Load("market", legacyJSON)
+	if err != nil {
+		t.Fatalf("Load legacy atelier/1 failed: %v", err)
+	}
+	if _, err := desk.Load("other", legacyJSON); !errors.Is(err, desk.ErrImage) {
+		t.Fatalf("Load wrong room err = %v, want ErrImage", err)
+	}
+
+	b1 := desk.Batch{
+		Room:   "market",
+		Device: "stand/3",
+		Ticket: "file:7",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "pine", Album: "wall", Gen: 1, Title: "松", Labels: []string{"large", "print"}}},
+			{Card: desk.Card{Key: "orchid", Album: "wall", Gen: 1, Title: "兰"}},
+		},
+	}
+	b2 := desk.Batch{
+		Room:   "market",
+		Device: "stand",
+		Ticket: "3/file:7",
+		Edits:  []desk.Edit{{Erase: true, Card: desk.Card{Key: "pine", Gen: 2}}},
+	}
+	b3 := desk.Batch{
+		Room:   "market",
+		Device: "press",
+		Ticket: "file:9",
+		Edits:  []desk.Edit{{Card: desk.Card{Key: "path", Album: "wall", Gen: 1, Rank: -1, Title: "入口", Labels: []string{"print"}}}},
+	}
+
+	verify := func(stage string, target *desk.Desk) {
+		t.Helper()
+		if got := mustPost(t, target, b1); got != (desk.Receipt{Rev: 1, Added: 2, Live: 2}) {
+			t.Fatalf("%s: b1 replay = %+v, want rev 1 live 2", stage, got)
+		}
+		if got := mustPost(t, target, b2); got != (desk.Receipt{Rev: 2, Removed: 1, Live: 1}) {
+			t.Fatalf("%s: b2 replay = %+v, want rev 2 live 1", stage, got)
+		}
+		if got := mustPost(t, target, b3); got != (desk.Receipt{Rev: 3, Added: 1, Live: 2}) {
+			t.Fatalf("%s: b3 replay = %+v, want rev 3 live 2", stage, got)
+		}
+		swapped := desk.Batch{
+			Room:   "market",
+			Device: b1.Device,
+			Ticket: b1.Ticket,
+			Edits:  []desk.Edit{b1.Edits[1], b1.Edits[0]},
+		}
+		if _, err := target.Post(swapped); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("%s: swapped legacy batch err = %v, want ErrReused", stage, err)
+		}
+	}
+
+	verify("legacy Open", d)
+
+	// Re-save in current format and reload.
+	upgraded, loaded := reopenRoom(t, d, "market")
+	verify("upgraded Open", upgraded)
+	verify("upgraded Load", loaded)
+}
+
+func TestCallerMutationIsolationAndTrimBounds(t *testing.T) {
+	const room = "iso"
+	d := desk.New()
+
+	labels := []string{"b", "a"}
+	edits := []desk.Edit{
+		{Card: desk.Card{Key: "k1", Gen: 1, Album: "wall", Title: "one", Labels: labels}},
+	}
+	b := desk.Batch{Room: room, Device: "d/1", Ticket: "t/1", Edits: edits}
+	r1 := mustPost(t, d, b)
+
+	// Mutate caller's slices after Post.
+	labels[0] = "mutated"
+	edits[0].Card.Title = "mutated"
+
+	// Replaying the original values must still match; mutated values must fail with ErrReused.
+	orig := desk.Batch{
+		Room:   room,
+		Device: "d/1",
+		Ticket: "t/1",
+		Edits:  []desk.Edit{{Card: desk.Card{Key: "k1", Gen: 1, Album: "wall", Title: "one", Labels: []string{"a", "b"}}}},
+	}
+	if got := mustPost(t, d, orig); got != r1 {
+		t.Fatalf("replay after caller input mutation = %+v, want %+v", got, r1)
+	}
+	if _, err := d.Post(b); !errors.Is(err, desk.ErrReused) {
+		t.Fatalf("mutated batch replay err = %v, want ErrReused", err)
+	}
+
+	// Mutating Preview output must not affect internal state.
+	sheet, err := d.Preview(desk.View{Room: room}, 0)
+	if err != nil || len(sheet.Cards) != 1 {
+		t.Fatalf("Preview failed: %+v, err=%v", sheet, err)
+	}
+	sheet.Cards[0].Labels[0] = "corrupt"
+	sheet2, err := d.Preview(desk.View{Room: room}, 0)
+	if err != nil || !slices.Equal(sheet2.Cards[0].Labels, []string{"a", "b"}) {
+		t.Fatalf("Preview corrupted by caller mutation: %+v, err=%v", sheet2, err)
+	}
+
+	// Trim bounds checks.
+	if err := d.Trim(room, 2); !errors.Is(err, desk.ErrGap) {
+		t.Fatalf("Trim above head err = %v, want ErrGap", err)
+	}
+	if err := d.Trim(room, 1); err != nil {
+		t.Fatalf("Trim(1) err = %v", err)
+	}
+	if err := d.Trim(room, 0); !errors.Is(err, desk.ErrGap) {
+		t.Fatalf("Trim below floor err = %v, want ErrGap", err)
+	}
+}
+
+func TestConcurrentReplayTrimAndSave(t *testing.T) {
+	const room = "conc"
+	d := desk.New()
+
+	b1 := desk.Batch{
+		Room:   room,
+		Device: "stand/3",
+		Ticket: "a-1",
+		Edits: []desk.Edit{
+			{Card: desk.Card{Key: "pine", Gen: 1, Album: "east", Title: "松", Labels: []string{"x", "y"}}},
+			{Card: desk.Card{Key: "orchid", Gen: 1, Album: "east", Title: "兰"}},
+		},
+	}
+	r1 := mustPost(t, d, b1)
+
+	b2 := desk.Batch{
+		Room:   room,
+		Device: "stand",
+		Ticket: "3/a-1",
+		Edits: []desk.Edit{
+			{Erase: true, Card: desk.Card{Key: "pine", Gen: 2}},
+		},
+	}
+	r2 := mustPost(t, d, b2)
+
+	swappedB1 := desk.Batch{
+		Room:   room,
+		Device: b1.Device,
+		Ticket: b1.Ticket,
+		Edits:  []desk.Edit{b1.Edits[1], b1.Edits[0]},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	// 4 workers replaying b1 and b2 concurrently.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				got1, err := d.Post(b1)
+				if err != nil || got1 != r1 {
+					errCh <- fmt.Errorf("b1 replay got (%+v, %v), want (%+v, nil)", got1, err, r1)
+					return
+				}
+				got2, err := d.Post(b2)
+				if err != nil || got2 != r2 {
+					errCh <- fmt.Errorf("b2 replay got (%+v, %v), want (%+v, nil)", got2, err, r2)
+					return
+				}
+				if _, err := d.Post(swappedB1); !errors.Is(err, desk.ErrReused) {
+					errCh <- fmt.Errorf("swapped b1 err = %v, want ErrReused", err)
+					return
+				}
+			}
+		}()
+	}
+
+	// 2 workers adding new batches concurrently.
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				key := fmt.Sprintf("extra-%d-%d", id, i)
+				_, err := d.Post(desk.Batch{
+					Room:   room,
+					Device: fmt.Sprintf("dev/%d", id),
+					Ticket: fmt.Sprintf("t/%d", i),
+					Edits:  []desk.Edit{{Card: desk.Card{Key: key, Gen: 1, Album: "east", Title: key}}},
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("new post failed: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 1 worker trimming progressively and 1 worker saving/reopening concurrently.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			st, err := d.Status(room)
+			if err != nil {
+				errCh <- fmt.Errorf("Status failed: %v", err)
+				return
+			}
+			if st.Head > st.Floor {
+				if err := d.Trim(room, st.Head); err != nil && !errors.Is(err, desk.ErrGap) {
+					errCh <- fmt.Errorf("Trim failed: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			blob, err := d.Save(room)
+			if err != nil {
+				errCh <- fmt.Errorf("Save failed: %v", err)
+				return
+			}
+			reopened, err := desk.Load(room, blob)
+			if err != nil {
+				errCh <- fmt.Errorf("Load failed: %v", err)
+				return
+			}
+			if got1, err := reopened.Post(b1); err != nil || got1 != r1 {
+				errCh <- fmt.Errorf("reopened b1 got (%+v, %v), want (%+v, nil)", got1, err, r1)
+				return
+			}
+			if got2, err := reopened.Post(b2); err != nil || got2 != r2 {
+				errCh <- fmt.Errorf("reopened b2 got (%+v, %v), want (%+v, nil)", got2, err, r2)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

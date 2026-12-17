@@ -1,0 +1,358 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"testing"
+)
+
+func postBatch(t *testing.T, d *desk.Desk, room, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(desk.Batch{
+		Room:   room,
+		Device: "curator",
+		Ticket: ticket,
+		Edits:  edits,
+	})
+	if err != nil {
+		t.Fatalf("Post(%s): %v", ticket, err)
+	}
+	return r
+}
+
+func cardEdit(key string, gen uint64, album string, rank int, title string, labels ...string) desk.Edit {
+	return desk.Edit{
+		Card: desk.Card{
+			Key:    key,
+			Gen:    gen,
+			Album:  album,
+			Rank:   rank,
+			Title:  title,
+			Labels: labels,
+		},
+	}
+}
+
+func assertDisplayMatches(t *testing.T, got, want desk.Sheet) {
+	t.Helper()
+	diff, err := desk.Compare(got, want)
+	if err != nil {
+		t.Fatalf("Compare failed: %v", err)
+	}
+	if diff.Have != diff.Want || len(diff.Details) != 0 {
+		t.Fatalf("display mismatch: have rev %d want rev %d, details=%+v", diff.Have, diff.Want, diff.Details)
+	}
+}
+
+func TestFullRefreshPauseResume(t *testing.T) {
+	const room = "stage"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, room, "r1",
+		cardEdit("fog", 1, "main", 1, "雾"),
+		cardEdit("hill", 1, "main", 2, "山", "print"),
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0, err := d.Pull(desk.Query{View: view, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(p0); err != nil {
+		t.Fatal(err)
+	}
+	rev1Want, err := d.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayMatches(t, dock.Display(), rev1Want)
+
+	postBatch(t, d, room, "r2",
+		cardEdit("fog", 2, "main", 1, "雾-新"),
+		cardEdit("pine", 1, "main", 3, "松"),
+		cardEdit("stone", 1, "main", 4, "石"),
+	)
+
+	q1, err := dock.Request(2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q1.Base != 0 || q1.Cursor != "" {
+		t.Fatalf("expected full refresh query, got %+v", q1)
+	}
+	page1, err := d.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page1); err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayMatches(t, dock.Display(), rev1Want)
+
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatalf("Resume after full-refresh pause failed: %v", err)
+	}
+
+	assertDisplayMatches(t, resumed.Display(), rev1Want)
+	prog := resumed.Inspect()
+	if prog.Rev != 1 || !prog.Staging || prog.Base != 0 || prog.End != 2 || prog.Received != 2 || prog.Remaining != 2 || prog.Cursor != page1.Next {
+		t.Fatalf("unexpected progress after Resume: %+v", prog)
+	}
+
+	// Idempotent redelivery of page1 with empty slice labels instead of nil.
+	dup := page1
+	dup.Rows = append([]desk.Change(nil), page1.Rows...)
+	for i := range dup.Rows {
+		if len(dup.Rows[i].Card.Labels) == 0 {
+			dup.Rows[i].Card.Labels = []string{}
+		}
+	}
+	if err := resumed.Take(dup); err != nil {
+		t.Fatalf("idempotent redelivery after Resume failed: %v", err)
+	}
+
+	q2, err := resumed.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := d.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Take(page2); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Inspect().Staging {
+		t.Fatalf("expected idle after final page, got %+v", resumed.Inspect())
+	}
+	rev2Want, err := d.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayMatches(t, resumed.Display(), rev2Want)
+}
+
+func TestIncrementalStagingHidesPendingDisplay(t *testing.T) {
+	const room = "hall"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, room, "v1",
+		cardEdit("a", 1, "set", 1, "A1"),
+		cardEdit("b", 1, "set", 2, "B1"),
+	)
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initPage, err := d.Pull(desk.Query{View: view, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(initPage); err != nil {
+		t.Fatal(err)
+	}
+	rev1Want, err := d.Preview(view, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postBatch(t, d, room, "v2",
+		cardEdit("a", 2, "set", 1, "A2"),
+		desk.Edit{Erase: true, Card: desk.Card{Key: "b", Gen: 2}},
+		cardEdit("c", 1, "set", 3, "C1"),
+	)
+
+	q1, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page1, err := d.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Display must remain at rev 1 until all incremental pages arrive.
+	assertDisplayMatches(t, dock.Display(), rev1Want)
+
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayMatches(t, resumed.Display(), rev1Want)
+
+	q2, err := resumed.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := d.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Take(page2); err != nil {
+		t.Fatal(err)
+	}
+	rev2Want, err := d.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayMatches(t, resumed.Display(), rev2Want)
+}
+
+func TestRedeliveryAcrossPauseAndTamperedPage(t *testing.T) {
+	const room = "wing"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, room, "v1",
+		cardEdit("k1", 1, "alb", 1, "one"),
+		cardEdit("k2", 1, "alb", 2, "two"),
+		cardEdit("k3", 1, "alb", 3, "three"),
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q1, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page1, err := d.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered redelivery with same Base/End/Start but modified row must fail.
+	tampered1 := page1
+	tampered1.Rows = append([]desk.Change(nil), page1.Rows...)
+	tampered1.Rows[0].Card.Title = "tampered"
+	if err := dock.Take(tampered1); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("expected ErrOrder for tampered page1, got %v", err)
+	}
+
+	// Original delivery can still continue and complete.
+	q2, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := d.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause and Resume after completion must preserve final-page redelivery.
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupFinal := page2
+	dupFinal.Rows = append([]desk.Change(nil), page2.Rows...)
+	dupFinal.Rows[0].Card.Labels = []string{}
+	if err := resumed.Take(dupFinal); err != nil {
+		t.Fatalf("final page redelivery after Resume failed: %v", err)
+	}
+
+	tamperedFinal := page2
+	tamperedFinal.Rows = append([]desk.Change(nil), page2.Rows...)
+	tamperedFinal.Rows[0].Card.Title = "wrong"
+	if err := resumed.Take(tamperedFinal); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("expected ErrOrder for tampered final page, got %v", err)
+	}
+}
+
+func TestDiscardClearsStagingAndRedelivery(t *testing.T) {
+	const room = "vault"
+	view := desk.View{Room: room}
+	d := desk.New()
+
+	postBatch(t, d, room, "v1",
+		cardEdit("k1", 1, "alb", 1, "one"),
+		cardEdit("k2", 1, "alb", 2, "two"),
+		cardEdit("k3", 1, "alb", 3, "three"),
+	)
+
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q1, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page1, err := d.Pull(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Discard mid-staging: re-sending page1 must start a fresh staging session.
+	dock.Discard()
+	if dock.Inspect().Staging {
+		t.Fatalf("expected idle after Discard, got %+v", dock.Inspect())
+	}
+	if err := dock.Take(page1); err != nil {
+		t.Fatalf("re-sending page1 after Discard failed: %v", err)
+	}
+	if prog := dock.Inspect(); !prog.Staging || prog.Received != 2 || prog.Remaining != 1 {
+		t.Fatalf("expected fresh staging after re-sending page1, got %+v", prog)
+	}
+
+	q2, err := dock.Request(2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := d.Pull(q2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(page2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental update to rev 2, then Discard clears redelivery record.
+	postBatch(t, d, room, "v2", cardEdit("k4", 1, "alb", 4, "four"))
+	q3, err := dock.Request(10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incPage, err := d.Pull(q3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(incPage); err != nil {
+		t.Fatal(err)
+	}
+	dock.Discard()
+	if err := dock.Take(incPage); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("expected ErrOrder for completed incremental page after Discard, got %v", err)
+	}
+}

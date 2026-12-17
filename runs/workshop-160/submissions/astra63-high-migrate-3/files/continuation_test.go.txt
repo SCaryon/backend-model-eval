@@ -1,0 +1,275 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func handoffToken(prefix, body string) string {
+	return prefix + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+func riverCard(key, album string, gen uint64, labels ...string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Album: album, Gen: gen, Labels: labels}}
+}
+
+func riverPost(t *testing.T, d *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := d.Post(desk.Batch{Room: "river", Device: "east", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func riverShow(t *testing.T) *desk.Desk {
+	t.Helper()
+	d := desk.New()
+	riverPost(t, d, "a7", riverCard("pier", "private", 1, "paper"),
+		riverCard("dawn", "ink", 1, "paper"), riverCard("plum", "ink", 1, "paper"),
+		riverCard("fern", "ink", 1, "paper"), riverCard("hill", "ink", 1, "paper"))
+	return d
+}
+
+func reopenRiver(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	if err := d.Trim("river", 1); err != nil {
+		t.Fatal(err)
+	}
+	data, err := d.Save("river")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := desk.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opened
+}
+
+func checkContinuation(t *testing.T, d *desk.Desk, q desk.Query, end uint64, remaining int, keys ...string) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.View != q.View || p.Base != q.Base || p.End != end || p.Start != q.Cursor ||
+		p.Remaining != remaining || len(p.Rows) != len(keys) {
+		t.Fatalf("unexpected continuation %+v for %+v", p, q)
+	}
+	if remaining == 0 && p.Next != "" || remaining > 0 && !strings.HasPrefix(p.Next, "p2.") {
+		t.Fatalf("remaining %d, next %q", remaining, p.Next)
+	}
+	for i, key := range keys {
+		if p.Rows[i].Card.Key != key {
+			t.Fatalf("row %d = %+v, want %q", i, p.Rows[i], key)
+		}
+	}
+	return p
+}
+
+func TestRiverLegacyHandoff(t *testing.T) {
+	d := riverShow(t)
+	riverPost(t, d, "a8", riverCard("breeze", "ink", 1, "paper"))
+	d = reopenRiver(t, d)
+	q := desk.Query{View: desk.View{Room: "river", Album: "ink"}, Limit: 2,
+		Cursor: handoffToken("p1.", `["river","ink","","0","1","1"]`)}
+	p := checkContinuation(t, d, q, 1, 1, "plum", "fern")
+	for i, row := range p.Rows {
+		if row.At != (desk.Mark{Rev: 1, Pos: i + 3}) || row.Erase || !row.Card.Equal(riverCard(row.Card.Key, "ink", 1, "paper").Card) {
+			t.Fatalf("unexpected row %+v", row)
+		}
+	}
+	q.Cursor = p.Next
+	q.Limit = 10
+	checkContinuation(t, d, q, 1, 0, "hill")
+}
+
+func TestContinuationKeepsOriginalEnd(t *testing.T) {
+	d := riverShow(t)
+	q := desk.Query{View: desk.View{Room: "river", Album: "ink"}, Limit: 1}
+	first := checkContinuation(t, d, q, 1, 3, "dawn")
+	q.Cursor = first.Next
+	riverPost(t, d, "edit", riverCard("plum", "private", 2), riverCard("late", "ink", 1))
+	d = reopenRiver(t, d)
+	q.Limit = 2
+	p := checkContinuation(t, d, q, 1, 1, "plum", "fern")
+	q.Until = 1
+	checkContinuation(t, d, q, 1, 1, "plum", "fern")
+	q.Cursor, q.Until = p.Next, 0
+	checkContinuation(t, d, q, 1, 0, "hill")
+}
+
+func TestLegacyDeltaCountsSelectedChanges(t *testing.T) {
+	d := riverShow(t)
+	riverPost(t, d, "move",
+		riverCard("other", "private", 1, "paper"),
+		riverCard("draft", "ink", 1, "paper"), riverCard("draft", "ink", 2),
+		riverCard("plum", "ink", 2, "paper"),
+		riverCard("dawn", "ink", 2), riverCard("dawn", "private", 3),
+		desk.Edit{Erase: true, Card: desk.Card{Key: "hill", Gen: 2}},
+		riverCard("breeze", "ink", 1, "paper"), riverCard("fern", "ink", 2, "paper"))
+	riverPost(t, d, "late", riverCard("extra", "ink", 1, "paper"))
+	d = reopenRiver(t, d)
+	q := desk.Query{View: desk.View{Room: "river", Album: "ink", Label: "paper"},
+		Base: 1, Until: 2, Limit: 1, Cursor: handoffToken("p1.", `["river","ink","paper","1","2","1"]`)}
+	p := checkContinuation(t, d, q, 2, 3, "dawn")
+	r := p.Rows[0]
+	if !r.Erase || r.At != (desk.Mark{Rev: 2, Pos: 5}) || !r.Card.Equal(desk.Card{Key: "dawn", Gen: 2}) {
+		t.Fatalf("wrong removal %+v", r)
+	}
+	q.Cursor, q.Until, q.Limit = handoffToken("p1.", `["river","ink","paper","1","2","2"]`), 0, 2
+	p = checkContinuation(t, d, q, 2, 1, "hill", "breeze")
+	if !p.Rows[0].Erase || p.Rows[1].Erase || p.Rows[1].At != (desk.Mark{Rev: 2, Pos: 8}) {
+		t.Fatalf("wrong delta %+v", p.Rows)
+	}
+	q.Cursor = p.Next
+	checkContinuation(t, d, q, 2, 0, "fern")
+}
+
+func checkPullError(t *testing.T, d *desk.Desk, q desk.Query, want error) {
+	t.Helper()
+	if _, err := d.Pull(q); !errors.Is(err, want) {
+		t.Errorf("Pull(%+v) error = %v, want %v", q, err, want)
+	}
+}
+
+func TestDeltaContinuationAcrossTrim(t *testing.T) {
+	d := riverShow(t)
+	riverPost(t, d, "a8", riverCard("skip", "ink", 1), riverCard("reed", "ink", 1, "paper"))
+	riverPost(t, d, "a9", riverCard("pier", "private", 2, "paper"), riverCard("lake", "ink", 1, "paper"))
+	q := desk.Query{View: desk.View{Room: "river", Label: "paper"}, Base: 1, Limit: 1}
+	first := checkContinuation(t, d, q, 3, 2, "reed")
+	riverPost(t, d, "a10", riverCard("late", "ink", 1, "paper"))
+	d = reopenRiver(t, d)
+	cursors := []string{first.Next, handoffToken("p1.", `["river","","paper","1","3","1"]`)}
+	for _, cursor := range cursors {
+		q.Cursor = cursor
+		checkContinuation(t, d, q, 3, 1, "pier")
+	}
+	if err := d.Trim("river", 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, cursor := range cursors {
+		q.Cursor = cursor
+		checkPullError(t, d, q, desk.ErrGap)
+	}
+}
+
+func TestContinuationEncoding(t *testing.T) {
+	d := riverShow(t)
+	legacy := handoffToken("p1.", `["river","","","0","1","1"]`)
+	modern := handoffToken("p2.", `{"View":{"Room":"river"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`)
+	for _, token := range []string{legacy, modern} {
+		for _, invalid := range []string{
+			token + "=", token[:8] + "*" + token[8:], "p3." + token[3:], token[:3],
+		} {
+			checkPullError(t, d, desk.Query{View: desk.View{Room: "river"}, Limit: 1, Cursor: invalid}, desk.ErrCursor)
+		}
+	}
+}
+
+func TestLegacyRecordFormat(t *testing.T) {
+	d := riverShow(t)
+	q := desk.Query{View: desk.View{Room: "river"}, Limit: 3}
+	q.Cursor = handoffToken("p1.", `["river","","","0","1","2"]`)
+	checkContinuation(t, d, q, 1, 0, "plum", "fern", "hill")
+	for _, body := range []string{
+		`["river",null,"","0","1","1"]`, `["river","",null,"0","1","1"]`,
+		`["river","","","0","1",1]`, `["river","","",0,"1","1"]`,
+		`["river","","","0","1"]`, `["river","","","0","1","1",""]`,
+		`["river","","","00","1","1"]`, `["river","","","0","01","1"]`,
+		`["river","","","0","1","01"]`, `["river","","","0","1","+1"]`,
+		`["river","","","0","1","0"]`, `["river","","","0","1","-1"]`,
+		`["river","","","0","1","18446744073709551617"]`,
+		`["river","","","0","1","5"]`, `["river","","","0","1","6"]`,
+		`["river","","","0","1","1"] []`,
+	} {
+		q.Cursor = handoffToken("p1.", body)
+		checkPullError(t, d, q, desk.ErrCursor)
+	}
+}
+
+func TestModernRecordFormat(t *testing.T) {
+	d := riverShow(t)
+	q := desk.Query{View: desk.View{Room: "river"}, Limit: 2}
+	q.Cursor = handoffToken("p2.", ` { "After":{"Pos":2, "Rev":1}, "End":1,
+		"Base":0, "View": { "Room":"river" } } `)
+	checkContinuation(t, d, q, 1, 1, "plum", "fern")
+
+	const body = `{"View":{"Room":"river","Album":"","Label":""},"Base":0,"End":1,"After":{"Rev":1,"Pos":2}}`
+	for _, change := range [][2]string{
+		{`"Base":0,`, ""}, {`"Base":0`, `"Base":null`}, {`"Base":0`, `"Base":"0"`},
+		{`"Base":0`, `"Base":0,"Base":0`}, {`"Base"`, `"base"`},
+		{`"End":1`, `"Extra":0,"End":1`}, {`"End":1`, `"End":1.0`},
+		{`"End":1`, `"End":2,"End":1`}, {`"End":1`, `"End":18446744073709551616`},
+		{`"View"`, `"view"`}, {`"Room"`, `"room"`}, {`"Album"`, `"album"`},
+		{`"Album":""`, `"Album":null`}, {`"Label":""`, `"Label":null`},
+		{`"Label":""`, `"Label":false`}, {`"Label":""`, `"Label":"","Extra":0`},
+		{`"Room":"river"`, `"Room":"river","Room":"river"`},
+		{`"Label":""`, `"Label":"","L\u0061bel":""`},
+		{`"After"`, `"after"`}, {`"Rev"`, `"rev"`}, {`"Pos"`, `"POS"`},
+		{`"Rev":1,`, ""}, {`"Rev":1`, `"Rev":1,"Extra":1`},
+		{`"Rev":1`, `"Rev":1,"Rev":1`}, {`"Pos":2`, `"Pos":2,"Pos":2`},
+		{`"Pos":2`, `"Pos":null`}, {`"Pos":2`, `"Pos":"2"`},
+		{`"Pos":2`, `"Pos":2e0`}, {`"Pos":2`, `"Pos":0`},
+		{`"Pos":2`, `"Pos":5`}, {`"Pos":2`, `"Pos":6`},
+		{body, body + " null"},
+	} {
+		t.Run(change[0]+" to "+change[1], func(t *testing.T) {
+			q.Cursor = handoffToken("p2.", strings.Replace(body, change[0], change[1], 1))
+			checkPullError(t, d, q, desk.ErrCursor)
+		})
+	}
+}
+
+func TestContinuationRangeAndPosition(t *testing.T) {
+	d := riverShow(t)
+	riverPost(t, d, "a8", riverCard("breeze", "ink", 1, "paper"))
+	v := desk.View{Room: "river", Album: "ink"}
+	for _, cursor := range []string{
+		handoffToken("p1.", `["river","ink","","0","1","1"]`),
+		handoffToken("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":2}}`),
+	} {
+		for _, q := range []desk.Query{
+			{View: desk.View{Room: "elsewhere", Album: "ink"}},
+			{View: desk.View{Room: "river"}},
+			{View: desk.View{Room: "river", Album: "ink", Label: "paper"}},
+			{View: v, Base: 1}, {View: v, Until: 2},
+		} {
+			q.Cursor, q.Limit = cursor, 1
+			checkPullError(t, d, q, desk.ErrCursor)
+		}
+	}
+
+	// Neither the unselected pier nor the final selected row can be a boundary.
+	for _, cursor := range []string{
+		handoffToken("p1.", `["river","ink","","0","1","4"]`),
+		handoffToken("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`),
+		handoffToken("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":5}}`),
+	} {
+		checkPullError(t, d, desk.Query{View: v, Limit: 1, Cursor: cursor}, desk.ErrCursor)
+	}
+
+	if err := d.Trim("river", 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, cursor := range []string{
+		handoffToken("p1.", `["river","ink","","0","1","1"]`),
+		handoffToken("p2.", `{"View":{"Room":"river","Album":"ink"},"Base":0,"End":1,"After":{"Rev":1,"Pos":2}}`),
+		handoffToken("p1.", `["river","ink","","0","1","99"]`),
+	} {
+		q := desk.Query{View: v, Limit: 1, Cursor: cursor}
+		checkPullError(t, d, q, desk.ErrGap)
+		q.Until = 2
+		checkPullError(t, d, q, desk.ErrCursor)
+	}
+	for _, cursor := range []string{
+		handoffToken("p1.", `["river","ink",null,"0","1","1"]`),
+		handoffToken("p2.", `{"View":{"Room":"river","Album":"ink"},"End":1,"After":{"Rev":1,"Pos":2}}`),
+	} {
+		checkPullError(t, d, desk.Query{View: v, Limit: 1, Cursor: cursor}, desk.ErrCursor)
+	}
+}
