@@ -1,5 +1,33 @@
 # 后端模型评测
 
+## v1.6.0 · 三张存量工单 · 2026-12-18
+
+**[看完整报告](reports/workshop-160/README.md)**　[离线交互版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.6.0/dashboard-v1.6.0.html)　[PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.6.0/benchmark-v1.6.0.pdf)　[完整证据包与八张表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.6.0)　[冻结规则](workshop/protocol.md)
+
+**原定完整交付 81/81。** 先跑四档共 36 次，再为中断恢复追加 45 次。以下为首轮试跑的原始结果。正常对照有效的 35 套测试中，24 套检出了全部八种回退。原有问题检出 151/151 项，相邻回退检出 114/129 项。
+
+| 工单 | 投诉现场 | 主交付 | 完整交付 | 有效对照 | 八项全检出 | 相邻回退检出 | 决定 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 换机续传 | 12/12 | 12/12 | 12/12 | 11/12 | 11/11 | 33/33 | 保留四档 |
+| 中断恢复 | 12/12 | 12/12 | 12/12 | 12/12 | 7/12 | 27/36 | 扩至 19 档 |
+| 重放回执 | 12/12 | 12/12 | 12/12 | 12/12 | 6/12 | 54/60 | 保留四档 |
+
+三张工单各比较两个系列。High 的开发用时中位数为 Low 的 1.78 至 3.70 倍。六组的完整交付份数都持平。 只看双方各有三套有效对照的工单。升到 High 后，相邻回退检出数在 Astra（3 题）从 27/33 变为 33/33，Neon（2 题）从 15/24 变为 24/24。 [逐组比较](reports/workshop-160/pairs.csv)
+
+中断恢复达到门槛，追加 45 次开发。共执行 81 次。 新增 45 份中，45 份合规提交，45 份完整交付。37 套新增测试可评分，其中 27 套检出全部八项。 触发扩量的两项回退中，能发现取消后丢失原展板的有 37/37 套，能发现增量更新时丢失未改作品的有 32/37 套。两项都能检出的是 32/37 套。
+
+**中断恢复的移植工具干扰了子进程。** 统一复核后，正常对照有效数从 49/57 变为 56/57，40 套检出全部八项。原先可评分的 49 套逐项判定和断言行均未变，其中 48 套的子测试名也一致。 GPT-6.2 与 6.3 Astra 同档比较，Medium 从 6 升至 8，High 从 7 升至 8，其余 4 档持平。每组取三套测试的检出中位数，满分为 8。 [工具修正与复核](workshop/relay/README.md)
+
+本次使用本地合成的展览管理工单，真实调用模型开发并验收。每题每档只有三份独立提交，无法据此估算真实事故率。
+
+**换机续传有一套测试发现了参考实现的遗漏。** 修正后，正常对照有效的套数从 11/12 变为 12/12。原先受影响的那一套稳定检出 8/8 项。另测提交本身，9/12 份在三轮中都拒绝了两代记录里的回车和换行，12/12 份始终接受正常记录与合法 JSON 空白。 四种异常输入都能拒收的有 Astra Low 3/3，Astra High 3/3，Neon Low 0/3，Neon High 3/3。 [补充复核与原判](workshop/recheck/README.md)
+
+复核后，6 组可比较。试跑相邻回退检出合计（Low → High）为 Astra 27/33 → 33/33，Neon 24/33 → 33/33。 换机续传和中断恢复各用整题复核结果，重放回执沿用原判。每题两档各三份都能评分才纳入。
+
+从仓库运行 `bash workshop/local.sh check`。在完整 ZIP 内运行 `bash workshop/local.sh full` 可重新判定 5,344 份归档记录。两种方式都不调用模型。[复核说明](workshop/README.md)
+
+---
+
 ## v1.5.0 · 离线交付台与旧题复测 · 2026 年 12 月 17 日
 
 **[查看完整报告](reports/lab-150/README.md)**　[离线交互版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/dashboard-v1.5.0.html)　[PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/benchmark-v1.5.0.pdf)　[完整包与九张表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.5.0)　[试跑协议](lab/protocol.md)
