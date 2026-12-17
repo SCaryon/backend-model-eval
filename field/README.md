@@ -1,6 +1,8 @@
 # v1.3.0 本机复核指南
 
-[结果与逐次提交](../reports/field-130/README.md) · [试验协议](protocol.md) · [离线交互版](../reports/field-130/index.html) · [私有仓库发布页](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.3.0)
+[结果与逐次提交](../reports/field-130/README.md) · [试验协议](protocol.md) · [下载交互版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.3.0/dashboard-v1.3.0.html) · [私有仓库发布页](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.3.0)
+
+**归档说明**　以下完整复算和逐条查看命令针对 v1.3.0 完整包。在当前主分支，`bash field/local.sh check` 仅校验仍随仓库提供的历史文件和对照，`bash field/local.sh full` 要求全部历史原始记录到齐。要复算历史结果，请单独解压该版本的完整 ZIP，在其根目录运行 `bash field/local.sh check`。主分支保存了九份后续改动过的历史文件原文，完整复算只运行与旧版清单吻合的冻结副本。
 
 为了保留当时的评分条件，开发输入、工具配置和验收记录与交付样本一并冻结。查看时可下载发布附件中的 HTML，直接在浏览器里打开。表格、筛选、健康消息曲线、对照示例和变更代码都嵌在文件里。只有跳到仓库链接时才需要网络和权限。PDF 保留主要统计、局部故障对照与判定条件。
 

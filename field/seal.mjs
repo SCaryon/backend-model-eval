@@ -42,13 +42,7 @@ if(mode==='seal'){
  assert(!fs.existsSync(manifest),'inventory already exists')
  fs.writeFileSync(manifest,data,{flag:'wx'})
 }else if(mode==='check'){
- const original=fs.readFileSync(manifest,'utf8')
- const paths=original.trimEnd().split('\n').map(s=>s.slice(66))
- const current=inventory(paths)
- if(current!==original){
-  const parts=original.split('\n')
-  const i=current.split('\n').findIndex((v,n)=>v!==parts[n])
-  throw Error('missing or changed digest for '+paths[i])
- }
+ const {legacy}=await import('../history/verify-130.mjs')
+ legacy('inventory')
 }else throw Error('usage: node field/seal.mjs check | seal')
 console.log('inventory SHA-256',hash(manifest))

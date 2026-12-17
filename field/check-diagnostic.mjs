@@ -32,7 +32,6 @@ export function checkDiagnostic(){
  return result
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- const result=checkDiagnostic()
- console.log(result.rows.length,'independent submissions,',result.containers,'isolated executions including controls,',result.hash)
- console.log('Byte-identical summary SHA-256',sha(readFileSync(join(folder,'summary.json'))))
+ const {legacy}=await import('../history/verify-130.mjs')
+ legacy('diagnostic')
 }

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {write,hash,read,stamp,taskDir,limits,hashes,sha} from '../lib.mjs'
 import {validate} from '../plan.mjs'
+import {verifySummary} from '../check-diagnostic.mjs'
 import {audit,checkGate} from '../audit.mjs'
 import {runBox} from '../judge/box.mjs'
 import {destination,fixtures,settings,specification,repeats,inputFor,overlay,fingerprint,variants,payload,summarize,validateDiagnostic,folder} from './spec.mjs'
@@ -103,12 +104,15 @@ export function verifyAll(live=false){
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  const mode=process.argv[2]
  const file=join(folder,'summary.json')
- if(mode==='freeze'){
+ if(mode==='check'){
+  const {legacy}=await import('../../history/verify-130.mjs')
+  legacy('diagnostic')
+ }else if(mode==='freeze'){
   validate();checkGate()
   write(specification,settings())
   validateDiagnostic()
   console.log('frozen non-scoring diagnostic',label())
- }else if(['run','check'].includes(mode)){
+ }else if(mode==='run'){
   const live=mode==='run',lock='.local/field-130-diagnostic.json'
   if(live){
    for(const file of ['.local/field-130-campaign.json','.local/field-130-judge.json'])assert(!fs.existsSync(file),'main experiment active')
@@ -119,7 +123,7 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   try{
    const data=verifyAll(live)
    if(live&&!fs.existsSync(file))write(file,data)
-   assert.deepEqual(read(file),data)
+   verifySummary(fs.readFileSync(file),data)
    console.log(data.rows.length,'independent submissions,',data.containers,'isolated executions including controls,',data.hash)
   }finally{
    if(live&&read(lock).pid===process.pid)fs.unlinkSync(lock)

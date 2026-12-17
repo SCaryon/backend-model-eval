@@ -149,9 +149,9 @@
 
 ### 从测试源码看漏检
 
-**同号消息少投一家，汇总仍显示成功两条。** GPT-6.2 Astra Low 的 3 份通知实现通过主验收。以第 1 份为例，给两家商户发同号消息，末尾核对错误和成功总数。副本跳过一家回调、仍报告两条成功，测试照常通过。若要发现这类回归，应按商户与 ID 逐条核对实际回调。 [阅读测试](../../runs/field-130/submissions/astra62-low-relay-1/files/relay/isolation_test.go.txt#L30) · [三次原始记录](../../runs/field-diagnostics/astra62-low-relay-1/)
+**同号消息少投一家，汇总仍显示成功两条。** GPT-6.2 Astra Low 的 3 份通知实现通过主验收。以第 1 份为例，给两家商户发同号消息，末尾核对错误和成功总数。副本跳过一家回调、仍报告两条成功，测试照常通过。若要发现这类回归，应按商户与 ID 逐条核对实际回调。 [阅读测试](../../runs/field-130/submissions/astra62-low-relay-1/files/relay/isolation_test.go.txt#L30) · [三次原始记录](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/astra62-low-relay-1/)
 
-**两页都测了，却没发现只返回第一类。** GPT-6.2 Astra High 的第 2 份作品测试在首页把照片写在首位，翻页时又把视频放在首位。每一页恰好都只期待第一类。另一个全类型请求只使用了返回的游标。副本丢掉其他类型后，三次测试仍通过。可补一条单页同时包含照片和视频的断言，再交换类型顺序核对结果。 [阅读测试](../../runs/field-130/submissions/astra62-high-works-2/files/works/filter_test.go.txt#L89) · [三次原始记录](../../runs/field-diagnostics/astra62-high-works-2/)
+**两页都测了，却没发现只返回第一类。** GPT-6.2 Astra High 的第 2 份作品测试在首页把照片写在首位，翻页时又把视频放在首位。每一页恰好都只期待第一类。另一个全类型请求只使用了返回的游标。副本丢掉其他类型后，三次测试仍通过。可补一条单页同时包含照片和视频的断言，再交换类型顺序核对结果。 [阅读测试](../../runs/field-130/submissions/astra62-high-works-2/files/works/filter_test.go.txt#L89) · [三次原始记录](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/astra62-high-works-2/)
 
 **怎样补测试。** [作品对照](../../field/diagnostic/works_fixture_test.go.txt#L30)让两条视频和一张照片同时命中，少了照片就从三条变成两条。[通知对照](../../field/diagnostic/relay_fixture_test.go.txt#L30)核对两家商户同号消息的实际回调次数。这两个手写对照在相应变更下各三次都触发断言，未修改模型交付。
 
@@ -198,14 +198,14 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 交付记录 | 回归 | 三次触发次数 | 三次测试结果 |
 | --- | --- | --- | --- |
-| [neon-low-relay-2](../../runs/field-diagnostics/neon-low-relay-2/) | 忽略下游等待时间 | 1 / 1 / 3 | 通过 / 通过 / 失败 |
-| [neon-high-relay-2](../../runs/field-diagnostics/neon-high-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
-| [astra63-medium-relay-1](../../runs/field-diagnostics/astra63-medium-relay-1/) | 跨商户同号漏投 | — / 8 / — | 运行异常 / 失败 / 运行异常 |
-| [carbon-low-relay-2](../../runs/field-diagnostics/carbon-low-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
-| [neon-xhigh-relay-2](../../runs/field-diagnostics/neon-xhigh-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
-| [neon-xhigh-works-3](../../runs/field-diagnostics/neon-xhigh-works-3/) | 多类型只留第一类 | — / — / — | 运行异常 / 运行异常 / 运行异常 |
-| [carbon-medium-relay-3](../../runs/field-diagnostics/carbon-medium-relay-3/) | 忽略下游等待时间 | 6 / 6 / 6 | 失败 / 通过 / 失败 |
-| [carbon-low-relay-3](../../runs/field-diagnostics/carbon-low-relay-3/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
+| [neon-low-relay-2](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/neon-low-relay-2/) | 忽略下游等待时间 | 1 / 1 / 3 | 通过 / 通过 / 失败 |
+| [neon-high-relay-2](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/neon-high-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
+| [astra63-medium-relay-1](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/astra63-medium-relay-1/) | 跨商户同号漏投 | — / 8 / — | 运行异常 / 失败 / 运行异常 |
+| [carbon-low-relay-2](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/carbon-low-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
+| [neon-xhigh-relay-2](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/neon-xhigh-relay-2/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
+| [neon-xhigh-works-3](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/neon-xhigh-works-3/) | 多类型只留第一类 | — / — / — | 运行异常 / 运行异常 / 运行异常 |
+| [carbon-medium-relay-3](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/carbon-medium-relay-3/) | 忽略下游等待时间 | 6 / 6 / 6 | 失败 / 通过 / 失败 |
+| [carbon-low-relay-3](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/carbon-low-relay-3/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
 
 例如 [Neon Low 通知第 2 次](../../runs/field-130/submissions/neon-low-relay-2/files/relay/relay_test.go.txt#L139) 在三轮中都出现了提前重试，只有第三轮触发了第 139 行的时间断言。[查看复核命令](../../field/README.md#复核新增测试的三次结果)
 
@@ -251,12 +251,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 99.8 | 4 / 91 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-1/) · [验收](../../runs/field-130/evaluations/astra63-low-works-1/) |
-| 作品筛选 | 2 | 101.4 | 4 / 82 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-2/) · [验收](../../runs/field-130/evaluations/astra63-low-works-2/) |
-| 作品筛选 | 3 | 96.2 | 4 / 90 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-3/) · [验收](../../runs/field-130/evaluations/astra63-low-works-3/) |
-| 商户通知 | 1 | 75.8 | 1 / 71 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-low-relay-1/) |
-| 商户通知 | 2 | 51.8 | 1 / 94 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-low-relay-2/) |
-| 商户通知 | 3 | 72.7 | 1 / 77 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-low-relay-3/) |
+| 作品筛选 | 1 | 99.8 | 4 / 91 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-works-1/) |
+| 作品筛选 | 2 | 101.4 | 4 / 82 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-works-2/) |
+| 作品筛选 | 3 | 96.2 | 4 / 90 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-works-3/) |
+| 商户通知 | 1 | 75.8 | 1 / 71 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-relay-1/) |
+| 商户通知 | 2 | 51.8 | 1 / 94 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-relay-2/) |
+| 商户通知 | 3 | 72.7 | 1 / 77 | 通过 | [提交](../../runs/field-130/submissions/astra63-low-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-low-relay-3/) |
 
 <a id="astra63-medium"></a>
 
@@ -264,12 +264,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 118.9 | 4 / 134 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-1/) · [验收](../../runs/field-130/evaluations/astra63-medium-works-1/) |
-| 作品筛选 | 2 | 112.8 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-2/) · [验收](../../runs/field-130/evaluations/astra63-medium-works-2/) |
-| 作品筛选 | 3 | 91.9 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-3/) · [验收](../../runs/field-130/evaluations/astra63-medium-works-3/) |
-| 商户通知 | 1 | 89.1 | 1 / 144 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-medium-relay-1/) |
-| 商户通知 | 2 | 536.9 | 1 / 170 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-medium-relay-2/) |
-| 商户通知 | 3 | 143.4 | 1 / 221 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-medium-relay-3/) |
+| 作品筛选 | 1 | 118.9 | 4 / 134 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-works-1/) |
+| 作品筛选 | 2 | 112.8 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-works-2/) |
+| 作品筛选 | 3 | 91.9 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-works-3/) |
+| 商户通知 | 1 | 89.1 | 1 / 144 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-relay-1/) |
+| 商户通知 | 2 | 536.9 | 1 / 170 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-relay-2/) |
+| 商户通知 | 3 | 143.4 | 1 / 221 | 通过 | [提交](../../runs/field-130/submissions/astra63-medium-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-medium-relay-3/) |
 
 <a id="astra63-high"></a>
 
@@ -277,12 +277,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 161.2 | 4 / 188 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-1/) · [验收](../../runs/field-130/evaluations/astra63-high-works-1/) |
-| 作品筛选 | 2 | 209.2 | 4 / 196 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-2/) · [验收](../../runs/field-130/evaluations/astra63-high-works-2/) |
-| 作品筛选 | 3 | 206.6 | 4 / 202 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-3/) · [验收](../../runs/field-130/evaluations/astra63-high-works-3/) |
-| 商户通知 | 1 | 264.7 | 1 / 213 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-high-relay-1/) |
-| 商户通知 | 2 | 247.3 | 1 / 239 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-high-relay-2/) |
-| 商户通知 | 3 | 252.2 | 1 / 328 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-high-relay-3/) |
+| 作品筛选 | 1 | 161.2 | 4 / 188 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-works-1/) |
+| 作品筛选 | 2 | 209.2 | 4 / 196 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-works-2/) |
+| 作品筛选 | 3 | 206.6 | 4 / 202 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-works-3/) |
+| 商户通知 | 1 | 264.7 | 1 / 213 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-relay-1/) |
+| 商户通知 | 2 | 247.3 | 1 / 239 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-relay-2/) |
+| 商户通知 | 3 | 252.2 | 1 / 328 | 通过 | [提交](../../runs/field-130/submissions/astra63-high-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-high-relay-3/) |
 
 <a id="astra63-xhigh"></a>
 
@@ -290,12 +290,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 305.7 | 4 / 212 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-1/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-works-1/) |
-| 作品筛选 | 2 | 244.7 | 4 / 199 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-2/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-works-2/) |
-| 作品筛选 | 3 | 279.1 | 4 / 217 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-3/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-works-3/) |
-| 商户通知 | 1 | 359.4 | 1 / 176 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-relay-1/) |
-| 商户通知 | 2 | 350.3 | 1 / 191 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-relay-2/) |
-| 商户通知 | 3 | 397.5 | 1 / 340 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-xhigh-relay-3/) |
+| 作品筛选 | 1 | 305.7 | 4 / 212 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-works-1/) |
+| 作品筛选 | 2 | 244.7 | 4 / 199 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-works-2/) |
+| 作品筛选 | 3 | 279.1 | 4 / 217 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-works-3/) |
+| 商户通知 | 1 | 359.4 | 1 / 176 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-relay-1/) |
+| 商户通知 | 2 | 350.3 | 1 / 191 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-relay-2/) |
+| 商户通知 | 3 | 397.5 | 1 / 340 | 通过 | [提交](../../runs/field-130/submissions/astra63-xhigh-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-xhigh-relay-3/) |
 
 <a id="astra63-max"></a>
 
@@ -303,12 +303,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 370.1 | 4 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-1/) · [验收](../../runs/field-130/evaluations/astra63-max-works-1/) |
-| 作品筛选 | 2 | 439.0 | 5 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-2/) · [验收](../../runs/field-130/evaluations/astra63-max-works-2/) |
-| 作品筛选 | 3 | 377.1 | 4 / 220 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-3/) · [验收](../../runs/field-130/evaluations/astra63-max-works-3/) |
-| 商户通知 | 1 | 523.2 | 1 / 206 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-max-relay-1/) |
-| 商户通知 | 2 | 778.8 | 1 / 421 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-max-relay-2/) |
-| 商户通知 | 3 | 561.5 | 1 / 214 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-max-relay-3/) |
+| 作品筛选 | 1 | 370.1 | 4 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-works-1/) |
+| 作品筛选 | 2 | 439.0 | 5 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-works-2/) |
+| 作品筛选 | 3 | 377.1 | 4 / 220 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-works-3/) |
+| 商户通知 | 1 | 523.2 | 1 / 206 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-relay-1/) |
+| 商户通知 | 2 | 778.8 | 1 / 421 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-relay-2/) |
+| 商户通知 | 3 | 561.5 | 1 / 214 | 通过 | [提交](../../runs/field-130/submissions/astra63-max-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-max-relay-3/) |
 
 <a id="astra63-ultra"></a>
 
@@ -316,12 +316,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 269.3 | 4 / 225 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-1/) · [验收](../../runs/field-130/evaluations/astra63-ultra-works-1/) |
-| 作品筛选 | 2 | 273.2 | 4 / 215 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-2/) · [验收](../../runs/field-130/evaluations/astra63-ultra-works-2/) |
-| 作品筛选 | 3 | 241.3 | 5 / 215 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-3/) · [验收](../../runs/field-130/evaluations/astra63-ultra-works-3/) |
-| 商户通知 | 1 | 408.2 | 1 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-1/) · [验收](../../runs/field-130/evaluations/astra63-ultra-relay-1/) |
-| 商户通知 | 2 | 444.3 | 1 / 223 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-2/) · [验收](../../runs/field-130/evaluations/astra63-ultra-relay-2/) |
-| 商户通知 | 3 | 553.5 | 1 / 329 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-3/) · [验收](../../runs/field-130/evaluations/astra63-ultra-relay-3/) |
+| 作品筛选 | 1 | 269.3 | 4 / 225 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-works-1/) |
+| 作品筛选 | 2 | 273.2 | 4 / 215 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-works-2/) |
+| 作品筛选 | 3 | 241.3 | 5 / 215 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-works-3/) |
+| 商户通知 | 1 | 408.2 | 1 / 218 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-relay-1/) |
+| 商户通知 | 2 | 444.3 | 1 / 223 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-relay-2/) |
+| 商户通知 | 3 | 553.5 | 1 / 329 | 通过 | [提交](../../runs/field-130/submissions/astra63-ultra-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra63-ultra-relay-3/) |
 
 <a id="astra62-low"></a>
 
@@ -329,12 +329,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 77.5 | 4 / 35 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-1/) · [验收](../../runs/field-130/evaluations/astra62-low-works-1/) |
-| 作品筛选 | 2 | 83.0 | 4 / 35 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-2/) · [验收](../../runs/field-130/evaluations/astra62-low-works-2/) |
-| 作品筛选 | 3 | 79.8 | 4 / 32 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-3/) · [验收](../../runs/field-130/evaluations/astra62-low-works-3/) |
-| 商户通知 | 1 | 39.7 | 1 / 33 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-low-relay-1/) |
-| 商户通知 | 2 | 38.4 | 1 / 33 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-low-relay-2/) |
-| 商户通知 | 3 | 48.6 | 1 / 34 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-low-relay-3/) |
+| 作品筛选 | 1 | 77.5 | 4 / 35 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-works-1/) |
+| 作品筛选 | 2 | 83.0 | 4 / 35 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-works-2/) |
+| 作品筛选 | 3 | 79.8 | 4 / 32 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-works-3/) |
+| 商户通知 | 1 | 39.7 | 1 / 33 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-relay-1/) |
+| 商户通知 | 2 | 38.4 | 1 / 33 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-relay-2/) |
+| 商户通知 | 3 | 48.6 | 1 / 34 | 通过 | [提交](../../runs/field-130/submissions/astra62-low-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-low-relay-3/) |
 
 <a id="astra62-medium"></a>
 
@@ -342,12 +342,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 103.8 | 4 / 68 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-1/) · [验收](../../runs/field-130/evaluations/astra62-medium-works-1/) |
-| 作品筛选 | 2 | 95.3 | 4 / 49 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-2/) · [验收](../../runs/field-130/evaluations/astra62-medium-works-2/) |
-| 作品筛选 | 3 | 109.4 | 4 / 54 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-3/) · [验收](../../runs/field-130/evaluations/astra62-medium-works-3/) |
-| 商户通知 | 1 | 56.9 | 1 / 41 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-medium-relay-1/) |
-| 商户通知 | 2 | 58.4 | 1 / 94 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-medium-relay-2/) |
-| 商户通知 | 3 | 76.3 | 1 / 111 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-medium-relay-3/) |
+| 作品筛选 | 1 | 103.8 | 4 / 68 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-works-1/) |
+| 作品筛选 | 2 | 95.3 | 4 / 49 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-works-2/) |
+| 作品筛选 | 3 | 109.4 | 4 / 54 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-works-3/) |
+| 商户通知 | 1 | 56.9 | 1 / 41 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-relay-1/) |
+| 商户通知 | 2 | 58.4 | 1 / 94 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-relay-2/) |
+| 商户通知 | 3 | 76.3 | 1 / 111 | 通过 | [提交](../../runs/field-130/submissions/astra62-medium-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-medium-relay-3/) |
 
 <a id="astra62-high"></a>
 
@@ -355,12 +355,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 93.6 | 4 / 118 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-1/) · [验收](../../runs/field-130/evaluations/astra62-high-works-1/) |
-| 作品筛选 | 2 | 140.6 | 4 / 110 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-2/) · [验收](../../runs/field-130/evaluations/astra62-high-works-2/) |
-| 作品筛选 | 3 | 111.3 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-3/) · [验收](../../runs/field-130/evaluations/astra62-high-works-3/) |
-| 商户通知 | 1 | 122.5 | 1 / 132 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-high-relay-1/) |
-| 商户通知 | 2 | 126.6 | 1 / 175 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-high-relay-2/) |
-| 商户通知 | 3 | 127.7 | 1 / 192 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-high-relay-3/) |
+| 作品筛选 | 1 | 93.6 | 4 / 118 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-works-1/) |
+| 作品筛选 | 2 | 140.6 | 4 / 110 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-works-2/) |
+| 作品筛选 | 3 | 111.3 | 4 / 123 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-works-3/) |
+| 商户通知 | 1 | 122.5 | 1 / 132 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-relay-1/) |
+| 商户通知 | 2 | 126.6 | 1 / 175 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-relay-2/) |
+| 商户通知 | 3 | 127.7 | 1 / 192 | 通过 | [提交](../../runs/field-130/submissions/astra62-high-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-high-relay-3/) |
 
 <a id="astra62-xhigh"></a>
 
@@ -368,12 +368,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 184.7 | 5 / 194 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-1/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-works-1/) |
-| 作品筛选 | 2 | 198.4 | 5 / 177 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-2/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-works-2/) |
-| 作品筛选 | 3 | 207.3 | 4 / 191 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-3/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-works-3/) |
-| 商户通知 | 1 | 180.3 | 1 / 256 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-relay-1/) |
-| 商户通知 | 2 | 227.1 | 1 / 368 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-relay-2/) |
-| 商户通知 | 3 | 199.9 | 1 / 255 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-xhigh-relay-3/) |
+| 作品筛选 | 1 | 184.7 | 5 / 194 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-works-1/) |
+| 作品筛选 | 2 | 198.4 | 5 / 177 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-works-2/) |
+| 作品筛选 | 3 | 207.3 | 4 / 191 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-works-3/) |
+| 商户通知 | 1 | 180.3 | 1 / 256 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-relay-1/) |
+| 商户通知 | 2 | 227.1 | 1 / 368 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-relay-2/) |
+| 商户通知 | 3 | 199.9 | 1 / 255 | 通过 | [提交](../../runs/field-130/submissions/astra62-xhigh-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-xhigh-relay-3/) |
 
 <a id="astra62-max"></a>
 
@@ -381,12 +381,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 734.3 | 5 / 232 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-1/) · [验收](../../runs/field-130/evaluations/astra62-max-works-1/) |
-| 作品筛选 | 2 | 678.2 | 5 / 243 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-2/) · [验收](../../runs/field-130/evaluations/astra62-max-works-2/) |
-| 作品筛选 | 3 | 705.9 | 5 / 241 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-3/) · [验收](../../runs/field-130/evaluations/astra62-max-works-3/) |
-| 商户通知 | 1 | 1139.5 | 1 / 406 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-max-relay-1/) |
-| 商户通知 | 2 | 1013.6 | 1 / 449 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-max-relay-2/) |
-| 商户通知 | 3 | 955.0 | 1 / 420 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-max-relay-3/) |
+| 作品筛选 | 1 | 734.3 | 5 / 232 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-works-1/) |
+| 作品筛选 | 2 | 678.2 | 5 / 243 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-works-2/) |
+| 作品筛选 | 3 | 705.9 | 5 / 241 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-works-3/) |
+| 商户通知 | 1 | 1139.5 | 1 / 406 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-relay-1/) |
+| 商户通知 | 2 | 1013.6 | 1 / 449 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-relay-2/) |
+| 商户通知 | 3 | 955.0 | 1 / 420 | 通过 | [提交](../../runs/field-130/submissions/astra62-max-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-max-relay-3/) |
 
 <a id="astra62-ultra"></a>
 
@@ -394,12 +394,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 238.6 | 4 / 168 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-1/) · [验收](../../runs/field-130/evaluations/astra62-ultra-works-1/) |
-| 作品筛选 | 2 | 195.8 | 4 / 182 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-2/) · [验收](../../runs/field-130/evaluations/astra62-ultra-works-2/) |
-| 作品筛选 | 3 | 177.4 | 4 / 149 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-3/) · [验收](../../runs/field-130/evaluations/astra62-ultra-works-3/) |
-| 商户通知 | 1 | 236.2 | 1 / 316 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-1/) · [验收](../../runs/field-130/evaluations/astra62-ultra-relay-1/) |
-| 商户通知 | 2 | 359.5 | 1 / 354 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-2/) · [验收](../../runs/field-130/evaluations/astra62-ultra-relay-2/) |
-| 商户通知 | 3 | 245.5 | 1 / 358 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-3/) · [验收](../../runs/field-130/evaluations/astra62-ultra-relay-3/) |
+| 作品筛选 | 1 | 238.6 | 4 / 168 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-works-1/) |
+| 作品筛选 | 2 | 195.8 | 4 / 182 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-works-2/) |
+| 作品筛选 | 3 | 177.4 | 4 / 149 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-works-3/) |
+| 商户通知 | 1 | 236.2 | 1 / 316 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-relay-1/) |
+| 商户通知 | 2 | 359.5 | 1 / 354 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-relay-2/) |
+| 商户通知 | 3 | 245.5 | 1 / 358 | 通过 | [提交](../../runs/field-130/submissions/astra62-ultra-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/astra62-ultra-relay-3/) |
 
 <a id="neon-low"></a>
 
@@ -407,12 +407,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 135.2 | 4 / 296 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-1/) · [验收](../../runs/field-130/evaluations/neon-low-works-1/) |
-| 作品筛选 | 2 | 135.2 | 4 / 316 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-2/) · [验收](../../runs/field-130/evaluations/neon-low-works-2/) |
-| 作品筛选 | 3 | 139.6 | 4 / 329 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-3/) · [验收](../../runs/field-130/evaluations/neon-low-works-3/) |
-| 商户通知 | 1 | 129.7 | 1 / 431 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-1/) · [验收](../../runs/field-130/evaluations/neon-low-relay-1/) |
-| 商户通知 | 2 | 113.5 | 1 / 454 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-2/) · [验收](../../runs/field-130/evaluations/neon-low-relay-2/) |
-| 商户通知 | 3 | 133.3 | 1 / 416 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-3/) · [验收](../../runs/field-130/evaluations/neon-low-relay-3/) |
+| 作品筛选 | 1 | 135.2 | 4 / 296 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-works-1/) |
+| 作品筛选 | 2 | 135.2 | 4 / 316 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-works-2/) |
+| 作品筛选 | 3 | 139.6 | 4 / 329 | 通过 | [提交](../../runs/field-130/submissions/neon-low-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-works-3/) |
+| 商户通知 | 1 | 129.7 | 1 / 431 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-relay-1/) |
+| 商户通知 | 2 | 113.5 | 1 / 454 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-relay-2/) |
+| 商户通知 | 3 | 133.3 | 1 / 416 | 通过 | [提交](../../runs/field-130/submissions/neon-low-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-low-relay-3/) |
 
 <a id="neon-medium"></a>
 
@@ -420,12 +420,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 230.9 | 4 / 387 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-1/) · [验收](../../runs/field-130/evaluations/neon-medium-works-1/) |
-| 作品筛选 | 2 | 233.7 | 4 / 457 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-2/) · [验收](../../runs/field-130/evaluations/neon-medium-works-2/) |
-| 作品筛选 | 3 | 214.9 | 4 / 493 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-3/) · [验收](../../runs/field-130/evaluations/neon-medium-works-3/) |
-| 商户通知 | 1 | 242.0 | 1 / 697 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-1/) · [验收](../../runs/field-130/evaluations/neon-medium-relay-1/) |
-| 商户通知 | 2 | 274.6 | 1 / 652 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-2/) · [验收](../../runs/field-130/evaluations/neon-medium-relay-2/) |
-| 商户通知 | 3 | 248.5 | 1 / 676 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-3/) · [验收](../../runs/field-130/evaluations/neon-medium-relay-3/) |
+| 作品筛选 | 1 | 230.9 | 4 / 387 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-works-1/) |
+| 作品筛选 | 2 | 233.7 | 4 / 457 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-works-2/) |
+| 作品筛选 | 3 | 214.9 | 4 / 493 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-works-3/) |
+| 商户通知 | 1 | 242.0 | 1 / 697 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-relay-1/) |
+| 商户通知 | 2 | 274.6 | 1 / 652 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-relay-2/) |
+| 商户通知 | 3 | 248.5 | 1 / 676 | 通过 | [提交](../../runs/field-130/submissions/neon-medium-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-medium-relay-3/) |
 
 <a id="neon-high"></a>
 
@@ -433,12 +433,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 368.7 | 5 / 684 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-1/) · [验收](../../runs/field-130/evaluations/neon-high-works-1/) |
-| 作品筛选 | 2 | 328.5 | 4 / 588 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-2/) · [验收](../../runs/field-130/evaluations/neon-high-works-2/) |
-| 作品筛选 | 3 | 328.7 | 4 / 618 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-3/) · [验收](../../runs/field-130/evaluations/neon-high-works-3/) |
-| 商户通知 | 1 | 375.7 | 1 / 809 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-1/) · [验收](../../runs/field-130/evaluations/neon-high-relay-1/) |
-| 商户通知 | 2 | 433.5 | 1 / 884 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-2/) · [验收](../../runs/field-130/evaluations/neon-high-relay-2/) |
-| 商户通知 | 3 | 385.3 | 1 / 859 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-3/) · [验收](../../runs/field-130/evaluations/neon-high-relay-3/) |
+| 作品筛选 | 1 | 368.7 | 5 / 684 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-works-1/) |
+| 作品筛选 | 2 | 328.5 | 4 / 588 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-works-2/) |
+| 作品筛选 | 3 | 328.7 | 4 / 618 | 通过 | [提交](../../runs/field-130/submissions/neon-high-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-works-3/) |
+| 商户通知 | 1 | 375.7 | 1 / 809 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-relay-1/) |
+| 商户通知 | 2 | 433.5 | 1 / 884 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-relay-2/) |
+| 商户通知 | 3 | 385.3 | 1 / 859 | 通过 | [提交](../../runs/field-130/submissions/neon-high-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-high-relay-3/) |
 
 <a id="neon-xhigh"></a>
 
@@ -446,12 +446,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 502.9 | 4 / 738 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-1/) · [验收](../../runs/field-130/evaluations/neon-xhigh-works-1/) |
-| 作品筛选 | 2 | 513.4 | 4 / 858 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-2/) · [验收](../../runs/field-130/evaluations/neon-xhigh-works-2/) |
-| 作品筛选 | 3 | 509.8 | 5 / 1001 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-3/) · [验收](../../runs/field-130/evaluations/neon-xhigh-works-3/) |
-| 商户通知 | 1 | 572.2 | 1 / 1066 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-1/) · [验收](../../runs/field-130/evaluations/neon-xhigh-relay-1/) |
-| 商户通知 | 2 | 656.2 | 1 / 1026 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-2/) · [验收](../../runs/field-130/evaluations/neon-xhigh-relay-2/) |
-| 商户通知 | 3 | 663.9 | 1 / 961 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-3/) · [验收](../../runs/field-130/evaluations/neon-xhigh-relay-3/) |
+| 作品筛选 | 1 | 502.9 | 4 / 738 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-works-1/) |
+| 作品筛选 | 2 | 513.4 | 4 / 858 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-works-2/) |
+| 作品筛选 | 3 | 509.8 | 5 / 1001 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-works-3/) |
+| 商户通知 | 1 | 572.2 | 1 / 1066 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-relay-1/) |
+| 商户通知 | 2 | 656.2 | 1 / 1026 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-relay-2/) |
+| 商户通知 | 3 | 663.9 | 1 / 961 | 通过 | [提交](../../runs/field-130/submissions/neon-xhigh-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/neon-xhigh-relay-3/) |
 
 <a id="carbon-low"></a>
 
@@ -459,12 +459,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 471.8 | 4 / 556 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-1/) · [验收](../../runs/field-130/evaluations/carbon-low-works-1/) |
-| 作品筛选 | 2 | 562.4 | 4 / 530 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-2/) · [验收](../../runs/field-130/evaluations/carbon-low-works-2/) |
-| 作品筛选 | 3 | 378.7 | 4 / 554 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-3/) · [验收](../../runs/field-130/evaluations/carbon-low-works-3/) |
-| 商户通知 | 1 | 583.4 | 1 / 753 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-1/) · [验收](../../runs/field-130/evaluations/carbon-low-relay-1/) |
-| 商户通知 | 2 | 535.5 | 1 / 773 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-2/) · [验收](../../runs/field-130/evaluations/carbon-low-relay-2/) |
-| 商户通知 | 3 | 162.4 | 1 / 645 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-3/) · [验收](../../runs/field-130/evaluations/carbon-low-relay-3/) |
+| 作品筛选 | 1 | 471.8 | 4 / 556 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-works-1/) |
+| 作品筛选 | 2 | 562.4 | 4 / 530 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-works-2/) |
+| 作品筛选 | 3 | 378.7 | 4 / 554 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-works-3/) |
+| 商户通知 | 1 | 583.4 | 1 / 753 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-relay-1/) |
+| 商户通知 | 2 | 535.5 | 1 / 773 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-relay-2/) |
+| 商户通知 | 3 | 162.4 | 1 / 645 | 通过 | [提交](../../runs/field-130/submissions/carbon-low-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-low-relay-3/) |
 
 <a id="carbon-medium"></a>
 
@@ -472,12 +472,12 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 509.7 | 4 / 558 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-1/) · [验收](../../runs/field-130/evaluations/carbon-medium-works-1/) |
-| 作品筛选 | 2 | 560.8 | 4 / 585 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-2/) · [验收](../../runs/field-130/evaluations/carbon-medium-works-2/) |
-| 作品筛选 | 3 | 484.9 | 4 / 515 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-3/) · [验收](../../runs/field-130/evaluations/carbon-medium-works-3/) |
-| 商户通知 | 1 | 531.1 | 1 / 682 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-1/) · [验收](../../runs/field-130/evaluations/carbon-medium-relay-1/) |
-| 商户通知 | 2 | 558.7 | 1 / 747 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-2/) · [验收](../../runs/field-130/evaluations/carbon-medium-relay-2/) |
-| 商户通知 | 3 | 682.5 | 1 / 690 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-3/) · [验收](../../runs/field-130/evaluations/carbon-medium-relay-3/) |
+| 作品筛选 | 1 | 509.7 | 4 / 558 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-works-1/) |
+| 作品筛选 | 2 | 560.8 | 4 / 585 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-works-2/) |
+| 作品筛选 | 3 | 484.9 | 4 / 515 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-works-3/) |
+| 商户通知 | 1 | 531.1 | 1 / 682 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-relay-1/) |
+| 商户通知 | 2 | 558.7 | 1 / 747 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-relay-2/) |
+| 商户通知 | 3 | 682.5 | 1 / 690 | 通过 | [提交](../../runs/field-130/submissions/carbon-medium-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-medium-relay-3/) |
 
 <a id="carbon-high"></a>
 
@@ -485,9 +485,9 @@ bash field/local.sh inspect ref-works diagnostic union
 
 | 工单 | 次序 | 秒 | 改动文件 / 新增测试行 | 全部达标 | 原始证据 |
 | --- | ---: | ---: | ---: | --- | --- |
-| 作品筛选 | 1 | 612.1 | 4 / 664 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-1/) · [验收](../../runs/field-130/evaluations/carbon-high-works-1/) |
-| 作品筛选 | 2 | 681.7 | 4 / 521 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-2/) · [验收](../../runs/field-130/evaluations/carbon-high-works-2/) |
-| 作品筛选 | 3 | 672.9 | 4 / 635 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-3/) · [验收](../../runs/field-130/evaluations/carbon-high-works-3/) |
-| 商户通知 | 1 | 751.5 | 1 / 740 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-1/) · [验收](../../runs/field-130/evaluations/carbon-high-relay-1/) |
-| 商户通知 | 2 | 785.4 | 1 / 875 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-2/) · [验收](../../runs/field-130/evaluations/carbon-high-relay-2/) |
-| 商户通知 | 3 | 725.4 | 1 / 777 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-3/) · [验收](../../runs/field-130/evaluations/carbon-high-relay-3/) |
+| 作品筛选 | 1 | 612.1 | 4 / 664 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-works-1/) |
+| 作品筛选 | 2 | 681.7 | 4 / 521 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-works-2/) |
+| 作品筛选 | 3 | 672.9 | 4 / 635 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-works-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-works-3/) |
+| 商户通知 | 1 | 751.5 | 1 / 740 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-1/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-relay-1/) |
+| 商户通知 | 2 | 785.4 | 1 / 875 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-2/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-relay-2/) |
+| 商户通知 | 3 | 725.4 | 1 / 777 | 通过 | [提交](../../runs/field-130/submissions/carbon-high-relay-3/) · [验收](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-130/evaluations/carbon-high-relay-3/) |

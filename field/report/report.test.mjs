@@ -53,7 +53,7 @@ test('a duplicate callback does not inflate the display of unique healthy delive
  assert.deepEqual(a.a,b.a)
  assert.equal(b.calls.length,a.calls.length+1)
 })
-const pilot=fs.existsSync(gateFile)
+const pilot=fs.existsSync(gateFile)&&fs.existsSync('runs/field-130/evaluations/neon-low-works-1/main.json.gz')
 const full=fs.existsSync('reports/field-130/summary.json')
 test('historical responses and seeded regressions are separate from field results',()=>{
  const x=workReview([])

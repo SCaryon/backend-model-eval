@@ -23,7 +23,7 @@
 2. **校准与试跑。** [九份对照](runs/field-calibration.json)验证裁判能检出漏撤回、重复送达等已知问题。串行修正版的功能与可靠性均通过，性能 0/5。冻结[任务与规则](field/protocol.md)后，先用 GPT-6.3 Astra 和 Gemini 4 Neon 的 Low、High 完成 [24 次试跑](runs/field-130/pilot.json)。
 3. **全量评测。** 试跑已全部达标，保留原先门槛并补齐另 15 个档位的 90 次开发。24 次试跑只计一次。[逐次开发记录](reports/field-130/attempts.csv)可追溯到各份源码和验收。
 
-下载发布页的 HTML 即可离线对照档位、回放健康消息送达进度、阅读每次提交和测试。完整 ZIP 和 Git 仓库都包含本轮全部原始证据。在项目根目录用 Node.js 和 Bash 复核，无需模型账号或 Docker。
+下载发布页的 HTML 即可离线对照档位、回放健康消息送达进度、阅读每次提交和测试。v1.3.0 标签和对应完整 ZIP 包含原始证据。当前主分支提供历史摘要校验，完整复算请在 v1.3.0 ZIP 中运行下方命令。在项目根目录用 Node.js 和 Bash 复核，无需模型账号或 Docker。
 
 ```sh
 bash field/local.sh check
