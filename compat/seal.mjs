@@ -4,6 +4,7 @@ import {execFileSync} from 'node:child_process'
 import {existsSync,lstatSync,readdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {read,hash} from './catalog.mjs'
+import {source120} from './archive.mjs'
 
 const dir='reports/effort-102'
 const base=dir+'/sha256.txt', extra=dir+'/evidence.sha256'
@@ -48,12 +49,14 @@ function encode(files){
  return files.sort().map(f=>{validate(f);return hash(f)+'  '+f+'\n'}).join('')
 }
 function check(name) {
+ if(name===base)assert.equal(hash(base),'e7e7f8f547e048b6f5c205e97509579328582c4e9751681d062e89ab45fc57c6')
  const original=readFileSync(name,'utf8'), files=original.trimEnd().split('\n').map(line=>line.slice(66))
  assert(files.length>0&&!files.includes(name))
  for(const line of original.trimEnd().split('\n')){
   const path=line.slice(66)
   validate(path)
-  assert.equal(hash(path),line.slice(0,64),'checksum mismatch '+path)
+  const actual=hash(path), expected=line.slice(0,64)
+  assert.equal(actual!==expected&&name===base?source120(path):actual,expected,'checksum mismatch '+path)
  }
  assert.deepEqual(files,[...new Set(files)].sort())
  if(name===extra)assert.deepEqual(files,evidence())
@@ -62,6 +65,7 @@ function check(name) {
  console.log('Verified',files.length,'members of',name,hash(name))
 }
 if(mode==='seal'){
+ assert(!existsSync(base),'the published v1.2.0 manifest is immutable')
  const d=read(dir+'/summary.json')
  assert(!d.preview&&d.version==='1.2.0'&&d.models.length===19)
  assert.equal(d.scope.executions,d.scope.databases)

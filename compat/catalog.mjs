@@ -29,7 +29,15 @@ export const pinned = {
  'stage1/lab.mjs':'ae031ee5fe82b8205428737764de2a900ac4c23c26cae82ad15b43d78de69210'
 }
 export const runtimeFiles = [...Object.keys(pinned),'stage1/plan.json','compat/catalog.mjs','compat/adapter.mjs','compat/runtime.mjs','compat/launch.mjs','compat/worker.mjs','compat/compatibility.mjs','compat/isolation.mjs','compat/mixed.mjs','compat/judge.mjs','compat/addendum.md','compat/handover.mjs','compat/payment.mjs','compat/build.mjs','compat/probe.go.txt','compat/witness_test.go.txt','compat/diagnostic.mjs','compat/shape-worker.mjs']
+runtimeFiles.push('compat/ledger.go.txt')
+export const testLimits=Object.freeze({suiteSeconds:120,processSeconds:140})
 export const hashes = () => Object.fromEntries(runtimeFiles.map(path=>[path,hash(path)]))
+export function publicInput(name){
+ if(name==='TASK.md')return publicTask()
+ const bytes=readFileSync('stage1/task/'+name)
+ if(name!=='contract.go')return bytes
+ return bytes.toString().replace('"errors"','"errors"\n\t"sync"')+'\n'+readFileSync('compat/ledger.go.txt','utf8')
+}
 export function publicTask() {
  return readFileSync('stage1/task/TASK.md','utf8').replace('仅修改 service.go，可选添加 service_test.go 做自己的回归测试。','仅修改 service.go 和 service_test.go，两个文件都必须交付。').replaceAll('，空对象 {}。','，v1 使用空对象 {}，v1.1 也允许文末的扩展。').trimEnd()+'\n\n'+readFileSync('compat/addendum.md','utf8')
 }

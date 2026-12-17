@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import assert from 'node:assert/strict'
 import {resolve,join} from 'node:path'
 import {execFileSync} from 'node:child_process'
-import {read,digest,hash,hashes,publicTask} from './catalog.mjs'
+import {read,digest,hash,hashes,publicInput} from './catalog.mjs'
 
 const batch=process.argv[2]
 assert.match(batch||'',/^[a-z0-9-]{2,45}$/)
@@ -21,8 +21,7 @@ fs.mkdirSync(root)
 fs.mkdirSync(dir)
 for(const name of conf.inputs){
  const file=join(dir,name)
- if(name==='TASK.md')fs.writeFileSync(file,publicTask())
- else fs.copyFileSync(join('stage1/task',name),file)
+ fs.writeFileSync(file,publicInput(name),{flag:'wx'})
 }
 const flags={
  agy:['--mode','auto','--sandbox','--settings',JSON.stringify({permissions:{deny:['unsandboxed(*)','mcp(*)','read_url(*)','execute_url(*)',

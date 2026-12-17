@@ -1,10 +1,10 @@
 import fs from 'node:fs'
-import {variants,parseWitness} from './diagnostic.mjs'
+import {currentVariants as variants,parseWitness} from './diagnostic.mjs'
 import {resolve,join} from 'node:path'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import assert from 'node:assert/strict'
-import {read,digest,hash,hashes} from './catalog.mjs'
+import {read,digest,hash,hashes,publicInput,testLimits} from './catalog.mjs'
 
 const [batch,id,mode='build']=process.argv.slice(2)
 assert.match(batch||'',/^[a-z0-9-]+$/)
@@ -30,7 +30,7 @@ const work=fs.mkdtempSync(resolve('.local/matrix-build-'))
 for(const name of ['go.mod','main.go','contract.go']){
  const path=join(root,'task',name)
  assert.equal(hash(path),input.files[name])
- assert.equal(hash(path),hash(join('stage1/task',name)))
+ assert.equal(hash(path),digest(publicInput(name)))
  fs.copyFileSync(path,join(work,name))
 }
 for(const name of plan.allowed){
@@ -70,7 +70,7 @@ function test(image,variant=''){
  const start=Date.now()
  const r=spawnSync('docker',['run','--name',name,'--rm','--network','none','--read-only','--user','65532:65532',
   '--pids-limit','96','--cpus','2','--memory','512m','--cap-drop','ALL','--security-opt','no-new-privileges',
-  ...envArgs,image,'-test.v','-test.count=1','-test.timeout=25s'],{encoding:'utf8',timeout:40000,maxBuffer:1024*1024})
+  ...envArgs,image,'-test.v','-test.count=1','-test.timeout='+testLimits.suiteSeconds+'s'],{encoding:'utf8',timeout:testLimits.processSeconds*1000,maxBuffer:4*1024*1024})
  if(docker('ps','-a','--quiet','--filter','name=^/'+name+'$')){
   try{docker('kill',name)}catch{}
   assert(!docker('ps','-a','--quiet','--filter','name=^/'+name+'$'),'test container not collected')
@@ -86,7 +86,7 @@ function test(image,variant=''){
 const failure=e=>String(e.stderr||e.message).slice(-1400).replaceAll(work,'[build]')
 if(mode==='build'){
  assert(!fs.existsSync(join(dir,'build.json')))
- const m={model:id,configHash,compiler,target:'linux/'+env.GOARCH,builder:hash('compat/build.mjs'),source:attempt.frozen}
+ const m={model:id,configHash,compiler,target:'linux/'+env.GOARCH,builder:hash('compat/build.mjs'),limits:testLimits,source:attempt.frozen}
  try{Object.assign(m,imageFor('app'))}catch(e){m.failure=failure(e)}
  if(m.image && attempt.frozen['service_test.go']){
   try {const t=imageFor('test');m.tests={...t,...test(t.image)}} catch(e){m.testError=failure(e)}
@@ -96,7 +96,7 @@ if(mode==='build'){
  if(!m.image)process.exitCode=2
 }else{
  assert(!fs.existsSync(join(dir,'probes.json')))
- const m={model:id,protocol:2,witness:hash('compat/witness_test.go.txt'),adapter:hash('compat/probe.go.txt'),compiler,source:attempt.frozen,tests:{}}
+ const m={model:id,protocol:3,limits:testLimits,witness:hash('compat/witness_test.go.txt'),adapter:hash('compat/probe.go.txt'),compiler,source:attempt.frozen,tests:{}}
  if(!attempt.frozen['service_test.go'])m.noTests=true
  else try{
   fs.copyFileSync('compat/probe.go.txt',join(work,'probe.go'))

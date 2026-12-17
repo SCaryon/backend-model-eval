@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import {join,dirname,resolve} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {execFileSync,spawnSync} from 'node:child_process'
-import {digest,hash,read,hashes,publicTask,runtimeFiles} from './catalog.mjs'
+import {digest,hash,read,hashes,publicInput,runtimeFiles} from './catalog.mjs'
+import {is120} from './archive.mjs'
 
 const baseline='runs/matrix-102'
 const supported=['minimal','low','medium','high','xhigh','max','ultra']
@@ -42,9 +43,8 @@ export function pairPlan(snapshot,reference,target,effortList='low,medium,high')
 }
 export function stagePair(root,snapshot,plan,cli,toolPath){
  const certified=read(join(baseline,'inputs.json'))
- assert.equal(digest(JSON.stringify(hashes())),certified.runtime)
+ assert(is120(baseline))
  assert.equal(hash('compat/plan.json'),certified.plan)
- assert.equal(digest(publicTask()),certified.files['TASK.md'])
  assert.equal(plan.preamble,certified.prompt)
  const folder=join(root,'runs',batchName)
  const local=join(root,'.local')
@@ -55,15 +55,20 @@ export function stagePair(root,snapshot,plan,cli,toolPath){
   ...['collect.mjs','build.mjs','evaluate.mjs','audit.mjs','isolation-review.mjs','archive.mjs','probe.go.txt','retry.mjs','retry-worker.mjs','retry-audit.mjs',
     'shapes.mjs','shape-worker.mjs','shape-audit.mjs','pair-report.mjs'].map(k=>'compat/'+k)]
  for(const file of new Set(files))copy(file,join(root,file))
+ const taskFiles={}
+ fs.mkdirSync(join(folder,'task'))
  for(const f of plan.inputs){
-  const file=join(baseline,'task',f)
-  assert.equal(hash(file),certified.files[f])
-  copy(file,join(folder,'task',f))
+  const file=join(folder,'task',f)
+  const content=publicInput(f)
+  fs.writeFileSync(file,content,{flag:'wx'})
+  taskFiles[f]=digest(content)
+  assert.equal(hash(file),taskFiles[f])
  }
+ const runnerFiles=hashes()
  fileJSON(join(root,'compat/plan.json'),plan)
  fileJSON(join(folder,'plan.json'),plan)
  const common={plan:hash(join(folder,'plan.json')),seed:plan.seed,cli:{codex:cli},flags:{codex:certified.flags.codex},
-  prompt:plan.preamble,limit:plan.maxSeconds,files:certified.files,runtime:certified.runtime,runnerFiles:hashes(),
+  prompt:plan.preamble,limit:plan.maxSeconds,files:taskFiles,runtime:digest(JSON.stringify(runnerFiles)),runnerFiles,
   preparedAt:new Date().toISOString(),listedAt:snapshot.checkedAt,available:{codex:snapshot.models.filter(x=>plan.candidates.some(m=>m.model===x.model))},
   availability:plan.candidates.map(m=>({id:m.id,listed:snapshot.models.some(x=>x.model===m.model&&x.efforts.includes(m.effort))}))}
  assert(common.availability.every(x=>x.listed))

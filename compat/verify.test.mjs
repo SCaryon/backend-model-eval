@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {read,publicTask,digest,hashes,base,compat,isolation,combinations} from './catalog.mjs'
+import {read,publicTask,digest,hashes,base,compat,isolation,combinations,testLimits} from './catalog.mjs'
+import {is120} from './archive.mjs'
 import {historical} from './compatibility.mjs'
 import {classify,orderOK,errorOK,summarize,isolationOK,policyOK} from './judge.mjs'
 import {verifyExecution,identities,reconcile,probeScore,allCases,probeNames} from './audit.mjs'
@@ -110,8 +111,10 @@ test('Public files and scoring protocol are the same for every effort and both t
  const a=read('runs/matrix-101/inputs.json'),g=read('runs/gemini-101/inputs.json')
  for(const key of ['files','runtime','seed','limit','prompt','plan'])assert.deepEqual(a[key],g[key])
  const current=read('runs/matrix-102/inputs.json')
- assert.equal(current.files['TASK.md'],digest(publicTask()))
- assert.equal(current.runtime,digest(JSON.stringify(hashes())))
+ assert(is120('runs/matrix-102'))
+ assert.notEqual(current.files['TASK.md'],digest(publicTask()))
+ assert.notEqual(current.runtime,digest(JSON.stringify(hashes())))
+ for(const limit of Object.values(testLimits))assert(publicTask().includes(limit+' 秒'))
  assert.equal(current.prompt,p.preamble)
  assert(current.availability.every(m=>m.listed))
  assert.equal(current.availability.length,19)

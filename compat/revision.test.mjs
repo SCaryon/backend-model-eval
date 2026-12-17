@@ -8,6 +8,8 @@ import {operation,handovers} from './handover.mjs'
 import {capped} from './timeout.mjs'
 import {shortlist} from './revision.mjs'
 import {reviewFence} from './isolation-review.mjs'
+import {spawnSync} from 'node:child_process'
+import {readFileSync} from 'node:fs'
 
 function example(fault,waiting){
  const id='o1',key='a'.repeat(64)
@@ -62,6 +64,33 @@ test('Score distinguishes changed but undetected behavior from a path that was n
   assert.equal(score.rows.find(r=>r.key===name).state,state)
  assert.equal(score.stableRename,true)
  assert.equal(probeScore({protocol:2,noTests:true}).reason,'未提交测试')
+})
+test('A name-only assertion has no value for the same-key applied debit diagnosis',()=>{
+ const p=records()
+ p.protocol=3
+ p.tests.stable=structuredClone(p.tests.key)
+ p.tests.ledger=structuredClone(p.tests.price)
+ assert.equal(auditProbeRecords(p).runs,33)
+ const s=probeScore(p)
+ assert.deepEqual(s.contractChecks.map(r=>r.state),['detected','detected'])
+ assert.equal(s.rows.length,8)
+ assert.equal(s.count,0)
+ assert.equal(s.rows.find(x=>x.key==='ledger').state,'missed')
+ p.tests.ledger=structuredClone(p.tests.key)
+ assert.equal(probeScore(p).count,1)
+ for(const corrupt of [r=>r.witness.Applied++,r=>r.witness.NativeKeyChanges++,r=>r.abnormal=true,r=>r.witness=null,r=>r.assertions=[]]){
+  const bad=structuredClone(p)
+  corrupt(bad.tests.ledger[0])
+  assert.equal(probeScore(bad).count,0)
+  assert.equal(probeScore(bad).uncertain,1)
+ }
+})
+test('Bash dependency diagnostic remains readable next to a Chinese comma under nounset',()=>{
+ const code='go(){ :; }\ndirname(){ printf "compat\\n"; }\n'+readFileSync('compat/local.sh','utf8')
+ const run=spawnSync('/bin/bash',['-c',code,'compat/local.sh','check'],{env:{PATH:'/nonexistent',LC_ALL:'zh_CN.UTF-8'},encoding:'utf8'})
+ assert.equal(run.status,2,run.stderr)
+ assert.match(run.stderr,/离线校验缺少 node，/)
+ assert.doesNotMatch(run.stderr,/unbound variable/)
 })
 test('Missing observations and inconsistent behavior never increase the test score',()=>{
  for(const alter of [r=>r.witness=null,r=>r.witness.Applied=0,r=>r.witness.Unsupported++,r=>r.witness.NativeKeyChanges++,r=>r.abnormal=true,r=>r.assertions=[]]){

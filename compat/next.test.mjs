@@ -4,7 +4,7 @@ import {mkdtempSync,existsSync,rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
-import {read,hash,hashes,digest} from './catalog.mjs'
+import {read,hash,hashes,digest,publicInput} from './catalog.mjs'
 import {pairPlan,stagePair} from './next.mjs'
 import {markdown} from './pair-report.mjs'
 import {identities,verifyBatch,verifyCandidate} from './audit.mjs'
@@ -33,7 +33,12 @@ test('A no-credit rehearsal freezes an independent plan without CLI credentials,
  assert.notEqual(common.plan,base.plan)
  assert.equal(hash(join(path,'compat/plan.json')),common.plan)
  assert.equal(hash(join(path,'runs/matrix-102/plan.json')),common.plan)
- assert.deepEqual(common.files,base.files)
+ for(const [file,h] of Object.entries(common.files)){
+  assert.equal(h,digest(publicInput(file)))
+  assert.equal(hash(join(path,'runs/matrix-102/task',file)),h)
+ }
+ assert.notEqual(common.files['TASK.md'],base.files['TASK.md'])
+ assert.notEqual(common.files['contract.go'],base.files['contract.go'])
  assert.equal(common.flags.codex[common.flags.codex.indexOf('-a')+1],'never')
  assert(!existsSync(join(path,'.local/matrix-102-tools.json')))
  for(const [file,sum] of Object.entries(common.runnerFiles))assert.equal(hash(join(path,file)),sum)

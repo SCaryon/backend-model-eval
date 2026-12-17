@@ -4,6 +4,17 @@ import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {hash,digest} from './catalog.mjs'
+const v120='history/v1.2.0-programs.zip'
+const cached=new Map()
+export function source120(path){
+ if(cached.has(path))return cached.get(path)
+ assert(/^(README\.md|runs\/\.gitignore|compat\/[a-zA-Z0-9._/-]+)$/.test(path)&&!path.includes('..'))
+ if(!cached.size)assert.equal(hash(v120),'d9ec2be2eb68ef3042b5770aac25112427aea6b770f785ebc2572053bedf09e6')
+ const sum=digest(execFileSync('unzip',['-p',v120,path],{maxBuffer:8*1024*1024}))
+ cached.set(path,sum)
+ return sum
+}
+export const is120=root=>hash(root+'/inputs.json')==='5ff2d11c655c8c0e320e600a3b3a1c98359fef7f2d495f1ef1ac972531825813'
 const zip='output/后端模型多档实测-完整包.zip'
 const manifest='reports/effort-101/sha256.txt'
 let old

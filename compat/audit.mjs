@@ -1,5 +1,5 @@
-import {historicalHash} from './archive.mjs'
-import {diagnose,variants,parseWitness} from './diagnostic.mjs'
+import {historicalHash,is120} from './archive.mjs'
+import {diagnose,variants,currentVariants,parseWitness} from './diagnostic.mjs'
 import {handovers} from './handover.mjs'
 import {assessPayment} from './payment.mjs'
 import {reviewFence} from './isolation-review.mjs'
@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {existsSync,readFileSync,readdirSync} from 'node:fs'
 import {DatabaseSync} from 'node:sqlite'
-import {base,compat,isolation,combinations,read,digest,hash,hashes,publicTask} from './catalog.mjs'
+import {base,compat,isolation,combinations,read,digest,hash,hashes,publicInput,testLimits} from './catalog.mjs'
 import {isolationOK,summarize} from './judge.mjs'
 
 const unique=(v,msg)=>assert.equal(new Set(v).size,v.length,msg)
@@ -83,15 +83,16 @@ export function auditProbeRecords(p){
  if(p.noTests){assert.deepEqual(p.tests,{});return stats}
  assert.equal(typeof p.tests,'object')
  const stable=p.tests.control?.length===3&&p.tests.control.every(x=>x.passed)
- if(p.protocol===2&&!p.failure)assert.deepEqual(Object.keys(p.tests),variants)
+ if(p.protocol===3&&!p.failure)assert.deepEqual(Object.keys(p.tests),currentVariants)
+ else if(p.protocol===2&&!p.failure)assert.deepEqual(Object.keys(p.tests),variants)
  else if(stable&&!p.failure)assert.deepEqual(Object.keys(p.tests),['control',...Object.keys(probeNames)])
  for(const [key,samples] of Object.entries(p.tests)){
-  assert(key==='control'||(p.protocol===2&&key==='stable')||Object.hasOwn(probeNames,key))
+  assert(key==='control'||(p.protocol>=2&&key==='stable')||(p.protocol===3&&key==='ledger')||Object.hasOwn(probeNames,key))
   assert.equal(samples.length,3)
   for(const run of samples){
    assert(Number.isFinite(run.elapsedMS)&&run.elapsedMS>=0)
    assert.equal(typeof run.output,'string')
-   if(p.protocol===2){
+   if(p.protocol>=2){
     assert.equal(digest(run.output),run.digest)
     assert.deepEqual(run.witness,parseWitness(run.output))
    }else assert(run.output.length<=4000)
@@ -118,14 +119,15 @@ export function auditProbeRecords(p){
 }
 export function probeScore(p) {
  const basic=scoreAssertions(p)
- return p?.protocol===2 && basic.rows ? diagnose(p,basic) : basic
+ return [2,3].includes(p?.protocol) && basic.rows ? diagnose(p,basic) : basic
 }
 function scoreAssertions(p){
  if(!p)return null
  if(p.noTests)return {reason:'未提交测试'}
  const clean=p.tests?.control
  if(p.failure||clean?.length!==3||!clean.every(x=>x.passed))return {reason:'对照未稳定通过'}
- const rows=Object.entries(probeNames).map(([key,label])=>{
+ const names=p.protocol===3?Object.entries(probeNames).flatMap(([k,v])=>k==='key'?[['ledger','同键重复实扣'],['stable','统一修改业务键名'],[k,v]]:[[k,v]]):Object.entries(probeNames)
+ const rows=names.map(([key,label])=>{
   const samples=p.tests[key]??[]
   const common=(get)=>samples.length===3&&get(samples[0]).some(item=>samples.every(s=>get(s).includes(item)))
   const detected=samples.length===3&&samples.every(x=>x.exit===1&&!x.abnormal)&&common(x=>x.failures)&&common(x=>x.assertions)
@@ -154,7 +156,7 @@ export function verifyExecution(root,round,model,ledger,excluded=null){
  assert.equal(record.image,read(join(root,model,'build.json')).image)
  const modern=!!protocol.versions['compat/payment.mjs']
  if(!modern)for(const [path,sum] of Object.entries(protocol.versions))assert.equal(sum,historicalHash(path))
- assert.deepEqual(protocol.versions,modern?hashes():read('runs/matrix-101/inputs.json').runnerFiles)
+ assert.deepEqual(protocol.versions,modern?(is120(root)?input.runnerFiles:hashes()):read('runs/matrix-101/inputs.json').runnerFiles)
  if(!protocol.baseline)assert.equal(input.runtime,protocol.runtime)
  const expected=protocol.suite==='full'?(modern?allCases:priorCases):[...isolation,...compat,...Object.keys(combinations)]
  assert.deepEqual(protocol.cases,expected)
@@ -257,16 +259,17 @@ export function verifyBatch(batch){
  const root=join('runs',batch),inputs=read(join(root,'inputs.json'))
  const legacy=['matrix-101','gemini-101'].includes(batch)&&!inputs.runnerFiles['compat/payment.mjs']
  if(legacy)assert.equal(hash(join(root,'inputs.json')),historicalHash(join(root,'inputs.json')))
- const current=legacy?read('runs/matrix-101/inputs.json').runnerFiles:hashes()
+ const frozen=is120(root)
+ const current=legacy?read('runs/matrix-101/inputs.json').runnerFiles:frozen?inputs.runnerFiles:hashes()
  assert.deepEqual(inputs.runnerFiles,current)
  assert.equal(inputs.runtime,digest(JSON.stringify(current)))
  assert.equal(inputs.plan,hash(legacy?'runs/matrix-101/plan.json':'compat/plan.json'))
  assert.equal(inputs.plan,hash(join(root,'plan.json')))
  for(const [file,sha] of Object.entries(inputs.files)){
   assert.equal(hash(join(root,'task',file)),sha)
-  assert.equal(file==='TASK.md'?(legacy?hash('runs/matrix-101/task/TASK.md'):digest(publicTask())):hash(join('stage1/task',file)),sha)
+  if(!frozen)assert.equal(legacy?(file==='TASK.md'?hash('runs/matrix-101/task/TASK.md'):hash(join('stage1/task',file))):digest(publicInput(file)),sha)
  }
- return {batch,root,inputs,legacy,configHash:digest(JSON.stringify(inputs))}
+ return {batch,root,inputs,legacy,frozen,configHash:digest(JSON.stringify(inputs))}
 }
 // A completed launch can signal a raw fixture failure. Only the independently
 // verified extra shutdown read can be adjudicated without an operator.
@@ -309,7 +312,8 @@ export function verifyCandidate(source,c,ledger,round='check-'+c.id,{metadataOnl
  const build=read(join(out,'build.json'))
  assert.equal(build.configHash,configHash)
  assert.deepEqual(build.source,a.frozen)
- assert.equal(build.builder,source.legacy?historicalHash('compat/build.mjs'):hash('compat/build.mjs'))
+ assert.equal(build.builder,source.legacy?historicalHash('compat/build.mjs'):inputs.runnerFiles['compat/build.mjs'])
+ if(!source.legacy&&!source.frozen)assert.deepEqual(build.limits,testLimits)
  m.selfTest=!a.frozen['service_test.go']?'none':build.tests?.passed?'pass':build.testError?'build-error':'fail'
  if(!build.image){m.phase='build-failed';return m}
  assert.match(build.image,/^sha256:[a-f0-9]{64}$/)
@@ -323,8 +327,12 @@ export function verifyCandidate(source,c,ledger,round='check-'+c.id,{metadataOnl
  if(!existsSync(join(out,'probes.json')))return m
  const p=read(join(out,'probes.json'))
  assert.deepEqual(p.source,a.frozen)
- assert.equal(p.adapter,source.legacy?historicalHash('compat/probe.go.txt'):hash('compat/probe.go.txt'))
- if(!source.legacy){assert.equal(p.protocol,2);assert.equal(p.witness,hash('compat/witness_test.go.txt'))}
+ assert.equal(p.adapter,source.legacy?historicalHash('compat/probe.go.txt'):inputs.runnerFiles['compat/probe.go.txt'])
+ if(!source.legacy){
+  assert.equal(p.protocol,source.frozen?2:3)
+  assert.equal(p.witness,inputs.runnerFiles['compat/witness_test.go.txt'])
+  if(!source.frozen)assert.deepEqual(p.limits,testLimits)
+ }
  assert.equal(!!p.noTests,!a.frozen['service_test.go'])
  m.probeLogs=auditProbeRecords(p)
  m.probes=probeScore(p)

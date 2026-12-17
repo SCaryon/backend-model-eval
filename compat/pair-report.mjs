@@ -31,7 +31,7 @@ export function markdown(result){
  const out=['# Codex 新模型同档对照','',result.complete?'本轮各档均完成核验。':'本轮有缺项，空白项不计零分。','',
   '| 模型 | 档位 | 状态 | 业务 /28 | 防御 /6 | 兼容 /8 | 误拒 / 放行 | 开发秒 | 自测 /8 | 收齐秒 | 暂停调用 | 隔离 /7 | 交接 /4 | 延后 /2 | 类型 /12 |',
   '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
- const misses=[]
+ const misses=[],checks=[]
  for(const x of result.models){
   const m=x.phase==='done'?x:null
   const sec=ms=>Number.isFinite(ms)?(ms/1000).toFixed(3):'—'
@@ -40,6 +40,11 @@ export function markdown(result){
   const values=[x.model,x.effort,x.migration&&x.selfTest==='none'?'缺少测试':names[x.phase],m?.business.pass,m?.defenseGroups,m?.compat.pass,m?m.control.allow.falseReject+' / '+m.control.deny.unsafeAccept:null,
    sec(x.elapsedMS),m?.probes.count,r?.status==='pass'?sec(r.metrics.lastMS):null,r?.metrics.blocked,x.isolation?.pass,x.migration?.pass,hp?.pass,s?.passed]
   out.push('| '+values.map(v=>v??'—').join(' | ')+' |')
+  if(m?.probes?.contractChecks){
+   const labels={'not-exercised':'未触发',missed:'已触发未检出',review:'待复核',detected:'已检出'}
+   const splits=[...m.probes.rows,...m.probes.contractChecks]
+   checks.push('| '+[x.model,x.effort,...['ledger','stable','key'].map(k=>labels[splits.find(r=>r.key===k).state])].join(' | ')+' |')
+  }
   if(x.cases)for(const [id,c] of Object.entries(x.cases)){
    if(c.status!=='pass')misses.push('- ['+x.model+' '+x.effort+' · '+id+'](runs/'+batch+'/'+x.round+'/'+x.id+'/'+id+'/result.json)')
   }
@@ -48,6 +53,9 @@ export function markdown(result){
   '支付重试允许返回 202，平台恢复后客户再次重试须成功，实扣及履约各一次。误拒为应接受的请求收到 4xx，放行为应拒绝的请求收到 2xx。本轮要求同步交付测试，缺少测试标记为未完整交付。','',
   '共核对主验收中的 '+result.counts.cases+' 次执行、'+result.counts.databases+' 份数据库和 '+result.counts.containers+' 个服务容器。',
   '','[判定明细](summary.json)　[公开题面](runs/matrix-102/task/TASK.md)　[冻结配置](runs/matrix-102/inputs.json)')
+ if(checks.length)out.push('','## 账本与键名','',
+  '自测八项中只统计同一正确键触发重复记账的检出情况。键名变化单列，不能代替实际扣款次数断言。','',
+  '| 模型 | 档位 | 同键重复实扣 | 统一改名 | 重试换键 |','| --- | --- | --- | --- | --- |',...checks)
  if(misses.length)out.push('','## 需定位的用例','',...misses)
  return out.join('\n')+'\n'
 }

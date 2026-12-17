@@ -11,7 +11,7 @@ case "$mode" in
     fi
     for tool in node go unzip shasum; do
       if ! command -v "$tool" >/dev/null; then
-        echo "离线校验缺少 $tool，请检查安装和 PATH。所需版本见 compat/README.md。" >&2
+        echo "离线校验缺少 ${tool}，请检查安装和 PATH。所需版本见 compat/README.md。" >&2
         exit 2
       fi
     done

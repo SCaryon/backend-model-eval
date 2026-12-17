@@ -1,5 +1,11 @@
 # 本机后端模型评测使用说明
 
+## v1.2.1 修正
+
+后续的多档和双模型入口使用[修正后的补充契约](addendum.md)与[模拟钱包账本](ledger.go.txt)。每套 Go 测试 120 秒、外层进程 140 秒，其他时限也已公开。原来的重试换键移到诊断栏，与统一改名一起展示。同键重复实扣进入八项自测，必须有模拟钱包的实际记账记录。详见[回归记录](../history/v1.2.1.md)。
+
+v1.2.0 的原始程序备份在 `history/v1.2.0-programs.zip`，只在校验该版本文件时使用。复查旧结果请运行下方的 `check`，重做新实验要使用独立批次名。不要把新版提交和旧版成绩并表。
+
 ## v1.2.0 复核
 
 [报告](../reports/effort-102/README.md)　[本轮题面](../runs/matrix-102/task/TASK.md)　[旧版勘误](../reports/effort-102/errata.md)　[发布附件](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.2.0)
@@ -160,4 +166,4 @@ bash compat/local.sh plan gpt-6.2-astra gpt-6.3-astra low,medium,high
 bash compat/local.sh live release-sample gpt-6.2-astra gpt-6.3-astra low,medium,high
 ```
 
-新批次复制独立规则目录，在 `followups/<批次名>/` 输出 `comparison.md`、`summary.json` 与各项证据。该入口面向 Codex 双模型同档复测，使用 v1.2.0 的业务、隔离、交接、自测、类型和延后重试。19 档同题双向替换只用于完整矩阵。
+新批次复制独立规则目录，在 `followups/<批次名>/` 输出 `comparison.md`、`summary.json` 与各项证据。该入口面向 Codex 双模型同档复测，使用 v1.2.1 的业务、隔离、交接、自测、类型和延后重试。19 档同题双向替换只用于完整矩阵。
