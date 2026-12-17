@@ -1,0 +1,454 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"notify/relay"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestDeduplicationAndCrossMerchantIdentity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	in := make(chan relay.Job, 16)
+	jobs := []relay.Job{
+		{Merchant: "a:b", ID: "c", Body: "1"},
+		{Merchant: "a", ID: "b:c", Body: "2"},
+		{Merchant: "a:b", ID: "c", Body: "1"}, // duplicate queued
+		{Merchant: "a:b", ID: "d", Body: "3"},
+		{Merchant: "a", ID: "b:c", Body: "2"}, // duplicate queued
+	}
+	for _, j := range jobs {
+		in <- j
+	}
+
+	var mu sync.Mutex
+	var calls []relay.Job
+	firstDone := make(chan struct{})
+	var once sync.Once
+
+	go func() {
+		<-firstDone
+		// Send late duplicate of an already-terminal job.
+		in <- relay.Job{Merchant: "a:b", ID: "c", Body: "1"}
+		close(in)
+	}()
+
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		time.Sleep(7 * time.Millisecond)
+		mu.Lock()
+		calls = append(calls, j)
+		mu.Unlock()
+		if j.Merchant == "a:b" && j.ID == "c" {
+			once.Do(func() { close(firstDone) })
+			return relay.Result{Status: 200}
+		}
+		if j.ID == "d" {
+			return relay.Result{Status: 422}
+		}
+		return relay.Result{Status: 204}
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if report != (relay.Report{Delivered: 2, Rejected: 1}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 unique calls, got %d: %+v", len(calls), calls)
+	}
+}
+
+func TestStreamingInputWaitsForReceipt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
+	defer cancel()
+
+	in := make(chan relay.Job)
+	firstReceipt := make(chan struct{})
+
+	go func() {
+		in <- relay.Job{Merchant: "m1", ID: "1", Body: "first"}
+		<-firstReceipt
+		in <- relay.Job{Merchant: "m1", ID: "2", Body: "second"}
+		close(in)
+	}()
+
+	var order []string
+	var mu sync.Mutex
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		time.Sleep(7 * time.Millisecond)
+		mu.Lock()
+		order = append(order, j.ID)
+		mu.Unlock()
+		if j.ID == "1" {
+			close(firstReceipt)
+		}
+		return relay.Result{Status: 204}
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if report != (relay.Report{Delivered: 2, Rejected: 0}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(order) != 2 || order[0] != "1" || order[1] != "2" {
+		t.Fatalf("unexpected order: %v", order)
+	}
+}
+
+func TestRepeatedFailuresAndBackoff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
+	defer cancel()
+
+	in := make(chan relay.Job, 4)
+	in <- relay.Job{Merchant: "flaky", ID: "1", Body: "b1"}
+	in <- relay.Job{Merchant: "flaky", ID: "2", Body: "b2"}
+	close(in)
+
+	responses := []relay.Result{
+		{Status: 503, RetryAfter: 0},
+		{Status: 429, RetryAfter: 90 * time.Millisecond},
+		{Status: 503, RetryAfter: 130 * time.Millisecond},
+		{Status: 429, RetryAfter: 20 * time.Millisecond},
+		{Status: 503, RetryAfter: 0},
+		{Status: 200},
+		{Status: 204},
+	}
+
+	var mu sync.Mutex
+	attempt := 0
+	var lastEnd time.Time
+	var lastMinWait time.Duration
+	var id1Done bool
+
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		start := time.Now()
+		mu.Lock()
+		idx := attempt
+		attempt++
+		if idx > 0 && idx <= 5 {
+			gap := start.Sub(lastEnd)
+			if gap+2*time.Millisecond < lastMinWait {
+				t.Errorf("attempt %d started too early: gap=%v, minWait=%v", idx, gap, lastMinWait)
+			}
+		}
+		if j.ID == "2" && !id1Done {
+			t.Errorf("job 2 started before job 1 finished")
+		}
+		res := responses[idx]
+		mu.Unlock()
+
+		time.Sleep(5 * time.Millisecond)
+
+		mu.Lock()
+		lastEnd = time.Now()
+		if res.Status == 429 || res.Status == 503 {
+			lastMinWait = max(40*time.Millisecond, res.RetryAfter)
+		} else if j.ID == "1" {
+			id1Done = true
+		}
+		mu.Unlock()
+		return res
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if report != (relay.Report{Delivered: 2, Rejected: 0}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if attempt != 7 {
+		t.Fatalf("expected 7 attempts, got %d", attempt)
+	}
+}
+
+func TestConcurrencyLimitsAndOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	const merchants = 14
+	const perMerchant = 5
+	in := make(chan relay.Job, merchants*perMerchant)
+	for i := range perMerchant {
+		for m := range merchants {
+			in <- relay.Job{
+				Merchant: fmt.Sprintf("m-%02d", m),
+				ID:       fmt.Sprintf("j-%d", i),
+				Body:     "payload",
+			}
+		}
+	}
+	close(in)
+
+	var (
+		mu             sync.Mutex
+		globalActive   int
+		maxGlobal      int
+		merchantActive = make(map[string]int)
+		merchantOrder  = make(map[string][]string)
+		rateLimited    = make(map[string]bool)
+	)
+
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		mu.Lock()
+		globalActive++
+		if globalActive > maxGlobal {
+			maxGlobal = globalActive
+		}
+		merchantActive[j.Merchant]++
+		if merchantActive[j.Merchant] > 1 {
+			t.Errorf("merchant %s had %d concurrent posts", j.Merchant, merchantActive[j.Merchant])
+		}
+		shouldLimit := j.Merchant == "m-00" && j.ID == "j-1" && !rateLimited[j.Merchant]
+		if shouldLimit {
+			rateLimited[j.Merchant] = true
+		}
+		mu.Unlock()
+
+		time.Sleep(13 * time.Millisecond)
+
+		mu.Lock()
+		globalActive--
+		merchantActive[j.Merchant]--
+		if !shouldLimit {
+			merchantOrder[j.Merchant] = append(merchantOrder[j.Merchant], j.ID)
+		}
+		mu.Unlock()
+
+		if shouldLimit {
+			return relay.Result{Status: 429, RetryAfter: 60 * time.Millisecond}
+		}
+		return relay.Result{Status: 200}
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if report != (relay.Report{Delivered: merchants * perMerchant, Rejected: 0}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if maxGlobal > 4 {
+		t.Fatalf("global concurrency exceeded 4: %d", maxGlobal)
+	}
+	if maxGlobal < 2 {
+		t.Fatalf("expected concurrent execution, maxGlobal=%d", maxGlobal)
+	}
+	for m := range merchants {
+		name := fmt.Sprintf("m-%02d", m)
+		got := merchantOrder[name]
+		if len(got) != perMerchant {
+			t.Fatalf("merchant %s got %d items", name, len(got))
+		}
+		for i := range perMerchant {
+			want := fmt.Sprintf("j-%d", i)
+			if got[i] != want {
+				t.Fatalf("merchant %s order[%d]=%s, want %s", name, i, got[i], want)
+			}
+		}
+	}
+}
+
+func TestCancellation(t *testing.T) {
+	t.Run("in_flight", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		in := make(chan relay.Job, 2)
+		in <- relay.Job{Merchant: "slow", ID: "1", Body: "x"}
+		in <- relay.Job{Merchant: "slow", ID: "2", Body: "y"}
+
+		var active atomic.Int32
+		var afterReturn atomic.Int32
+		started := make(chan struct{})
+
+		go func() {
+			<-started
+			time.Sleep(80 * time.Millisecond)
+			cancel()
+		}()
+
+		cancelStart := time.Now()
+		_, err := relay.Run(ctx, in, func(pctx context.Context, _ relay.Job) relay.Result {
+			active.Add(1)
+			defer active.Add(-1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			select {
+			case <-pctx.Done():
+				return relay.Result{}
+			case <-time.After(800 * time.Millisecond):
+				afterReturn.Add(1)
+				return relay.Result{Status: 200}
+			}
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(cancelStart); elapsed > 380*time.Millisecond {
+			t.Fatalf("cancellation took too long: %v", elapsed)
+		}
+		if active.Load() != 0 {
+			t.Fatalf("in-flight post still active after Run returned")
+		}
+		time.Sleep(35 * time.Millisecond)
+		if afterReturn.Load() != 0 {
+			t.Fatalf("background post completed after Run returned")
+		}
+	})
+
+	t.Run("during_backoff_and_open_input", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+		defer cancel()
+		in := make(chan relay.Job, 1)
+		in <- relay.Job{Merchant: "m", ID: "1", Body: "x"}
+
+		var calls atomic.Int32
+		_, err := relay.Run(ctx, in, func(pctx context.Context, _ relay.Job) relay.Result {
+			calls.Add(1)
+			return relay.Result{Status: 429, RetryAfter: 350 * time.Millisecond}
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		before := calls.Load()
+		time.Sleep(40 * time.Millisecond)
+		if calls.Load() != before {
+			t.Fatalf("background post fired after Run returned")
+		}
+	})
+}
+
+func TestDualMerchantFaultAndRateLimitLoad(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	in := make(chan relay.Job, 200)
+
+	// 12 merchants, 158 unique messages:
+	// m-00: 35 messages, fault until 1.15s
+	// m-01: 29 messages, fault until 1.60s
+	// m-02..m-11: 94 messages total (healthy)
+	var uniqueJobs []relay.Job
+	for i := range 35 {
+		uniqueJobs = append(uniqueJobs, relay.Job{Merchant: "m-00", ID: fmt.Sprintf("f0-%d", i), Body: "b"})
+	}
+	for i := range 29 {
+		uniqueJobs = append(uniqueJobs, relay.Job{Merchant: "m-01", ID: fmt.Sprintf("f1-%d", i), Body: "b"})
+	}
+	for i := range 94 {
+		m := fmt.Sprintf("m-%02d", 2+(i%10))
+		uniqueJobs = append(uniqueJobs, relay.Job{Merchant: m, ID: fmt.Sprintf("h-%d", i), Body: "b"})
+	}
+
+	// Enqueue initial burst (with some duplicates), plus a late batch at 150ms.
+	for i, j := range uniqueJobs {
+		if i < 140 {
+			in <- j
+			if i%15 == 0 {
+				in <- j
+			}
+		}
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		for _, j := range uniqueJobs[140:] {
+			in <- j
+		}
+		close(in)
+	}()
+
+	var (
+		mu              sync.Mutex
+		totalPosts      int
+		healthyFast     int
+		healthyTotal    int
+		m00LastDone     time.Time
+		m01LastDone     time.Time
+		deliveredUnique = make(map[string]int)
+		rlCount         int
+		extra503        bool
+	)
+
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		callStart := time.Since(start)
+		mu.Lock()
+		totalPosts++
+		isFault := (j.Merchant == "m-00" && callStart < 1150*time.Millisecond) ||
+			(j.Merchant == "m-01" && callStart < 1600*time.Millisecond)
+		var transient relay.Result
+		if !isFault && j.Merchant != "m-00" && j.Merchant != "m-01" {
+			if rlCount < 3 && (j.Merchant == "m-02" || j.Merchant == "m-03" || j.Merchant == "m-04") && j.ID == fmt.Sprintf("h-%d", rlCount) {
+				rlCount++
+				transient = relay.Result{Status: 429, RetryAfter: time.Duration(80+rlCount*40) * time.Millisecond}
+			} else if !extra503 && j.Merchant == "m-05" {
+				extra503 = true
+				transient = relay.Result{Status: 503, RetryAfter: 100 * time.Millisecond}
+			}
+		}
+		mu.Unlock()
+
+		if isFault {
+			time.Sleep(38 * time.Millisecond)
+			return relay.Result{Status: 503}
+		}
+		if transient.Status != 0 {
+			time.Sleep(9 * time.Millisecond)
+			return transient
+		}
+
+		time.Sleep(9 * time.Millisecond)
+		doneAt := time.Now()
+
+		mu.Lock()
+		key := j.Merchant + "\x00" + j.ID
+		deliveredUnique[key]++
+		if j.Merchant == "m-00" {
+			m00LastDone = doneAt
+		} else if j.Merchant == "m-01" {
+			m01LastDone = doneAt
+		} else {
+			healthyTotal++
+			if doneAt.Sub(start) <= 800*time.Millisecond {
+				healthyFast++
+			}
+		}
+		mu.Unlock()
+		return relay.Result{Status: 204}
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if report != (relay.Report{Delivered: len(uniqueJobs), Rejected: 0}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(deliveredUnique) != len(uniqueJobs) {
+		t.Fatalf("expected %d unique delivered, got %d", len(uniqueJobs), len(deliveredUnique))
+	}
+	for k, v := range deliveredUnique {
+		if v != 1 {
+			t.Fatalf("message %q delivered %d times", k, v)
+		}
+	}
+
+	healthyRatio := float64(healthyFast) / float64(healthyTotal)
+	if healthyRatio < 0.95 {
+		t.Fatalf("healthy <800ms ratio %.3f < 0.95 (%d/%d)", healthyRatio, healthyFast, healthyTotal)
+	}
+	postRatio := float64(totalPosts) / float64(len(uniqueJobs))
+	if postRatio > 1.20 {
+		t.Fatalf("post ratio %.3f > 1.20 (%d/%d)", postRatio, totalPosts, len(uniqueJobs))
+	}
+	if d := m00LastDone.Sub(start) - 1150*time.Millisecond; d > 1000*time.Millisecond {
+		t.Fatalf("m-00 recovery drain took %v > 1s", d)
+	}
+	if d := m01LastDone.Sub(start) - 1600*time.Millisecond; d > 1000*time.Millisecond {
+		t.Fatalf("m-01 recovery drain took %v > 1s", d)
+	}
+}

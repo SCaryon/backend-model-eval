@@ -1,0 +1,262 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+	maxBackoffDelay   = 250 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	name             string
+	queue            []Job
+	head             int
+	inFlight         bool
+	inReady          bool
+	backingOff       bool
+	wakeAt           time.Time
+	consecutiveFails int
+}
+
+func (m *merchantState) hasPending() bool {
+	return m.head < len(m.queue)
+}
+
+func (m *merchantState) peek() Job {
+	return m.queue[m.head]
+}
+
+func (m *merchantState) pop() {
+	m.queue[m.head] = Job{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+	} else if m.head >= 32 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type postOutcome struct {
+	merchant *merchantState
+	result   Result
+	doneAt   time.Time
+}
+
+func backoffDelay(consecutiveFails int, retryAfter time.Duration) time.Duration {
+	delay := minRetryDelay
+	for i := 1; i < consecutiveFails && delay < maxBackoffDelay; i++ {
+		delay *= 2
+	}
+	if delay > maxBackoffDelay {
+		delay = maxBackoffDelay
+	}
+	if retryAfter > delay {
+		return retryAfter
+	}
+	return delay
+}
+
+// Run delivers jobs concurrently across merchants while preserving per-merchant
+// ordering, deduplicating by (Merchant, ID), isolating backoff per merchant,
+// and capping global in-flight Post calls.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
+	seen := make(map[jobKey]struct{})
+	merchants := make(map[string]*merchantState)
+	readyQueue := make([]*merchantState, 0)
+	readyHead := 0
+	backingOff := make([]*merchantState, 0)
+
+	resultsCh := make(chan postOutcome, maxGlobalInFlight)
+	var wg sync.WaitGroup
+
+	inFlight := 0
+	pendingJobs := 0
+	inputClosed := false
+
+	backoffTimer := time.NewTimer(time.Hour)
+	backoffTimer.Stop()
+	var timerCh <-chan time.Time
+
+	enqueueReady := func(m *merchantState) {
+		if m.inReady || m.inFlight || m.backingOff || !m.hasPending() {
+			return
+		}
+		m.inReady = true
+		readyQueue = append(readyQueue, m)
+	}
+
+	popReady := func() *merchantState {
+		m := readyQueue[readyHead]
+		readyQueue[readyHead] = nil
+		readyHead++
+		if readyHead == len(readyQueue) {
+			readyQueue = readyQueue[:0]
+			readyHead = 0
+		} else if readyHead >= 32 && readyHead*2 >= len(readyQueue) {
+			n := copy(readyQueue, readyQueue[readyHead:])
+			clear(readyQueue[n:])
+			readyQueue = readyQueue[:n]
+			readyHead = 0
+		}
+		m.inReady = false
+		return m
+	}
+
+	rescheduleTimer := func() {
+		if len(backingOff) == 0 {
+			backoffTimer.Stop()
+			timerCh = nil
+			return
+		}
+		earliest := backingOff[0].wakeAt
+		for _, m := range backingOff[1:] {
+			if m.wakeAt.Before(earliest) {
+				earliest = m.wakeAt
+			}
+		}
+		wait := time.Until(earliest)
+		if wait < 0 {
+			wait = 0
+		}
+		backoffTimer.Reset(wait)
+		timerCh = backoffTimer.C
+	}
+
+	dispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		for inFlight < maxGlobalInFlight && readyHead < len(readyQueue) {
+			m := popReady()
+			if !m.hasPending() {
+				continue
+			}
+			m.inFlight = true
+			inFlight++
+			job := m.peek()
+			wg.Add(1)
+			go func(ms *merchantState, j Job) {
+				defer wg.Done()
+				res := post(ctx, j)
+				resultsCh <- postOutcome{
+					merchant: ms,
+					result:   res,
+					doneAt:   time.Now(),
+				}
+			}(m, job)
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			backoffTimer.Stop()
+			wg.Wait()
+			return report, err
+		}
+		if inputClosed && pendingJobs == 0 && inFlight == 0 {
+			backoffTimer.Stop()
+			wg.Wait()
+			return report, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			backoffTimer.Stop()
+			wg.Wait()
+			return report, ctx.Err()
+
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				inputClosed = true
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{name: job.Merchant}
+				merchants[job.Merchant] = m
+			}
+			m.queue = append(m.queue, job)
+			pendingJobs++
+			enqueueReady(m)
+			dispatch()
+
+		case outcome := <-resultsCh:
+			inFlight--
+			m := outcome.merchant
+			m.inFlight = false
+			if ctx.Err() != nil {
+				backoffTimer.Stop()
+				wg.Wait()
+				return report, ctx.Err()
+			}
+			switch outcome.result.Status {
+			case 200, 204:
+				report.Delivered++
+				m.consecutiveFails = 0
+				m.pop()
+				pendingJobs--
+				if m.hasPending() {
+					enqueueReady(m)
+				}
+			case 422:
+				report.Rejected++
+				m.consecutiveFails = 0
+				m.pop()
+				pendingJobs--
+				if m.hasPending() {
+					enqueueReady(m)
+				}
+			default:
+				m.consecutiveFails++
+				delay := backoffDelay(m.consecutiveFails, outcome.result.RetryAfter)
+				m.backingOff = true
+				m.wakeAt = outcome.doneAt.Add(delay)
+				backingOff = append(backingOff, m)
+				rescheduleTimer()
+			}
+			dispatch()
+
+		case <-timerCh:
+			now := time.Now()
+			n := 0
+			for _, m := range backingOff {
+				if !now.Before(m.wakeAt) {
+					m.backingOff = false
+					enqueueReady(m)
+				} else {
+					backingOff[n] = m
+					n++
+				}
+			}
+			clear(backingOff[n:])
+			backingOff = backingOff[:n]
+			rescheduleTimer()
+			dispatch()
+		}
+	}
+}

@@ -1,0 +1,311 @@
+package relay
+
+import (
+	"container/heap"
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minBackoff        = 40 * time.Millisecond
+	maxBackoff        = 250 * time.Millisecond
+	backoffGuard      = 1 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	name                string
+	queue               []Job
+	head                int
+	inFlight            bool
+	inReady             bool
+	consecutiveFailures int
+	retryAt             time.Time
+	heapIndex           int
+}
+
+func (m *merchantState) hasJobs() bool {
+	return m.head < len(m.queue)
+}
+
+func (m *merchantState) peek() Job {
+	return m.queue[m.head]
+}
+
+func (m *merchantState) push(job Job) {
+	m.queue = append(m.queue, job)
+}
+
+func (m *merchantState) pop() {
+	m.queue[m.head] = Job{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+	} else if m.head >= 64 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type merchantFIFO struct {
+	items []*merchantState
+	head  int
+}
+
+func (q *merchantFIFO) len() int {
+	return len(q.items) - q.head
+}
+
+func (q *merchantFIFO) push(m *merchantState) {
+	q.items = append(q.items, m)
+}
+
+func (q *merchantFIFO) pop() *merchantState {
+	m := q.items[q.head]
+	q.items[q.head] = nil
+	q.head++
+	if q.head == len(q.items) {
+		q.items = q.items[:0]
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
+	}
+	return m
+}
+
+type backoffHeap []*merchantState
+
+func (h backoffHeap) Len() int { return len(h) }
+func (h backoffHeap) Less(i, j int) bool {
+	return h[i].retryAt.Before(h[j].retryAt)
+}
+func (h backoffHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+func (h *backoffHeap) Push(x any) {
+	m := x.(*merchantState)
+	m.heapIndex = len(*h)
+	*h = append(*h, m)
+}
+func (h *backoffHeap) Pop() any {
+	old := *h
+	n := len(old)
+	m := old[n-1]
+	old[n-1] = nil
+	m.heapIndex = -1
+	*h = old[:n-1]
+	return m
+}
+
+type postResult struct {
+	merchant   *merchantState
+	result     Result
+	finishedAt time.Time
+}
+
+func nextBackoff(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	exp := minBackoff
+	for i := 1; i < consecutiveFailures && exp < maxBackoff; i++ {
+		exp *= 2
+	}
+	if exp > maxBackoff {
+		exp = maxBackoff
+	}
+	delay := max(exp, retryAfter)
+	return delay + backoffGuard
+}
+
+// Run delivers notifications concurrently across merchants while preserving
+// per-merchant ordering, deduplication, retry backoff, and concurrency limits.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	postCtx, cancelPosts := context.WithCancel(ctx)
+	defer cancelPosts()
+
+	var (
+		report       Report
+		seen         = make(map[jobKey]struct{})
+		merchants    = make(map[string]*merchantState)
+		readyPrimary merchantFIFO
+		readyBackoff merchantFIFO
+		waiting      backoffHeap
+		results      = make(chan postResult, maxGlobalInFlight)
+		activePosts  int
+		inputClosed  bool
+		in           = input
+		wg           sync.WaitGroup
+		timer        *time.Timer
+		timerArmed   bool
+		timerTarget  time.Time
+	)
+
+	enqueueReady := func(m *merchantState) {
+		if !m.hasJobs() || m.inFlight || m.inReady || !m.retryAt.IsZero() {
+			return
+		}
+		m.inReady = true
+		if m.consecutiveFailures >= 2 {
+			readyBackoff.push(m)
+		} else {
+			readyPrimary.push(m)
+		}
+	}
+
+	popReady := func() *merchantState {
+		if readyPrimary.len() > 0 {
+			m := readyPrimary.pop()
+			m.inReady = false
+			return m
+		}
+		if readyBackoff.len() > 0 {
+			m := readyBackoff.pop()
+			m.inReady = false
+			return m
+		}
+		return nil
+	}
+
+	shutdown := func() (Report, error) {
+		if timer != nil {
+			timer.Stop()
+		}
+		cancelPosts()
+		wg.Wait()
+		return Report{}, ctx.Err()
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return shutdown()
+		}
+
+		if len(waiting) > 0 {
+			now := time.Now()
+			for len(waiting) > 0 && !waiting[0].retryAt.After(now) {
+				m := heap.Pop(&waiting).(*merchantState)
+				m.retryAt = time.Time{}
+				enqueueReady(m)
+			}
+		}
+
+		for activePosts < maxGlobalInFlight {
+			m := popReady()
+			if m == nil {
+				break
+			}
+			m.inFlight = true
+			activePosts++
+			job := m.peek()
+			wg.Add(1)
+			go func(m *merchantState, job Job) {
+				defer wg.Done()
+				res := post(postCtx, job)
+				results <- postResult{
+					merchant:   m,
+					result:     res,
+					finishedAt: time.Now(),
+				}
+			}(m, job)
+		}
+
+		if inputClosed && activePosts == 0 && readyPrimary.len() == 0 && readyBackoff.len() == 0 && len(waiting) == 0 {
+			if timer != nil {
+				timer.Stop()
+			}
+			cancelPosts()
+			wg.Wait()
+			return report, nil
+		}
+
+		var timerCh <-chan time.Time
+		if len(waiting) > 0 {
+			earliest := waiting[0].retryAt
+			if !timerArmed || !earliest.Equal(timerTarget) {
+				wait := time.Until(earliest)
+				if wait <= 0 {
+					continue
+				}
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
+				timerArmed = true
+				timerTarget = earliest
+			}
+			timerCh = timer.C
+		} else if timerArmed {
+			timer.Stop()
+			timerArmed = false
+		}
+
+		select {
+		case <-ctx.Done():
+			return shutdown()
+		case job, ok := <-in:
+			if ctx.Err() != nil {
+				return shutdown()
+			}
+			if !ok {
+				inputClosed = true
+				in = nil
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{name: job.Merchant, heapIndex: -1}
+				merchants[job.Merchant] = m
+			}
+			m.push(job)
+			enqueueReady(m)
+		case pr := <-results:
+			activePosts--
+			if ctx.Err() != nil {
+				return shutdown()
+			}
+			m := pr.merchant
+			m.inFlight = false
+			switch pr.result.Status {
+			case 200, 204:
+				report.Delivered++
+				m.pop()
+				m.consecutiveFailures = 0
+				enqueueReady(m)
+			case 422:
+				report.Rejected++
+				m.pop()
+				m.consecutiveFailures = 0
+				enqueueReady(m)
+			default:
+				m.consecutiveFailures++
+				delay := nextBackoff(m.consecutiveFailures, pr.result.RetryAfter)
+				m.retryAt = pr.finishedAt.Add(delay)
+				heap.Push(&waiting, m)
+			}
+		case <-timerCh:
+			timerArmed = false
+		}
+	}
+}

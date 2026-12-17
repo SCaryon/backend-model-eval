@@ -1,0 +1,123 @@
+package relay_test
+
+import (
+	"context"
+	"fmt"
+	"notify/relay"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The first merchants in each workload have an outage. Queue their entire
+// backlog before the healthy traffic so that input order cannot mask blocking.
+func TestBacklogRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		total, normalMS, failureMS int
+		backlog, outageMS          []int
+	}{
+		{"burst", 120, 8, 0, nil, nil},
+		{"single", 134, 8, 47, []int{42}, []int{1200}},
+		{"double", 158, 9, 38, []int{35, 29}, []int{1150, 1600}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const merchants = 12
+			var counts [merchants]int
+			copy(counts[:], tc.backlog)
+			faults := len(tc.backlog)
+			healthy := tc.total
+			for _, n := range tc.backlog {
+				healthy -= n
+			}
+			for i := range healthy {
+				counts[faults+i%(merchants-faults)]++
+			}
+
+			in := make(chan relay.Job, 200)
+			var later []relay.Job
+			index := make(map[string]int)
+			for i, n := range counts {
+				name := fmt.Sprint(i)
+				index[name] = i
+				for k := range n {
+					job := relay.Job{Merchant: name, ID: fmt.Sprint(k), Body: "payload"}
+					if i >= faults && k == n-1 {
+						later = append(later, job)
+					} else {
+						in <- job
+					}
+					if k == 0 {
+						later = append(later, job)
+					}
+				}
+			}
+
+			var mu sync.Mutex
+			var delivered [merchants]int
+			var recovery [merchants]time.Duration
+			var throttled [4]bool
+			attempts, onTime := 0, 0
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			start := time.Now()
+			done := runAsync(ctx, in, func(ctx context.Context, j relay.Job) relay.Result {
+				elapsed := time.Since(start)
+				i := index[j.Merchant]
+				mu.Lock()
+				attempts++
+				if j.ID != fmt.Sprint(delivered[i]) || j.Body != "payload" {
+					t.Errorf("unexpected job %+v after %d deliveries", j, delivered[i])
+				}
+				delay := tc.normalMS
+				result := relay.Result{Status: 204}
+				if i < faults && elapsed < time.Duration(tc.outageMS[i])*time.Millisecond {
+					delay = tc.failureMS
+					result.Status = 503
+				} else if faults == 2 && i >= faults && i < faults+4 && !throttled[i-faults] {
+					k := i - faults
+					throttled[k] = true
+					result.Status = []int{429, 429, 429, 503}[k]
+					result.RetryAfter = time.Duration([]int{80, 120, 160, 220}[k]) * time.Millisecond
+				}
+				mu.Unlock()
+
+				select {
+				case <-ctx.Done():
+					return relay.Result{}
+				case <-time.After(time.Duration(delay) * time.Millisecond):
+				}
+				if result.Status == 204 {
+					end := time.Since(start)
+					mu.Lock()
+					delivered[i]++
+					if i < faults {
+						recovery[i] = end - time.Duration(tc.outageMS[i])*time.Millisecond
+					} else if end <= 800*time.Millisecond {
+						onTime++
+					}
+					mu.Unlock()
+				}
+				return result
+			})
+			time.Sleep(185 * time.Millisecond)
+			for _, j := range later {
+				in <- j
+			}
+			close(in)
+			got := <-done
+			t.Logf("healthy by 800ms %d/%d, attempts %d/%d, recovery %v", onTime, healthy, attempts, tc.total, recovery[:faults])
+			if got.err != nil || got.report != (relay.Report{Delivered: tc.total}) || delivered != counts {
+				t.Fatalf("result %+v, deliveries %v, want %v", got, delivered, counts)
+			}
+			if 100*onTime < 95*healthy || attempts*100 > 120*tc.total {
+				t.Error("missed healthy delivery or retry budget")
+			}
+			for i, d := range recovery[:faults] {
+				if d > time.Second {
+					t.Errorf("merchant %d took %v to drain after recovery", i, d)
+				}
+			}
+		})
+	}
+}

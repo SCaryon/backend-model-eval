@@ -1,0 +1,101 @@
+package relay
+
+import (
+	"context"
+	"time"
+)
+
+// Run owns all queues and starts only the head job of each merchant.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+	var report Report
+	seen := make(map[key]bool)
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+
+	start := func(job Job) {
+		go func() {
+			status := deliver(ctx, job, post, slots)
+			done <- completion{job.Merchant, status}
+		}()
+	}
+
+	for input != nil || len(queues) > 0 {
+		if err := ctx.Err(); err != nil {
+			// Each nonempty queue has exactly one outstanding completion.
+			for range len(queues) {
+				<-done
+			}
+			return report, err
+		}
+		select {
+		case <-ctx.Done():
+			continue
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				continue
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			q := append(queues[job.Merchant], job)
+			queues[job.Merchant] = q
+			if len(q) == 1 {
+				start(job)
+			}
+		case c := <-done:
+			switch c.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			q := queues[c.merchant][1:]
+			if len(q) == 0 {
+				delete(queues, c.merchant)
+			} else {
+				queues[c.merchant] = q
+				start(q[0])
+			}
+		}
+	}
+	return report, ctx.Err()
+}
+
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	backoff := 40 * time.Millisecond
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 429, 503:
+			select {
+			case <-ctx.Done():
+				return 0
+			case <-time.After(max(backoff, result.RetryAfter)):
+			}
+			// Limit repeated probes during outages while detecting recovery promptly.
+			backoff = min(2*backoff, 200*time.Millisecond)
+		default:
+			return result.Status
+		}
+	}
+	return 0
+}

@@ -1,0 +1,97 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type merchantQueue struct {
+	jobs   chan Job
+	seen   map[string]bool
+	report Report
+}
+
+// Run serializes each merchant's jobs while sharing four Post slots.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	queues := make(map[string]*merchantQueue)
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+receive:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break receive
+		case job, ok := <-input:
+			if !ok {
+				break receive
+			}
+			q := queues[job.Merchant]
+			if q == nil {
+				// Even a full 200-job batch for one stalled merchant fits.
+				q = &merchantQueue{jobs: make(chan Job, 200), seen: make(map[string]bool)}
+				queues[job.Merchant] = q
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					for j := range q.jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						q.deliver(ctx, j, post, slots)
+					}
+				}()
+			}
+			if !q.seen[job.ID] {
+				q.seen[job.ID] = true
+				select {
+				case q.jobs <- job:
+				case <-ctx.Done():
+					break receive
+				}
+			}
+		}
+	}
+	for _, q := range queues {
+		close(q.jobs)
+	}
+	workers.Wait()
+	var report Report
+	for _, q := range queues {
+		report.Delivered += q.report.Delivered
+		report.Rejected += q.report.Rejected
+	}
+	return report, ctx.Err()
+}
+
+func (q *merchantQueue) deliver(ctx context.Context, job Job, post Post, slots chan struct{}) {
+	delay := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204:
+			q.report.Delivered++
+			return
+		case 422:
+			q.report.Rejected++
+			return
+		}
+		// Limit repeated probes while keeping recovery detection prompt.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(delay, result.RetryAfter)):
+		}
+		delay = min(2*delay, 200*time.Millisecond)
+	}
+}

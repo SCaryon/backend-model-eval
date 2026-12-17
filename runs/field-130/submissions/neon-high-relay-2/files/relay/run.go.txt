@@ -1,0 +1,300 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxConcurrency      = 4
+	minBackoff          = 40 * time.Millisecond
+	maxExpBackoff       = 250 * time.Millisecond
+	backoffMargin       = 1 * time.Millisecond
+	degradedStarveLimit = 100 * time.Millisecond
+	ingestBatchLimit    = 64
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type queuedJob struct {
+	job Job
+	seq uint64
+}
+
+type merchantState struct {
+	name             string
+	queue            []queuedJob
+	head             int
+	inFlight         bool
+	backoffUntil     time.Time
+	consecutiveFails int
+}
+
+func (m *merchantState) pending() int {
+	return len(m.queue) - m.head
+}
+
+func (m *merchantState) headSeq() uint64 {
+	return m.queue[m.head].seq
+}
+
+func (m *merchantState) pop() {
+	m.queue[m.head] = queuedJob{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+	} else if m.head >= 64 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type workerResult struct {
+	merchant *merchantState
+	result   Result
+}
+
+func computeBackoff(consecutiveFails int, retryAfter time.Duration) time.Duration {
+	exp := minBackoff
+	for i := 1; i < consecutiveFails && exp < maxExpBackoff; i++ {
+		exp *= 2
+		if exp > maxExpBackoff {
+			exp = maxExpBackoff
+		}
+	}
+	delay := max(exp, retryAfter)
+	return delay + backoffMargin
+}
+
+// Run delivers deduplicated per-merchant notifications with per-merchant
+// ordering, bounded concurrency, non-blocking backoff, and prompt cancellation.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	postCtx, postCancel := context.WithCancel(ctx)
+
+	var (
+		report        Report
+		seen          = make(map[jobKey]struct{})
+		byMerchant    = make(map[string]*merchantState)
+		merchants     []*merchantState
+		results       = make(chan workerResult, maxConcurrency)
+		inCh          = input
+		inputClosed   = false
+		pendingJobs   = 0
+		inFlightTotal = 0
+		nextSeq       uint64
+		timer         *time.Timer
+		timerCh       <-chan time.Time
+		wg            sync.WaitGroup
+	)
+
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		postCancel()
+		wg.Wait()
+	}()
+
+	enqueue := func(job Job) {
+		key := jobKey{merchant: job.Merchant, id: job.ID}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		m, ok := byMerchant[job.Merchant]
+		if !ok {
+			m = &merchantState{name: job.Merchant}
+			byMerchant[job.Merchant] = m
+			merchants = append(merchants, m)
+		}
+		nextSeq++
+		m.queue = append(m.queue, queuedJob{job: job, seq: nextSeq})
+		pendingJobs++
+	}
+
+	selectMerchant := func(now time.Time) *merchantState {
+		var best *merchantState
+		bestDegraded := true
+		for _, m := range merchants {
+			if m.inFlight || m.pending() == 0 {
+				continue
+			}
+			if !m.backoffUntil.IsZero() && now.Before(m.backoffUntil) {
+				continue
+			}
+			degraded := m.consecutiveFails >= 2 &&
+				!m.backoffUntil.IsZero() &&
+				now.Sub(m.backoffUntil) < degradedStarveLimit
+			if best == nil {
+				best = m
+				bestDegraded = degraded
+				continue
+			}
+			if degraded != bestDegraded {
+				if !degraded {
+					best = m
+					bestDegraded = false
+				}
+				continue
+			}
+			if m.pending() != best.pending() {
+				if m.pending() > best.pending() {
+					best = m
+				}
+				continue
+			}
+			if m.consecutiveFails != best.consecutiveFails {
+				if m.consecutiveFails < best.consecutiveFails {
+					best = m
+				}
+				continue
+			}
+			if m.headSeq() < best.headSeq() {
+				best = m
+			}
+		}
+		return best
+	}
+
+	dispatch := func(now time.Time) {
+		for inFlightTotal < maxConcurrency {
+			if ctx.Err() != nil {
+				return
+			}
+			m := selectMerchant(now)
+			if m == nil {
+				return
+			}
+			job := m.queue[m.head].job
+			m.inFlight = true
+			m.backoffUntil = time.Time{}
+			inFlightTotal++
+			wg.Add(1)
+			go func(target *merchantState, j Job) {
+				defer wg.Done()
+				res := post(postCtx, j)
+				results <- workerResult{
+					merchant: target,
+					result:   res,
+				}
+			}(m, job)
+		}
+	}
+
+	armTimer := func(now time.Time) {
+		var earliest time.Time
+		if inFlightTotal < maxConcurrency {
+			for _, m := range merchants {
+				if m.inFlight || m.pending() == 0 || m.backoffUntil.IsZero() {
+					continue
+				}
+				if !now.Before(m.backoffUntil) {
+					continue
+				}
+				if earliest.IsZero() || m.backoffUntil.Before(earliest) {
+					earliest = m.backoffUntil
+				}
+			}
+		}
+		if earliest.IsZero() {
+			if timer != nil {
+				timer.Stop()
+			}
+			timerCh = nil
+			return
+		}
+		wait := earliest.Sub(now)
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		timerCh = timer.C
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
+		if inputClosed && pendingJobs == 0 && inFlightTotal == 0 {
+			return report, nil
+		}
+
+		now := time.Now()
+		dispatch(now)
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
+		armTimer(now)
+
+		select {
+		case <-ctx.Done():
+			return Report{}, ctx.Err()
+
+		case job, ok := <-inCh:
+			if !ok {
+				inCh = nil
+				inputClosed = true
+				continue
+			}
+			enqueue(job)
+		drain:
+			for range ingestBatchLimit - 1 {
+				if ctx.Err() != nil {
+					return Report{}, ctx.Err()
+				}
+				select {
+				case nextJob, nextOK := <-inCh:
+					if !nextOK {
+						inCh = nil
+						inputClosed = true
+						break drain
+					}
+					enqueue(nextJob)
+				default:
+					break drain
+				}
+			}
+
+		case ev := <-results:
+			if err := ctx.Err(); err != nil {
+				return Report{}, err
+			}
+			now := time.Now()
+			m := ev.merchant
+			m.inFlight = false
+			inFlightTotal--
+			switch ev.result.Status {
+			case 200, 204:
+				report.Delivered++
+				m.pop()
+				m.consecutiveFails = 0
+				m.backoffUntil = time.Time{}
+				pendingJobs--
+			case 422:
+				report.Rejected++
+				m.pop()
+				m.consecutiveFails = 0
+				m.backoffUntil = time.Time{}
+				pendingJobs--
+			default:
+				m.consecutiveFails++
+				m.backoffUntil = now.Add(computeBackoff(m.consecutiveFails, ev.result.RetryAfter))
+			}
+
+		case <-timerCh:
+			timerCh = nil
+		}
+	}
+}
