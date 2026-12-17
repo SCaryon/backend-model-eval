@@ -1,5 +1,26 @@
 # 后端模型评测
 
+## v1.4.0 · 接手已有项目，定位并修复故障 · 2026 年 12 月 17 日
+
+**[看报告和 24 份提交](reports/repair-140/README.md)**　[交互报告](https://github.com/SCaryon/backend-model-eval/releases/download/v1.4.0/dashboard-v1.4.0.html)　[七页 PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.4.0/benchmark-v1.4.0.pdf)　[完整 ZIP 与数据表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.4.0)　[Issue #3 逐项复核](repair/review.md)
+
+**两题都在试跑阶段封顶，按预先冻结的规则停止扩量。** GPT-6.3 Astra、Gemini 4 Neon 各测 Low 和 High。四档每题各写三份代码，24 份均通过主交付与独立竞态验收。其余 15 档没有启动，少用 90 次开发会话，未测的档位不记成绩。[查看协议](repair/protocol.md) · [试跑](runs/repair-140/pilot.json) · [分题决定](runs/repair-140/expansion.json)
+
+| 本地合成工单 | 主交付 | 三轮普通验收的观测量 | 测试检出四种回归 | 满足交付与竞态的最快档位 |
+| --- | ---: | --- | ---: | --- |
+| [旧链接里又出现撤回的作品](repair/tasks/folio/TASK.md) | 12/12 | 11,628 次读取响应 | 11/12 | GPT-6.3 Astra Low，开发中位 111.6 秒 |
+| [切换订阅后进度不再更新](repair/tasks/stream/TASK.md) | 12/12 | 3,168 个状态检查点 | 11/12 | GPT-6.3 Astra Low，开发中位 113.3 秒 |
+
+**这两道题没有显示出升档的交付收益。** 四组同题同系列对照中，High 的开发中位用时为 Low 的 **2.73 至 3.45 倍**，输出量中位数为 **3.07 至 4.19 倍**。两档各 12 份提交中，测试能检出所有四种回归的各有 11 份。[同题对照](reports/repair-140/effort.csv) · [分档明细](reports/repair-140/comparison.csv)
+
+**修复通过后，仍要看测试。** 96 项测试移植判定中，94 项稳定检出，1 项没触发，1 项待复核。GPT-6.3 Astra Low [第 2 份作品测试](runs/repair-140/submissions/astra63-low-folio-2/files/continuity_test.go.txt#L69)调用了导出，但剩余数恰好等于总数。Gemini 4 Neon High [第 2 份订阅测试](runs/repair-140/submissions/neon-high-stream-2/files/lifecycle_test.go.txt#L117)报告等待取消失败，三次都在移植测试的 15 秒上限超时，缺少完整触发计数。若要求三次交付与竞态全部通过且三份测试都检出四种回归，作品题最快的是 Gemini 4 Neon Low，订阅题最快的是 GPT-6.3 Astra Low。[逐项核对](reports/repair-140/regressions.csv)
+
+这是两道多包 Go 工单的真实工具会话。每档每题只有三次，数据不能外推到更大仓库或其他业务。Gemini 的 12 次有型号回传，Codex 的 12 次按请求记录。竞态检测只覆盖本次执行路径。原始验收输出、离线网页和 PDF 随完整包发布。
+
+在仓库根目录运行 `bash repair/local.sh check` 可离线核对提交、判定和报表。下载 [backend-model-eval-v1.4.0.zip](https://github.com/SCaryon/backend-model-eval/releases/download/v1.4.0/backend-model-eval-v1.4.0.zip) 后，在解压目录中运行 `bash repair/local.sh full` 可从全部原始观测复算。两者都不调用模型。[复核指南和单份提交还原](repair/README.md)
+
+---
+
 ## v1.3.0 · 存量需求迭代与局部故障恢复 · 2026 年 12 月 17 日
 
 **[本轮报告与 114 份交付](reports/field-130/README.md)**　[九页 PDF](output/pdf/后端模型评测-v1.3.0.pdf)　[交互报告与完整证据包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.3.0)　[全档表](reports/field-130/comparison.csv)　[复核指南](field/README.md)
