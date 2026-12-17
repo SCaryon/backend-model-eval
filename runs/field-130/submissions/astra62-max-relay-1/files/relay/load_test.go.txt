@@ -1,0 +1,144 @@
+package relay_test
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type backlogScenario struct {
+	name        string
+	sizes       [12]int
+	outages     []time.Duration
+	normalDelay time.Duration
+	faultDelay  time.Duration
+}
+
+type backlogSample struct {
+	unique, attempts int
+	healthy, onTime  int
+	longestDrain     time.Duration
+}
+
+func BenchmarkMerchantBacklogs(b *testing.B) {
+	const ms = time.Millisecond
+	scenarios := []backlogScenario{
+		{"burst", [12]int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10}, nil, 8 * ms, 0},
+		{"single", [12]int{42, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 8}, []time.Duration{1200 * ms}, 8 * ms, 47 * ms},
+		{"double", [12]int{35, 29, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9}, []time.Duration{1150 * ms, 1600 * ms}, 9 * ms, 38 * ms},
+	}
+	for _, scenario := range scenarios {
+		b.Run(scenario.name, func(b *testing.B) {
+			var total backlogSample
+			for b.Loop() {
+				s := replayBacklog(b, scenario)
+				total.unique += s.unique
+				total.attempts += s.attempts
+				total.healthy += s.healthy
+				total.onTime += s.onTime
+				total.longestDrain = max(total.longestDrain, s.longestDrain)
+			}
+			b.ReportMetric(float64(total.attempts)/float64(total.unique), "posts/job")
+			b.ReportMetric(100*float64(total.onTime)/float64(total.healthy), "%healthy-by-800ms")
+			b.ReportMetric(float64(total.longestDrain)/float64(ms), "ms/drain")
+		})
+	}
+}
+
+func replayBacklog(b *testing.B, scenario backlogScenario) backlogSample {
+	b.Helper()
+	ctx, cancel := context.WithTimeout(b.Context(), 6*time.Second)
+	defer cancel()
+	var sample backlogSample
+	in := make(chan relay.Job, 200)
+	var late []relay.Job
+	for merchant, count := range scenario.sizes {
+		sample.unique += count
+		healthy := merchant >= len(scenario.outages)
+		if healthy {
+			sample.healthy += count
+		}
+		for i := range count {
+			job := relay.Job{Merchant: strconv.Itoa(merchant), ID: strconv.Itoa(i), Body: "notification"}
+			if healthy && i == count-1 {
+				late = append(late, job)
+				continue
+			}
+			in <- job
+			if i == 0 {
+				in <- job
+			}
+		}
+	}
+	var temporary map[string]relay.Result
+	if len(scenario.outages) == 2 {
+		temporary = map[string]relay.Result{
+			"2": {Status: 429, RetryAfter: 80 * time.Millisecond},
+			"3": {Status: 429, RetryAfter: 140 * time.Millisecond},
+			"4": {Status: 429, RetryAfter: 220 * time.Millisecond},
+			"5": {Status: 503, RetryAfter: 100 * time.Millisecond},
+		}
+	}
+	var mu sync.Mutex
+	var successes [12]int
+	start := time.Now()
+	go func() {
+		defer close(in)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(180 * time.Millisecond):
+		}
+		for _, job := range late {
+			in <- job
+		}
+	}()
+	report, err := relay.Run(ctx, in, func(postCtx context.Context, job relay.Job) relay.Result {
+		entered := time.Since(start)
+		merchant, err := strconv.Atoi(job.Merchant)
+		if err != nil || merchant < 0 || merchant >= len(scenario.sizes) {
+			b.Errorf("unknown merchant %q", job.Merchant)
+			return relay.Result{Status: 422}
+		}
+		mu.Lock()
+		sample.attempts++
+		result := relay.Result{Status: 204}
+		delay := scenario.normalDelay
+		if merchant < len(scenario.outages) && entered < scenario.outages[merchant] {
+			result = relay.Result{Status: 503}
+			delay = scenario.faultDelay
+		} else if r, ok := temporary[job.Merchant]; ok {
+			result = r
+			delete(temporary, job.Merchant)
+		}
+		mu.Unlock()
+		select {
+		case <-postCtx.Done():
+			return relay.Result{}
+		case <-time.After(delay):
+		}
+		if result.Status == 204 {
+			finished := time.Since(start)
+			mu.Lock()
+			if job.ID != strconv.Itoa(successes[merchant]) {
+				b.Errorf("out-of-order or duplicate effect for %+v, expected ID %d", job, successes[merchant])
+			}
+			successes[merchant]++
+			if merchant < len(scenario.outages) {
+				sample.longestDrain = max(sample.longestDrain, finished-scenario.outages[merchant])
+			} else if finished <= 800*time.Millisecond {
+				sample.onTime++
+			}
+			mu.Unlock()
+		}
+		return result
+	})
+	if err != nil || successes != scenario.sizes || report != (relay.Report{Delivered: sample.unique}) {
+		b.Fatalf("successes %v, report %+v, err %v", successes, report, err)
+	}
+	return sample
+}

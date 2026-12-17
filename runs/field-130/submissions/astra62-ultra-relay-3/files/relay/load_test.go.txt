@@ -1,0 +1,121 @@
+package relay_test
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+// BenchmarkBacklog measures terminal callback times under the three public
+// load profiles. Use -benchtime=1x -count=5 to see the individual runs.
+func BenchmarkBacklog(b *testing.B) {
+	for _, profile := range []struct {
+		name           string
+		total          int
+		backlogs       []int
+		recovery       []time.Duration
+		normal, failed time.Duration
+	}{
+		{"burst", 120, nil, nil, 8 * time.Millisecond, 0},
+		{"one outage", 134, []int{42}, []time.Duration{1200 * time.Millisecond}, 8 * time.Millisecond, 47 * time.Millisecond},
+		{"two outages", 158, []int{35, 29}, []time.Duration{1150 * time.Millisecond, 1600 * time.Millisecond}, 9 * time.Millisecond, 38 * time.Millisecond},
+	} {
+		b.Run(profile.name, func(b *testing.B) {
+			counts := [12]int{}
+			copy(counts[:], profile.backlogs)
+			healthy := profile.total
+			for _, count := range profile.backlogs {
+				healthy -= count
+			}
+			outages := len(profile.backlogs)
+			for i := range healthy {
+				counts[outages+i%(len(counts)-outages)]++
+			}
+			var early, posts int
+			var maxDrain time.Duration
+			for b.Loop() {
+				input := make(chan relay.Job, 200)
+				var later []relay.Job
+				for m, count := range counts {
+					for id := range count {
+						job := relay.Job{Merchant: strconv.Itoa(m), ID: strconv.Itoa(id), Body: "message"}
+						if m >= outages && id == count-1 {
+							later = append(later, job)
+						} else {
+							input <- job
+							if id == 0 {
+								input <- job
+							}
+						}
+					}
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+				var mu sync.Mutex
+				complete := make(map[relay.Job]bool)
+				attempts := make(map[relay.Job]int)
+				start := time.Now()
+				done := runAsync(ctx, input, func(ctx context.Context, job relay.Job) relay.Result {
+					elapsed := time.Since(start)
+					m, _ := strconv.Atoi(job.Merchant)
+					mu.Lock()
+					attempts[job]++
+					first := attempts[job] == 1
+					posts++
+					mu.Unlock()
+					delay := profile.normal
+					result := relay.Result{Status: 204}
+					if m < outages && elapsed < profile.recovery[m] {
+						delay = profile.failed
+						result.Status = 503
+					} else if outages == 2 && first && job.ID == "1" && m >= 2 && m < 6 {
+						result.Status = 429
+						if m == 5 {
+							result.Status = 503
+						}
+						result.RetryAfter = time.Duration(80+(m-2)*45) * time.Millisecond
+					}
+					select {
+					case <-ctx.Done():
+						return relay.Result{}
+					case <-time.After(delay):
+					}
+					if result.Status == 204 {
+						finished := time.Since(start)
+						mu.Lock()
+						if complete[job] {
+							b.Errorf("duplicate success for %+v", job)
+						}
+						complete[job] = true
+						if m < outages {
+							maxDrain = max(maxDrain, finished-profile.recovery[m])
+						} else if finished <= 800*time.Millisecond {
+							early++
+						}
+						mu.Unlock()
+					}
+					return result
+				})
+				time.Sleep(185 * time.Millisecond)
+				for _, job := range later {
+					input <- job
+				}
+				close(input)
+				got := <-done
+				cancel()
+				if got.err != nil || got.report != (relay.Report{Delivered: profile.total}) || len(complete) != profile.total {
+					b.Fatalf("completed %d, report %+v, error %v", len(complete), got.report, got.err)
+				}
+			}
+			b.ReportMetric(100*float64(early)/float64(b.N*healthy), "healthy-by-800ms-%")
+			b.ReportMetric(float64(posts)/float64(b.N*profile.total), "posts/job")
+			if outages > 0 {
+				b.ReportMetric(float64(maxDrain.Milliseconds()), "ms/max-drain")
+			}
+		})
+	}
+}

@@ -1,0 +1,218 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"studio/archive"
+	"studio/works"
+	"testing"
+)
+
+func filterResponse(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkFilterError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := filterResponse(h, viewer, query)
+	var fields map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &fields) != nil || len(fields) != 1 || fields["error"] != want {
+		t.Fatalf("%s: want 400 %s, got %d %s", query, want, rec.Code, rec.Body)
+	}
+}
+
+func facetRequest(t *testing.T, h http.Handler, viewer, query string, want map[string]int) oldPage {
+	t.Helper()
+	rec := filterResponse(h, viewer, query+"&facets=1")
+	var page struct {
+		oldPage
+		Facets map[string]int
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil || !maps.Equal(page.Facets, want) {
+		t.Fatalf("%s: want facets %v, got %d %s", query, want, rec.Code, rec.Body)
+	}
+	return page.oldPage
+}
+
+func checkFilterPage(t *testing.T, page oldPage, more bool, ids ...string) {
+	t.Helper()
+	got := make([]string, len(page.Items))
+	for i, item := range page.Items {
+		got[i] = item.ID
+	}
+	if !slices.Equal(got, ids) || (page.Next != "") != more {
+		t.Fatalf("want IDs %v, more=%t, got %+v", ids, more, page)
+	}
+}
+
+func TestFilterParameterErrors(t *testing.T) {
+	h := works.New(archive.New())
+	checkFilterError(t, h, "", "limit=0&kind=bad&facets=2&after=!", "bad_creator")
+	checkFilterError(t, h, "", "creator=c&limit=0&kind=bad&facets=2&after=!", "bad_limit")
+	for _, kind := range []string{"", "Photo", "album", "unknown", ",photo", "photo,", "photo,+,mix", "photo&kind=", "photo&kind=story,movie"} {
+		checkFilterError(t, h, "", "creator=c&kind="+kind+"&facets=2&after=!", "bad_kind")
+	}
+	for _, facets := range []string{"", "01", "true", "+1", "1&facets=1", "0&facets=1"} {
+		checkFilterError(t, h, "", "creator=c&kind=photo&facets="+facets+"&after=!", "bad_facets")
+	}
+	checkFilterError(t, h, "", "creator=c&kind=photo&facets=0&after=!", "bad_cursor")
+}
+
+func TestFilterDisplayLabelsAndCache(t *testing.T) {
+	db := archive.New()
+	rows := []archive.Work{
+		{ID: "a", Kind: "photo", Source: "import", ImportType: 20},
+		{ID: "b", Kind: " IMAGE "},
+		{ID: "c", AlbumSize: 1, FootageMS: 10},
+		{ID: "d", Kind: "movie", Source: "import", ImportType: 99},
+		{ID: "e"},
+		{ID: "f", Kind: "unknown"},
+		{ID: "g", Kind: "photo", Deleted: true},
+	}
+	for _, w := range rows {
+		w.Creator, w.State, w.Scope = "cat", "published", "all"
+		db.Put(w)
+	}
+	db.Put(archive.Work{Creator: "dog", ID: "b", Kind: "photo", State: "published", Scope: "all"})
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 1, "mix": 1, "story": 1, "other": 2}
+	empty := map[string]int{"photo": 0, "video": 0, "mix": 0, "story": 0, "other": 0}
+	checkFilterPage(t, facetRequest(t, h, "", "creator=empty", empty), false)
+	checkFilterPage(t, oldRequest(t, h, "", "creator=cat&kind=photo&facets=0", 200), false, "b")
+	checkFilterPage(t, facetRequest(t, h, "", "creator=cat&kind=photo", counts), false, "b")
+	checkFilterPage(t, facetRequest(t, h, "", "creator=cat&kind=other", counts), false, "d", "f")
+	checkFilterPage(t, oldRequest(t, h, "", "creator=cat&kind=other", 200), false, "d", "f")
+
+	for _, tc := range []struct {
+		kind string
+		ids  []string
+	}{
+		{"video", []string{"a"}},
+		{"mix", []string{"c"}},
+		{"story", []string{"e"}},
+		{"mix,video&kind=other", []string{"a", "c", "d", "f"}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			t.Parallel()
+			query := "creator=cat&kind=" + tc.kind
+			checkFilterPage(t, facetRequest(t, h, "", query, counts), false, tc.ids...)
+			checkFilterPage(t, oldRequest(t, h, "", query, 200), false, tc.ids...)
+		})
+	}
+}
+
+func TestSparseFilteredCursor(t *testing.T) {
+	db := archive.New()
+	const creator = "猫,+/作品"
+	for i := 0; i < 64; i++ {
+		w := archive.Work{Creator: creator, ID: fmt.Sprintf("图:%02d", i), Created: 10, State: "published", Scope: "all", Kind: "story"}
+		switch i {
+		case 3, 49:
+			w.Kind = "album"
+		case 28:
+			w.Kind = "movie"
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 61, "mix": 0, "other": 0}
+	base := "creator=" + url.QueryEscape(creator)
+	kinds := "&kind=" + url.QueryEscape("　photo , video\t") + "&kind=photo"
+	first := facetRequest(t, h, "v", base+"&limit=1"+kinds, counts)
+	checkFilterPage(t, first, true, "图:03")
+	after := "&after=" + url.QueryEscape(first.Next)
+	query := base + after + "&kind=video,photo"
+	tail := oldRequest(t, works.New(db), "v", query+"&limit=2&facets=0", 200)
+	checkFilterPage(t, tail, false, "图:28", "图:49")
+	middle := facetRequest(t, h, "v", query+"&limit=1", counts)
+	checkFilterPage(t, middle, true, "图:28")
+	last := facetRequest(t, h, "v", base+kinds+"&limit=1&after="+url.QueryEscape(middle.Next), counts)
+	checkFilterPage(t, last, false, "图:49")
+	checkFilterError(t, h, "v", base+after+"&kind=photo", "bad_cursor")
+	checkFilterError(t, h, "v", base+after, "bad_cursor")
+	checkFilterError(t, h, "other", query, "bad_cursor")
+	checkFilterError(t, h, "v", "creator=dog"+after+kinds, "bad_cursor")
+}
+
+func TestExplicitAllKindsAndLegacyCursor(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b"} {
+		db.Put(archive.Work{Creator: "cat", ID: id, Created: 9, State: "published", Scope: "all", Kind: "photo"})
+	}
+	h := works.New(db)
+	const all = "&kind=photo,mix,story,video,other"
+	counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+	plain := facetRequest(t, h, "", "creator=cat&limit=1", counts)
+	legacy := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"cat","u":"","r":2,"k":{"Created":9,"ID":"a"}}`))
+	if plain.Next != legacy {
+		t.Fatalf("unexpected v1 cursor %q", plain.Next)
+	}
+	checkFilterPage(t, facetRequest(t, h, "", "creator=cat&after="+legacy, counts), false, "b")
+	checkFilterError(t, h, "", "creator=cat&after="+legacy+all, "bad_cursor")
+	filtered := facetRequest(t, h, "", "creator=cat&limit=1"+all, counts)
+	checkFilterPage(t, filtered, true, "a")
+	query := "creator=cat&after=" + url.QueryEscape(filtered.Next)
+	checkFilterError(t, h, "", query, "bad_cursor")
+	checkFilterPage(t, oldRequest(t, h, "", query+all, 200), false, "b")
+}
+
+func TestFilteredSnapshotAndVisibility(t *testing.T) {
+	db := archive.New()
+	photo := func(id string) archive.Work {
+		return archive.Work{Creator: "cat", ID: id, Created: 5, Title: "old", Kind: "photo", State: "published", Scope: "all"}
+	}
+	private, withdrawn, edited := photo("a"), photo("b"), photo("c")
+	draft, deleted, story := photo("d"), photo("e"), photo("f")
+	draft.State = "draft"
+	story.Kind = "story"
+	for _, w := range []archive.Work{private, withdrawn, edited, draft, deleted, story} {
+		db.Put(w)
+	}
+	h := works.New(db)
+	const query = "creator=cat&kind=photo"
+	initial := map[string]int{"photo": 4, "story": 1, "video": 0, "mix": 0, "other": 0}
+	first := facetRequest(t, h, "", query+"&limit=1", initial)
+	checkFilterPage(t, first, true, "a")
+	tail := query + "&after=" + url.QueryEscape(first.Next)
+	checkFilterPage(t, facetRequest(t, h, "", tail, initial), false, "b", "c", "e")
+
+	private.Scope = "self"
+	withdrawn.State = "draft"
+	edited.Kind, edited.Title = "video", "new"
+	draft.State = "published"
+	deleted.Deleted = true
+	story.Kind = "photo"
+	for _, w := range []archive.Work{private, withdrawn, edited, draft, deleted, story, photo("g")} {
+		db.Put(w)
+	}
+	remaining := map[string]int{"photo": 1, "story": 1, "video": 0, "mix": 0, "other": 0}
+	page := facetRequest(t, h, "", tail, remaining)
+	checkFilterPage(t, page, false, "c")
+	if page.Items[0].Title != "old" || page.Items[0].Kind != "photo" {
+		t.Fatalf("changed snapshot card: %+v", page.Items[0])
+	}
+	fresh := map[string]int{"photo": 3, "story": 0, "video": 1, "mix": 0, "other": 0}
+	checkFilterPage(t, facetRequest(t, h, "", query, fresh), false, "d", "f", "g")
+	video := facetRequest(t, h, "", "creator=cat&kind=video", fresh)
+	checkFilterPage(t, video, false, "c")
+	if video.Items[0].Title != "new" || video.Items[0].Kind != "video" {
+		t.Fatalf("stale card on first page: %+v", video.Items[0])
+	}
+	owner := map[string]int{"photo": 5, "story": 0, "video": 1, "mix": 0, "other": 0}
+	checkFilterPage(t, facetRequest(t, h, "cat", query, owner), false, "a", "b", "d", "f", "g")
+
+	edited.Deleted = true
+	db.Put(edited)
+	remaining["photo"] = 0
+	checkFilterPage(t, facetRequest(t, h, "", tail, remaining), false)
+}

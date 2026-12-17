@@ -1,0 +1,158 @@
+package relay_test
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+// Model the three public loads with the healthy traffic spread evenly.
+// Measure terminal callbacks, including any time spent waiting for retries.
+func TestDeliveryUnderLoad(t *testing.T) {
+	type outage struct {
+		count    int
+		recovery time.Duration
+	}
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name                  string
+		total                 int
+		normal, slow, timeout time.Duration
+		outages               []outage
+		transient             []relay.Result
+	}{
+		{
+			name: "burst", total: 120, normal: 8 * ms, timeout: 5500 * ms,
+		},
+		{
+			name: "hotspot", total: 134, normal: 8 * ms, slow: 47 * ms, timeout: 5800 * ms,
+			outages: []outage{{42, 1200 * ms}},
+		},
+		{
+			name: "pair", total: 158, normal: 9 * ms, slow: 38 * ms, timeout: 6200 * ms,
+			outages: []outage{{35, 1150 * ms}, {29, 1600 * ms}},
+			transient: []relay.Result{
+				{Status: 429, RetryAfter: 80 * ms},
+				{Status: 503, RetryAfter: 140 * ms},
+				{Status: 429, RetryAfter: 180 * ms},
+				{Status: 429, RetryAfter: 220 * ms},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+			defer cancel()
+			in := make(chan relay.Job, 200)
+			var late []relay.Job
+			recovery := make(map[string]time.Duration)
+			expected := make(map[string][]relay.Job)
+			healthyJobs := tc.total
+			for _, o := range tc.outages {
+				healthyJobs -= o.count
+			}
+			remaining := healthyJobs
+			for m := 0; m < 12; m++ {
+				merchant := strconv.Itoa(m)
+				var n int
+				if m < len(tc.outages) {
+					n = tc.outages[m].count
+					recovery[merchant] = tc.outages[m].recovery
+				} else {
+					n = remaining / (12 - m)
+					remaining -= n
+				}
+				for i := 0; i < n; i++ {
+					j := relay.Job{Merchant: merchant, ID: strconv.Itoa(i), Body: strings.Repeat(merchant, 512)}
+					expected[merchant] = append(expected[merchant], j)
+					if m >= len(tc.outages) && i >= n-2 {
+						late = append(late, j)
+					} else {
+						in <- j
+					}
+					if i == 0 {
+						in <- j
+						late = append(late, j)
+					}
+				}
+			}
+			transient := make(map[relay.Job]relay.Result)
+			for i, result := range tc.transient {
+				merchant := strconv.Itoa(len(tc.outages) + i)
+				transient[expected[merchant][i+2]] = result
+			}
+
+			var mu sync.Mutex
+			active := make(map[string]bool)
+			finished := make(map[string]time.Duration)
+			var calls, onTime int
+			start := time.Now()
+			batch := time.AfterFunc(185*ms, func() {
+				for _, j := range late {
+					in <- j
+				}
+				close(in)
+			})
+			defer batch.Stop()
+
+			report, err := relay.Run(ctx, in, func(ctx context.Context, j relay.Job) relay.Result {
+				begin := time.Since(start)
+				m := j.Merchant
+				mu.Lock()
+				calls++
+				if active[m] || len(active) >= 4 || len(expected[m]) == 0 || expected[m][0] != j {
+					t.Errorf("unexpected post %s/%s, active %v", m, j.ID, active)
+					mu.Unlock()
+					return relay.Result{Status: 422}
+				}
+				active[m] = true
+				r, limited := transient[j]
+				delete(transient, j)
+				mu.Unlock()
+				delay := tc.normal
+				if begin < recovery[m] {
+					r = relay.Result{Status: 503}
+					delay = tc.slow
+				} else if !limited {
+					r = relay.Result{Status: 204}
+				}
+				select {
+				case <-ctx.Done():
+					return relay.Result{}
+				case <-time.After(delay):
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				delete(active, m)
+				if r.Status == 204 {
+					expected[m] = expected[m][1:]
+					finished[m] = time.Since(start)
+					if recovery[m] == 0 && finished[m] <= 800*ms {
+						onTime++
+					}
+				}
+				return r
+			})
+			if err != nil || report != (relay.Report{Delivered: tc.total}) || len(transient) > 0 {
+				t.Fatalf("unexpected completion %+v, %v", report, err)
+			}
+			worst := time.Duration(0)
+			for m, jobs := range expected {
+				if len(jobs) != 0 {
+					t.Errorf("merchant %s still has %d jobs", m, len(jobs))
+				}
+				if recovery[m] != 0 {
+					worst = max(worst, finished[m]-recovery[m])
+				}
+			}
+			t.Logf("healthy by 800ms %d/%d, calls %d/%d, worst recovery %v, total %v", onTime, healthyJobs, calls, tc.total, worst, time.Since(start))
+			if onTime*100 < 95*healthyJobs || calls*100 > 120*tc.total || worst > time.Second {
+				t.Error("missed workload targets")
+			}
+		})
+	}
+}

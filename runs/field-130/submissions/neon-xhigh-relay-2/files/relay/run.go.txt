@@ -1,0 +1,449 @@
+package relay
+
+import (
+	"container/heap"
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+	maxBackoffDelay   = 240 * time.Millisecond
+	backoffSafetyPad  = 1 * time.Millisecond
+	degradedStarveAge = 50 * time.Millisecond
+	inputDrainLimit   = 64
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	queue               []Job
+	head                int
+	inFlight            bool
+	inReadyQueue        bool
+	inBackoff           bool
+	readySince          time.Time
+	backoffUntil        time.Time
+	consecutiveFailures int
+}
+
+func (m *merchantState) hasJobs() bool {
+	return m.head < len(m.queue)
+}
+
+func (m *merchantState) peekJob() Job {
+	return m.queue[m.head]
+}
+
+func (m *merchantState) popJob() {
+	m.queue[m.head] = Job{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+		return
+	}
+	if m.head >= 64 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type merchantDeque struct {
+	buf   []*merchantState
+	head  int
+	count int
+}
+
+func (d *merchantDeque) len() int {
+	return d.count
+}
+
+func (d *merchantDeque) grow() {
+	newCap := len(d.buf) * 2
+	if newCap == 0 {
+		newCap = 8
+	}
+	newBuf := make([]*merchantState, newCap)
+	for i := 0; i < d.count; i++ {
+		newBuf[i] = d.buf[(d.head+i)%len(d.buf)]
+	}
+	d.buf = newBuf
+	d.head = 0
+}
+
+func (d *merchantDeque) pushBack(m *merchantState) {
+	if d.count == len(d.buf) {
+		d.grow()
+	}
+	tail := (d.head + d.count) % len(d.buf)
+	d.buf[tail] = m
+	d.count++
+}
+
+func (d *merchantDeque) pushFront(m *merchantState) {
+	if d.count == len(d.buf) {
+		d.grow()
+	}
+	d.head = (d.head - 1 + len(d.buf)) % len(d.buf)
+	d.buf[d.head] = m
+	d.count++
+}
+
+func (d *merchantDeque) peekFront() *merchantState {
+	return d.buf[d.head]
+}
+
+func (d *merchantDeque) popFront() *merchantState {
+	m := d.buf[d.head]
+	d.buf[d.head] = nil
+	d.head = (d.head + 1) % len(d.buf)
+	d.count--
+	return m
+}
+
+type backoffHeap []*merchantState
+
+func (h backoffHeap) Len() int           { return len(h) }
+func (h backoffHeap) Less(i, j int) bool { return h[i].backoffUntil.Before(h[j].backoffUntil) }
+func (h backoffHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *backoffHeap) Push(x any) {
+	*h = append(*h, x.(*merchantState))
+}
+
+func (h *backoffHeap) Pop() any {
+	old := *h
+	n := len(old)
+	m := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return m
+}
+
+type postTask struct {
+	merchant *merchantState
+	job      Job
+}
+
+type postOutcome struct {
+	merchant   *merchantState
+	result     Result
+	returnedAt time.Time
+}
+
+type scheduler struct {
+	ctx  context.Context
+	in   <-chan Job
+	post Post
+
+	seen      map[jobKey]struct{}
+	merchants map[string]*merchantState
+
+	normalReady   merchantDeque
+	degradedReady merchantDeque
+	backoffs      backoffHeap
+
+	tasks   chan postTask
+	results chan postOutcome
+
+	workersStarted int
+	wg             sync.WaitGroup
+
+	inFlight    int
+	pendingJobs int
+	report      Report
+}
+
+func newScheduler(ctx context.Context, input <-chan Job, post Post) *scheduler {
+	return &scheduler{
+		ctx:       ctx,
+		in:        input,
+		post:      post,
+		seen:      make(map[jobKey]struct{}),
+		merchants: make(map[string]*merchantState),
+		tasks:     make(chan postTask, maxGlobalInFlight),
+		results:   make(chan postOutcome, maxGlobalInFlight),
+	}
+}
+
+// Run delivers jobs concurrently across merchants while preserving per-merchant
+// FIFO order, per-merchant and global concurrency caps, deduplication, and
+// isolated retry backoff.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	return newScheduler(ctx, input, post).run()
+}
+
+func (s *scheduler) run() (Report, error) {
+	defer s.shutdownWorkers()
+
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return Report{}, err
+		}
+
+		s.drainResults()
+		if err := s.ctx.Err(); err != nil {
+			return Report{}, err
+		}
+
+		s.drainInputNonBlocking()
+		if err := s.ctx.Err(); err != nil {
+			return Report{}, err
+		}
+
+		now := time.Now()
+		s.wakeExpiredBackoffs(now)
+		s.dispatchReady(now)
+
+		if s.in == nil && s.pendingJobs == 0 && s.inFlight == 0 {
+			if err := s.ctx.Err(); err != nil {
+				return Report{}, err
+			}
+			return s.report, nil
+		}
+
+		if err := s.ctx.Err(); err != nil {
+			return Report{}, err
+		}
+
+		var timerC <-chan time.Time
+		if len(s.backoffs) > 0 {
+			wait := time.Until(s.backoffs[0].backoffUntil)
+			if wait <= 0 {
+				continue
+			}
+			timer.Reset(wait)
+			timerC = timer.C
+		}
+
+		select {
+		case <-s.ctx.Done():
+			return Report{}, s.ctx.Err()
+		case outcome := <-s.results:
+			s.handleOutcome(outcome)
+		case job, ok := <-s.in:
+			if !ok {
+				s.in = nil
+			} else if s.ctx.Err() == nil {
+				s.enqueueJob(job, time.Now())
+			}
+		case <-timerC:
+		}
+
+		if timerC != nil {
+			timer.Stop()
+		}
+	}
+}
+
+func (s *scheduler) shutdownWorkers() {
+	close(s.tasks)
+	s.wg.Wait()
+}
+
+func (s *scheduler) startWorker() {
+	s.workersStarted++
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			if s.ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-s.ctx.Done():
+				return
+			case task, ok := <-s.tasks:
+				if !ok || s.ctx.Err() != nil {
+					return
+				}
+				res := s.post(s.ctx, task.job)
+				returnedAt := time.Now()
+				select {
+				case s.results <- postOutcome{
+					merchant:   task.merchant,
+					result:     res,
+					returnedAt: returnedAt,
+				}:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *scheduler) drainResults() {
+	for {
+		select {
+		case outcome := <-s.results:
+			s.handleOutcome(outcome)
+		default:
+			return
+		}
+	}
+}
+
+func (s *scheduler) drainInputNonBlocking() {
+	if s.in == nil {
+		return
+	}
+	for i := 0; i < inputDrainLimit; i++ {
+		if s.ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case job, ok := <-s.in:
+			if !ok {
+				s.in = nil
+				return
+			}
+			s.enqueueJob(job, time.Now())
+		default:
+			return
+		}
+	}
+}
+
+func (s *scheduler) enqueueJob(job Job, now time.Time) {
+	key := jobKey{merchant: job.Merchant, id: job.ID}
+	if _, exists := s.seen[key]; exists {
+		return
+	}
+	s.seen[key] = struct{}{}
+	s.pendingJobs++
+
+	m := s.merchants[job.Merchant]
+	if m == nil {
+		m = &merchantState{}
+		s.merchants[job.Merchant] = m
+	}
+	wasEmpty := !m.hasJobs()
+	m.queue = append(m.queue, job)
+	if wasEmpty {
+		s.enqueueReady(m, now, false)
+	}
+}
+
+func (s *scheduler) enqueueReady(m *merchantState, now time.Time, prioritizeFront bool) {
+	m.inReadyQueue = true
+	m.readySince = now
+	if m.consecutiveFailures >= 2 {
+		s.degradedReady.pushBack(m)
+		return
+	}
+	if prioritizeFront {
+		s.normalReady.pushFront(m)
+		return
+	}
+	s.normalReady.pushBack(m)
+}
+
+func (s *scheduler) wakeExpiredBackoffs(now time.Time) {
+	for len(s.backoffs) > 0 && !now.Before(s.backoffs[0].backoffUntil) {
+		m := heap.Pop(&s.backoffs).(*merchantState)
+		m.inBackoff = false
+		s.enqueueReady(m, now, m.consecutiveFailures == 1)
+	}
+}
+
+func (s *scheduler) pickNextMerchant(now time.Time) *merchantState {
+	if s.degradedReady.len() > 0 &&
+		(s.normalReady.len() == 0 || now.Sub(s.degradedReady.peekFront().readySince) >= degradedStarveAge) {
+		m := s.degradedReady.popFront()
+		m.inReadyQueue = false
+		return m
+	}
+	if s.normalReady.len() > 0 {
+		m := s.normalReady.popFront()
+		m.inReadyQueue = false
+		return m
+	}
+	return nil
+}
+
+func (s *scheduler) dispatchReady(now time.Time) {
+	for s.inFlight < maxGlobalInFlight {
+		if s.ctx.Err() != nil {
+			return
+		}
+		m := s.pickNextMerchant(now)
+		if m == nil {
+			return
+		}
+		m.inFlight = true
+		s.inFlight++
+		if s.workersStarted < s.inFlight {
+			s.startWorker()
+		}
+		s.tasks <- postTask{
+			merchant: m,
+			job:      m.peekJob(),
+		}
+	}
+}
+
+func (s *scheduler) handleOutcome(outcome postOutcome) {
+	s.inFlight--
+	m := outcome.merchant
+	m.inFlight = false
+
+	if s.ctx.Err() != nil {
+		return
+	}
+
+	switch outcome.result.Status {
+	case 200, 204:
+		s.report.Delivered++
+		s.finishHeadJob(m)
+	case 422:
+		s.report.Rejected++
+		s.finishHeadJob(m)
+	default:
+		m.consecutiveFailures++
+		delay := backoffDelay(m.consecutiveFailures, outcome.result.RetryAfter)
+		m.backoffUntil = outcome.returnedAt.Add(delay)
+		m.inBackoff = true
+		heap.Push(&s.backoffs, m)
+	}
+}
+
+func (s *scheduler) finishHeadJob(m *merchantState) {
+	m.consecutiveFailures = 0
+	m.popJob()
+	s.pendingJobs--
+	if m.hasJobs() {
+		s.enqueueReady(m, time.Now(), false)
+	}
+}
+
+func backoffDelay(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	delay := minRetryDelay
+	for i := 1; i < consecutiveFailures && delay < maxBackoffDelay; i++ {
+		delay *= 2
+		if delay > maxBackoffDelay {
+			delay = maxBackoffDelay
+		}
+	}
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	return delay + backoffSafetyPad
+}

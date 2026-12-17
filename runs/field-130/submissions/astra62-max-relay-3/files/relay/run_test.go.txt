@@ -1,0 +1,267 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type runOutcome struct {
+	report relay.Report
+	err    error
+}
+
+func startRun(ctx context.Context, in <-chan relay.Job, post relay.Post) <-chan runOutcome {
+	done := make(chan runOutcome, 1)
+	go func() {
+		report, err := relay.Run(ctx, in, post)
+		done <- runOutcome{report, err}
+	}()
+	return done
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T, timeout time.Duration) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for relay after %v", timeout)
+		var zero T
+		return zero
+	}
+}
+
+func TestStreamingMerchantIsolationAndDeduplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	first := relay.Job{Merchant: "market:west", ID: "7", Body: "first\x00body"}
+	queued := relay.Job{Merchant: "market:west", ID: "8", Body: "rejected"}
+	other := relay.Job{Merchant: "market", ID: "west:7", Body: "different pair"}
+	sharedID := relay.Job{Merchant: "market", ID: "7", Body: "another merchant"}
+	in := make(chan relay.Job, 16)
+	calls := make(chan relay.Job, 16)
+	release := make(chan struct{})
+	post := func(ctx context.Context, job relay.Job) relay.Result {
+		calls <- job
+		switch job {
+		case first:
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return relay.Result{}
+			}
+		case queued:
+			return relay.Result{Status: 422}
+		case other:
+			return relay.Result{Status: 200}
+		}
+		return relay.Result{Status: 204}
+	}
+	expectCall := func(want relay.Job) {
+		t.Helper()
+		if got := receiveWithin(t, calls, 2*time.Second); got != want {
+			t.Fatalf("Post got %+v, want %+v", got, want)
+		}
+	}
+
+	done := startRun(ctx, in, post)
+	in <- first
+	expectCall(first)
+	for _, job := range []relay.Job{first, queued, queued, other, sharedID} {
+		in <- job
+	}
+	expectCall(other)
+	expectCall(sharedID)
+	in <- other
+	close(release)
+	expectCall(queued)
+	in <- first
+	in <- queued
+	close(in)
+	out := receiveWithin(t, done, 2*time.Second)
+	if out.err != nil || out.report != (relay.Report{Delivered: 3, Rejected: 1}) || len(calls) != 0 {
+		t.Fatalf("report %+v, error %v, extra calls %d", out.report, out.err, len(calls))
+	}
+
+	replay := make(chan relay.Job, 1)
+	replay <- first
+	close(replay)
+	report, err := relay.Run(ctx, replay, post)
+	if err != nil || report != (relay.Report{Delivered: 1}) {
+		t.Fatalf("independent Run got %+v, %v", report, err)
+	}
+	expectCall(first)
+}
+
+func TestRetryTimingAndOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := relay.Job{Merchant: "books", ID: "1", Body: "retry me"}
+	next := relay.Job{Merchant: "books", ID: "2", Body: "next"}
+	failures := []relay.Result{
+		{Status: 429, RetryAfter: 95 * time.Millisecond},
+		{Status: 503},
+		{Status: 503, RetryAfter: 130 * time.Millisecond},
+		{Status: 429, RetryAfter: 10 * time.Millisecond},
+		{Status: 503},
+		{Status: 429},
+	}
+	type attempt struct {
+		job        relay.Job
+		start, end time.Time
+	}
+	var mu sync.Mutex
+	var calls []attempt
+	in := make(chan relay.Job, 4)
+	in <- first
+	in <- next
+	report, err := relay.Run(ctx, in, func(_ context.Context, job relay.Job) relay.Result {
+		start := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		i := len(calls)
+		if i == 0 {
+			time.Sleep(30 * time.Millisecond)
+		}
+		if i == 1 {
+			// Duplicates arrive after the first temporary failure.
+			in <- first
+			in <- next
+			close(in)
+		}
+		result := relay.Result{Status: 200}
+		if job == next {
+			result.Status = 422
+		} else if i < len(failures) {
+			result = failures[i]
+		}
+		calls = append(calls, attempt{job, start, time.Now()})
+		return result
+	})
+	if err != nil || report != (relay.Report{Delivered: 1, Rejected: 1}) || len(calls) != len(failures)+2 {
+		t.Fatalf("report %+v, error %v, calls %+v", report, err, calls)
+	}
+	for i, failure := range failures {
+		gap := calls[i+1].start.Sub(calls[i].end)
+		minimum := max(40*time.Millisecond, failure.RetryAfter)
+		if calls[i].job != first || gap < minimum {
+			t.Fatalf("attempt %d sent %+v, retry gap %v, minimum %v", i+1, calls[i].job, gap, minimum)
+		}
+	}
+	if calls[len(failures)].job != first || calls[len(failures)+1].job != next {
+		t.Fatalf("unexpected terminal calls %+v", calls[len(failures):])
+	}
+}
+
+func TestPostConcurrencyAndMerchantOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	const merchants, perMerchant = 12, 4
+	in := make(chan relay.Job, merchants*perMerchant)
+	for seq := range perMerchant {
+		for m := range merchants {
+			in <- relay.Job{Merchant: strconv.Itoa(m), ID: strconv.Itoa(seq)}
+		}
+	}
+	close(in)
+	var mu sync.Mutex
+	active := 0
+	busy := make(map[string]bool)
+	completed := make(map[string]int)
+	report, err := relay.Run(ctx, in, func(_ context.Context, job relay.Job) relay.Result {
+		mu.Lock()
+		active++
+		if active > 4 || busy[job.Merchant] || job.ID != strconv.Itoa(completed[job.Merchant]) {
+			t.Errorf("Post %+v, active %d, merchant busy %v, completed %d",
+				job, active, busy[job.Merchant], completed[job.Merchant])
+		}
+		busy[job.Merchant] = true
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		active--
+		busy[job.Merchant] = false
+		completed[job.Merchant]++
+		mu.Unlock()
+		return relay.Result{Status: 200}
+	})
+	if err != nil || report != (relay.Report{Delivered: merchants * perMerchant}) {
+		t.Fatalf("report %+v, error %v", report, err)
+	}
+}
+
+func TestCancelDuringBackoffAndActivePost(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	in := make(chan relay.Job, 8)
+	calls := make(chan relay.Job, 16)
+	held := relay.Job{Merchant: "healthy", ID: "hold"}
+	var exited atomic.Bool
+	done := startRun(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+		calls <- job
+		if job == held {
+			<-ctx.Done()
+			time.Sleep(15 * time.Millisecond)
+			exited.Store(true)
+			return relay.Result{}
+		}
+		return relay.Result{Status: 503, RetryAfter: 350 * time.Millisecond}
+	})
+	for i := range 4 {
+		in <- relay.Job{Merchant: strconv.Itoa(i), ID: "retry"}
+	}
+	seen := make(map[string]bool)
+	for range 4 {
+		job := receiveWithin(t, calls, time.Second)
+		if seen[job.Merchant] {
+			t.Fatalf("merchant %q retried before all four had started", job.Merchant)
+		}
+		seen[job.Merchant] = true
+	}
+	in <- held
+	if got := receiveWithin(t, calls, 250*time.Millisecond); got != held {
+		t.Fatalf("expected %+v during backoff, got %+v", held, got)
+	}
+	in <- relay.Job{Merchant: held.Merchant, ID: "later"}
+	close(in)
+	cancel()
+	out := receiveWithin(t, done, 300*time.Millisecond)
+	if !errors.Is(out.err, context.Canceled) || !exited.Load() || len(calls) != 0 {
+		t.Fatalf("error %v, Post exited %v, extra calls %d", out.err, exited.Load(), len(calls))
+	}
+}
+
+func TestAlreadyCanceledRunLeavesInputBuffered(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	in := make(chan relay.Job, 1)
+	in <- relay.Job{Merchant: "shop", ID: "waiting"}
+	_, err := relay.Run(ctx, in, func(context.Context, relay.Job) relay.Result {
+		t.Error("Post called after cancellation")
+		return relay.Result{}
+	})
+	if !errors.Is(err, context.Canceled) || len(in) != 1 {
+		t.Fatalf("error %v, buffered jobs %d", err, len(in))
+	}
+}
+
+func TestIdleRunReturnsOnDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancel()
+	in := make(chan relay.Job)
+	done := startRun(ctx, in, func(context.Context, relay.Job) relay.Result {
+		t.Error("Post called with empty input")
+		return relay.Result{}
+	})
+	out := receiveWithin(t, done, 340*time.Millisecond)
+	if !errors.Is(out.err, context.DeadlineExceeded) {
+		t.Fatalf("idle Run returned %v", out.err)
+	}
+}

@@ -1,0 +1,277 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxInFlight      = 4
+	minRetryBackoff  = 40 * time.Millisecond
+	maxAdaptiveDelay = 240 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	queue               []Job
+	inFlight            bool
+	consecutiveFailures int
+	nextReady           time.Time
+	seq                 uint64
+}
+
+type postCompletion struct {
+	merchant   string
+	result     Result
+	returnedAt time.Time
+}
+
+// Run delivers notifications per merchant in first-seen order with up to four
+// concurrent Post calls globally and at most one in-flight call per merchant.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var report Report
+	seen := make(map[jobKey]struct{})
+	merchants := make(map[string]*merchantState)
+	doneCh := make(chan postCompletion, maxInFlight)
+
+	var wg sync.WaitGroup
+	inFlightTotal := 0
+	var seqCounter uint64
+	inputClosed := input == nil
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	var timerDeadline time.Time
+
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		timerCh = nil
+		timerDeadline = time.Time{}
+	}
+	defer stopTimer()
+
+	setTimer := func(deadline, now time.Time) {
+		if timerCh != nil && timerDeadline.Equal(deadline) {
+			return
+		}
+		delay := deadline.Sub(now)
+		if delay < 0 {
+			delay = 0
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Stop()
+			// Go 1.23+ Reset drains stale timer ticks automatically.
+			timer.Reset(delay)
+		}
+		timerCh = timer.C
+		timerDeadline = deadline
+	}
+
+	pendingJobs := 0
+
+	pickNext := func(now time.Time) (string, *merchantState, time.Time) {
+		var bestName string
+		var bestState *merchantState
+		var earliestWait time.Time
+
+		for name, st := range merchants {
+			if st.inFlight || len(st.queue) == 0 {
+				continue
+			}
+			if !st.nextReady.IsZero() && now.Before(st.nextReady) {
+				if earliestWait.IsZero() || st.nextReady.Before(earliestWait) {
+					earliestWait = st.nextReady
+				}
+				continue
+			}
+			if bestState == nil ||
+				st.consecutiveFailures < bestState.consecutiveFailures ||
+				(st.consecutiveFailures == bestState.consecutiveFailures && st.seq < bestState.seq) {
+				bestName = name
+				bestState = st
+			}
+		}
+		return bestName, bestState, earliestWait
+	}
+
+	schedule := func() {
+		now := time.Now()
+		for inFlightTotal < maxInFlight {
+			name, st, _ := pickNext(now)
+			if st == nil {
+				break
+			}
+			st.inFlight = true
+			inFlightTotal++
+			job := st.queue[0]
+
+			wg.Add(1)
+			go func(merchant string, j Job) {
+				defer wg.Done()
+				res := post(runCtx, j)
+				doneCh <- postCompletion{
+					merchant:   merchant,
+					result:     res,
+					returnedAt: time.Now(),
+				}
+			}(name, job)
+		}
+
+		if inFlightTotal >= maxInFlight {
+			stopTimer()
+			return
+		}
+		_, _, earliestWait := pickNext(now)
+		if !earliestWait.IsZero() {
+			setTimer(earliestWait, now)
+		} else {
+			stopTimer()
+		}
+	}
+
+	enqueue := func(job Job) {
+		key := jobKey{merchant: job.Merchant, id: job.ID}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+
+		st := merchants[job.Merchant]
+		if st == nil {
+			st = &merchantState{}
+			merchants[job.Merchant] = st
+		}
+		if len(st.queue) == 0 && !st.inFlight {
+			seqCounter++
+			st.seq = seqCounter
+		}
+		st.queue = append(st.queue, job)
+		pendingJobs++
+	}
+
+	drainReadyInput := func() {
+		for !inputClosed {
+			select {
+			case job, ok := <-input:
+				if !ok {
+					inputClosed = true
+					input = nil
+					return
+				}
+				enqueue(job)
+			default:
+				return
+			}
+		}
+	}
+
+	for {
+		// Prioritize cancellation check before doing further work.
+		select {
+		case <-ctx.Done():
+			cancel()
+			wg.Wait()
+			return report, ctx.Err()
+		default:
+		}
+
+		drainReadyInput()
+		schedule()
+
+		if inputClosed && pendingJobs == 0 && inFlightTotal == 0 {
+			wg.Wait()
+			return report, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			cancel()
+			wg.Wait()
+			return report, ctx.Err()
+
+		case job, ok := <-input:
+			if !ok {
+				inputClosed = true
+				input = nil
+			} else {
+				enqueue(job)
+			}
+
+		case comp := <-doneCh:
+			inFlightTotal--
+			if ctx.Err() != nil {
+				cancel()
+				wg.Wait()
+				return report, ctx.Err()
+			}
+
+			st := merchants[comp.merchant]
+			st.inFlight = false
+
+			switch comp.result.Status {
+			case 200, 204:
+				report.Delivered++
+				st.queue[0] = Job{}
+				st.queue = st.queue[1:]
+				pendingJobs--
+				st.consecutiveFailures = 0
+				st.nextReady = time.Time{}
+				if len(st.queue) > 0 {
+					seqCounter++
+					st.seq = seqCounter
+				} else {
+					st.queue = nil
+				}
+
+			case 422:
+				report.Rejected++
+				st.queue[0] = Job{}
+				st.queue = st.queue[1:]
+				pendingJobs--
+				st.consecutiveFailures = 0
+				st.nextReady = time.Time{}
+				if len(st.queue) > 0 {
+					seqCounter++
+					st.seq = seqCounter
+				} else {
+					st.queue = nil
+				}
+
+			default:
+				// 429 or 503: keep head of queue and wait before retrying.
+				st.consecutiveFailures++
+				wait := max(comp.result.RetryAfter, minRetryBackoff)
+				// Adaptive probing backoff for sustained failures keeps healthy
+				// worker slots available and bounds excess retry overhead.
+				if st.consecutiveFailures >= 2 {
+					adaptive := time.Duration(st.consecutiveFailures) * minRetryBackoff
+					if adaptive > maxAdaptiveDelay {
+						adaptive = maxAdaptiveDelay
+					}
+					if adaptive > wait {
+						wait = adaptive
+					}
+				}
+				st.nextReady = comp.returnedAt.Add(wait)
+				seqCounter++
+				st.seq = seqCounter
+			}
+
+		case <-timerCh:
+			timerCh = nil
+			timerDeadline = time.Time{}
+		}
+	}
+}

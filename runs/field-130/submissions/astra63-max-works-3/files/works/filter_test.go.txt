@@ -1,0 +1,220 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func requestWorks(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := requestWorks(h, viewer, query)
+	var body map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != want {
+		t.Fatalf("%s: want 400 %s, got %d %s", query, want, rec.Code, rec.Body)
+	}
+}
+
+type listResponse struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func checkPage(t *testing.T, h http.Handler, viewer, query string, counts map[string]int, ids ...string) listResponse {
+	t.Helper()
+	rec := requestWorks(h, viewer, query)
+	var page listResponse
+	var fields map[string]json.RawMessage
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" ||
+		json.Unmarshal(rec.Body.Bytes(), &page) != nil || json.Unmarshal(rec.Body.Bytes(), &fields) != nil {
+		t.Fatalf("%s: invalid response %d %s", query, rec.Code, rec.Body)
+	}
+	if fields["next"] == nil || (fields["facets"] != nil) != (counts != nil) || !maps.Equal(page.Facets, counts) {
+		t.Fatalf("%s: want facets %v, got %s", query, counts, rec.Body)
+	}
+	if page.Items == nil || len(page.Items) != len(ids) {
+		t.Fatalf("%s: want IDs %v, got %s", query, ids, rec.Body)
+	}
+	for i, id := range ids {
+		if page.Items[i].ID != id {
+			t.Fatalf("%s: want IDs %v, got %s", query, ids, rec.Body)
+		}
+	}
+	return page
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, want string }{
+		{"limit=0&kind=&facets=x&after=bad", "bad_creator"},
+		{"creator=a&limit=0&kind=&facets=x&after=bad", "bad_limit"},
+		{"creator=a&kind&facets=x&after=bad", "bad_kind"},
+		{"creator=a&kind=photo&kind=video,", "bad_kind"},
+		{"creator=a&kind=,video", "bad_kind"},
+		{"creator=a&kind=photo,,mix", "bad_kind"},
+		{"creator=a&kind=photo,%E3%80%80,mix", "bad_kind"},
+		{"creator=a&kind=Photo", "bad_kind"},
+		{"creator=a&kind=video,album", "bad_kind"},
+		{"creator=a&kind=unknown", "bad_kind"},
+		{"creator=a&kind=story&facets=&after=bad", "bad_facets"},
+		{"creator=a&facets=1&facets=1", "bad_facets"},
+		{"creator=a&facets=0&facets=1", "bad_facets"},
+		{"creator=a&facets=+1", "bad_facets"},
+		{"creator=a&facets=01", "bad_facets"},
+		{"creator=a&kind=mix&facets=0&after=bad", "bad_cursor"},
+	} {
+		checkError(t, h, "", tc.query, tc.want)
+	}
+}
+
+func TestDisplayKindsAndCache(t *testing.T) {
+	db := archive.New()
+	for _, w := range []archive.Work{
+		{ID: "a", Source: "import", ImportType: 20, Kind: "album"},
+		{ID: "b", Kind: " IMAGE "},
+		{ID: "c", AlbumSize: 1, FootageMS: 2},
+		{ID: "d", Kind: "text"},
+		{ID: "e", Source: "import", ImportType: 99, Kind: "video"},
+		{ID: "f", FootageMS: 3},
+		{ID: "g", Kind: "photo", Deleted: true},
+	} {
+		w.Creator, w.State, w.Scope = "cat", "published", "all"
+		db.Put(w)
+	}
+	db.Put(archive.Work{Creator: "cat", ID: "h", Kind: "remix", State: "draft"})
+	db.Put(archive.Work{Creator: "dog", ID: "a", Kind: "video", State: "published", Scope: "all"})
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 2, "story": 1, "mix": 1, "other": 1}
+	checkPage(t, h, "", "creator=cat&kind=+photo,%E3%80%80video%09&kind=photo&facets=1", counts, "a", "b", "f")
+	checkPage(t, h, "", "creator=cat&kind=video,photo&facets=0", nil, "a", "b", "f")
+	checkPage(t, h, "", "creator=cat&kind=story,mix,other&facets=1", counts, "c", "d", "e")
+	checkPage(t, h, "", "creator=cat&kind=video", nil, "a", "f")
+	checkPage(t, h, "", "creator=cat&facets=1", counts, "a", "b", "c", "d", "e", "f")
+	owner := maps.Clone(counts)
+	owner["mix"]++
+	checkPage(t, h, "cat", "creator=cat&kind=mix&facets=1", owner, "c", "h")
+	zero := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0}
+	checkPage(t, h, "", "creator=empty&kind=video&facets=1", zero)
+}
+
+func TestExplicitAllKindsAndLegacyCursor(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"b", "a:1"} {
+		db.Put(archive.Work{Creator: "cat", ID: id, Created: 7, State: "published", Scope: "all", Kind: "photo"})
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+	const first = "creator=cat&limit=1&facets=1"
+	const all = "&kind=photo,video,story,mix,other"
+	legacy := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"cat","u":"","r":2,"k":{"Created":7,"ID":"a:1"}}`))
+	if pg := checkPage(t, h, "", first, counts, "a:1"); pg.Next != legacy {
+		t.Fatalf("changed v1 cursor %q", pg.Next)
+	}
+	checkPage(t, h, "", first+"&after="+legacy, counts, "b")
+	checkError(t, h, "", first+all+"&after="+legacy, "bad_cursor")
+	filtered := checkPage(t, h, "", first+all, counts, "a:1")
+	after := "&after=" + url.QueryEscape(filtered.Next)
+	checkError(t, h, "", first+after, "bad_cursor")
+	checkError(t, h, "", first+"&kind=photo"+after, "bad_cursor")
+	checkError(t, h, "cat", first+all+after, "bad_cursor")
+	checkError(t, h, "", "creator=dog"+all+after, "bad_cursor")
+	checkPage(t, works.New(db), "", "creator=cat"+all+after, nil, "b")
+}
+
+func TestSparseFilteredPages(t *testing.T) {
+	db := archive.New()
+	const total = 300
+	for i := range total {
+		w := archive.Work{Creator: "cat", ID: strconv.Itoa(i), Created: int64(i), Kind: "text", State: "published", Scope: "all"}
+		switch i {
+		case 270:
+			w.Source, w.ImportType = "import", 20
+		case 140, 17:
+			w.Kind = "album"
+		case 1:
+			w.Kind, w.Scope = "video", "self"
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": total - 4, "mix": 0, "other": 0}
+	first := checkPage(t, h, "", "creator=cat&kind=photo,video&limit=1", nil, "270")
+	query := "creator=cat&kind=video&kind=+photo,photo&after=" + url.QueryEscape(first.Next)
+	middle := checkPage(t, works.New(db), "", query+"&facets=1&limit=1", counts, "140")
+	last := checkPage(t, h, "", "creator=cat&kind=photo,video&limit=1&after="+url.QueryEscape(middle.Next), nil, "17")
+	if last.Next != "" {
+		t.Fatal("cursor issued for hidden or non-matching tail")
+	}
+	for i := range 32 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			q, want := query+"&limit=2", counts
+			if i%2 == 0 {
+				q += "&facets=1"
+			} else {
+				want = nil
+			}
+			if tail := checkPage(t, h, "", q, want, "140", "17"); tail.Next != "" {
+				t.Fatal("unexpected next page")
+			}
+		})
+	}
+}
+
+func TestFacetsFollowSnapshotAndRevocations(t *testing.T) {
+	db := archive.New()
+	row := func(id, kind string) archive.Work {
+		return archive.Work{Creator: "cat", ID: id, Title: "old", Created: -1, State: "published", Scope: "all", Kind: kind}
+	}
+	a, b, c, d, e := row("a", "photo"), row("b", "photo"), row("c", "video"), row("d", "photo"), row("e", "mix")
+	d.Scope = "self"
+	for _, w := range []archive.Work{a, b, c, d, e} {
+		db.Put(w)
+	}
+	h := works.New(db)
+	const query = "creator=cat&kind=photo,video&facets=1"
+	before := map[string]int{"photo": 2, "video": 1, "story": 0, "mix": 1, "other": 0}
+	first := checkPage(t, h, "", query+"&limit=1", before, "a")
+	tail := query + "&after=" + url.QueryEscape(first.Next)
+	checkPage(t, h, "", tail, before, "b", "c")
+
+	a.Scope = "self"
+	b.Kind, b.Title = "story", "new"
+	c.Deleted = true
+	d.Scope = "all"
+	e.Kind = "photo"
+	for _, w := range []archive.Work{a, b, c, d, e, row("f", "video")} {
+		db.Put(w)
+	}
+	remaining := map[string]int{"photo": 1, "video": 0, "story": 0, "mix": 1, "other": 0}
+	pg := checkPage(t, h, "", tail, remaining, "b")
+	if pg.Items[0].Kind != "photo" || pg.Items[0].Title != "old" || pg.Next != "" {
+		t.Fatalf("changed snapshot: %+v", pg)
+	}
+	fresh := map[string]int{"photo": 2, "video": 1, "story": 1, "mix": 0, "other": 0}
+	checkPage(t, h, "", query, fresh, "d", "e", "f")
+	b.Deleted = true
+	db.Put(b)
+	remaining["photo"] = 0
+	if pg := checkPage(t, h, "", tail, remaining); pg.Next != "" {
+		t.Fatal("empty page has a cursor")
+	}
+}

@@ -1,0 +1,378 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+	maxBackoffDelay   = 240 * time.Millisecond
+	starvePromoteWait = 60 * time.Millisecond
+	maxInputDrain     = 256
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	order               int
+	queue               []Job
+	head                int
+	inFlight            bool
+	activeIdx           int
+	consecutiveFailures int
+	readyAt             time.Time
+	readySince          time.Time
+}
+
+func (m *merchantState) pending() int {
+	return len(m.queue) - m.head
+}
+
+func (m *merchantState) front() Job {
+	return m.queue[m.head]
+}
+
+func (m *merchantState) pop() {
+	m.queue[m.head] = Job{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+		return
+	}
+	if m.head >= 64 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type postOutcome struct {
+	merchant   *merchantState
+	res        Result
+	returnedAt time.Time
+}
+
+func retryDelay(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	delay := minRetryDelay
+	for i := 1; i < consecutiveFailures && delay < maxBackoffDelay; i++ {
+		delay *= 2
+	}
+	if delay > maxBackoffDelay {
+		delay = maxBackoffDelay
+	}
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	return delay
+}
+
+func isHighPriority(m *merchantState, now time.Time) bool {
+	if m.consecutiveFailures <= 1 {
+		return true
+	}
+	return now.Sub(m.readySince) >= starvePromoteWait
+}
+
+func betterCandidate(a, b *merchantState, now time.Time) bool {
+	aHigh := isHighPriority(a, now)
+	bHigh := isHighPriority(b, now)
+	if aHigh != bHigh {
+		return aHigh
+	}
+	aLen := a.pending()
+	bLen := b.pending()
+	if aLen != bLen {
+		return aLen > bLen
+	}
+	if !a.readySince.Equal(b.readySince) {
+		return a.readySince.Before(b.readySince)
+	}
+	return a.order < b.order
+}
+
+// Run delivers notifications concurrently across merchants with at most one
+// in-flight Post per merchant and four globally, preserving per-merchant FIFO
+// order and isolating backing-off merchants from healthy ones.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
+	seen := make(map[jobKey]struct{})
+	merchants := make(map[string]*merchantState)
+	var active []*merchantState
+	nextOrder := 0
+
+	// Buffered to maxGlobalInFlight so workers can always report completion
+	// without blocking, even after Run stops draining results on cancellation.
+	results := make(chan postOutcome, maxGlobalInFlight)
+	inFlight := 0
+	inputClosed := false
+
+	var (
+		wg            sync.WaitGroup
+		timer         *time.Timer
+		timerCh       <-chan time.Time
+		timerDeadline time.Time
+	)
+
+	stopTimer := func() {
+		if timer != nil && timerCh != nil {
+			timer.Stop()
+			timerCh = nil
+			timerDeadline = time.Time{}
+		}
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	addActive := func(m *merchantState) {
+		if m.activeIdx >= 0 {
+			return
+		}
+		m.activeIdx = len(active)
+		active = append(active, m)
+	}
+
+	removeActive := func(m *merchantState) {
+		idx := m.activeIdx
+		if idx < 0 {
+			return
+		}
+		last := len(active) - 1
+		if idx != last {
+			moved := active[last]
+			active[idx] = moved
+			moved.activeIdx = idx
+		}
+		active[last] = nil
+		active = active[:last]
+		m.activeIdx = -1
+	}
+
+	enqueue := func(job Job, now time.Time) {
+		key := jobKey{merchant: job.Merchant, id: job.ID}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+
+		m := merchants[job.Merchant]
+		if m == nil {
+			m = &merchantState{
+				order:     nextOrder,
+				activeIdx: -1,
+			}
+			nextOrder++
+			merchants[job.Merchant] = m
+		}
+		wasEmpty := m.pending() == 0
+		m.queue = append(m.queue, job)
+		if wasEmpty {
+			m.readySince = now
+			addActive(m)
+		}
+	}
+
+	handleOutcome := func(out postOutcome) {
+		inFlight--
+		m := out.merchant
+		m.inFlight = false
+
+		switch out.res.Status {
+		case 200, 204:
+			report.Delivered++
+			m.pop()
+			m.consecutiveFailures = 0
+			m.readyAt = time.Time{}
+			if m.pending() == 0 {
+				removeActive(m)
+			} else {
+				m.readySince = out.returnedAt
+			}
+		case 422:
+			report.Rejected++
+			m.pop()
+			m.consecutiveFailures = 0
+			m.readyAt = time.Time{}
+			if m.pending() == 0 {
+				removeActive(m)
+			} else {
+				m.readySince = out.returnedAt
+			}
+		default:
+			m.consecutiveFailures++
+			delay := retryDelay(m.consecutiveFailures, out.res.RetryAfter)
+			m.readyAt = out.returnedAt.Add(delay)
+			m.readySince = m.readyAt
+		}
+	}
+
+	drainResults := func() {
+		for {
+			select {
+			case out := <-results:
+				handleOutcome(out)
+			default:
+				return
+			}
+		}
+	}
+
+	drainInput := func(now time.Time) bool {
+		if input == nil {
+			return false
+		}
+		drained := false
+		for i := 0; i < maxInputDrain; i++ {
+			if ctx.Err() != nil {
+				return drained
+			}
+			select {
+			case job, ok := <-input:
+				if !ok {
+					input = nil
+					inputClosed = true
+					return drained
+				}
+				enqueue(job, now)
+				drained = true
+			default:
+				return drained
+			}
+		}
+		return drained
+	}
+
+	dispatch := func(now time.Time) {
+		for inFlight < maxGlobalInFlight {
+			if ctx.Err() != nil {
+				return
+			}
+			var best *merchantState
+			for _, m := range active {
+				if m.inFlight || m.pending() == 0 {
+					continue
+				}
+				if !m.readyAt.IsZero() && now.Before(m.readyAt) {
+					continue
+				}
+				if best == nil || betterCandidate(m, best, now) {
+					best = m
+				}
+			}
+			if best == nil {
+				return
+			}
+			best.inFlight = true
+			inFlight++
+			job := best.front()
+			wg.Add(1)
+			go func(m *merchantState, j Job) {
+				defer wg.Done()
+				if ctx.Err() != nil {
+					return
+				}
+				res := post(ctx, j)
+				returnedAt := time.Now()
+				results <- postOutcome{
+					merchant:   m,
+					res:        res,
+					returnedAt: returnedAt,
+				}
+			}(best, job)
+		}
+	}
+
+	armTimer := func(now time.Time) {
+		if inFlight >= maxGlobalInFlight {
+			stopTimer()
+			return
+		}
+		var earliest time.Time
+		for _, m := range active {
+			if m.inFlight || m.readyAt.IsZero() {
+				continue
+			}
+			if !now.Before(m.readyAt) {
+				earliest = now
+				break
+			}
+			if earliest.IsZero() || m.readyAt.Before(earliest) {
+				earliest = m.readyAt
+			}
+		}
+		if earliest.IsZero() {
+			stopTimer()
+			return
+		}
+		if timerCh != nil && earliest.Equal(timerDeadline) {
+			return
+		}
+		d := earliest.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			timer.Reset(d)
+		}
+		timerCh = timer.C
+		timerDeadline = earliest
+	}
+
+	cancelAndWait := func() (Report, error) {
+		stopTimer()
+		wg.Wait()
+		return report, ctx.Err()
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return cancelAndWait()
+		}
+		drainResults()
+		now := time.Now()
+		if drainInput(now) {
+			now = time.Now()
+		}
+		if ctx.Err() != nil {
+			return cancelAndWait()
+		}
+		dispatch(now)
+		if inputClosed && inFlight == 0 && len(active) == 0 {
+			return report, nil
+		}
+		armTimer(now)
+
+		select {
+		case <-ctx.Done():
+			return cancelAndWait()
+		case out := <-results:
+			handleOutcome(out)
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				inputClosed = true
+			} else {
+				enqueue(job, time.Now())
+			}
+		case <-timerCh:
+			timerCh = nil
+			timerDeadline = time.Time{}
+		}
+	}
+}

@@ -1,0 +1,135 @@
+package relay_test
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type burst struct {
+	name         string
+	counts       []int
+	recovery     map[string]time.Duration
+	temporary    map[string]relay.Result
+	normalDelay  time.Duration
+	failureDelay time.Duration
+	timeout      time.Duration
+}
+
+func TestBurstDelivery(t *testing.T) {
+	const ms = time.Millisecond
+	for _, b := range []burst{
+		{
+			name: "healthy", counts: []int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
+			normalDelay: 8 * ms, timeout: 5500 * ms,
+		},
+		{
+			name: "one recovering", counts: []int{42, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 8},
+			recovery:    map[string]time.Duration{"0": 1200 * ms},
+			normalDelay: 8 * ms, failureDelay: 47 * ms, timeout: 5800 * ms,
+		},
+		{
+			name: "two recovering", counts: []int{35, 29, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9},
+			recovery:    map[string]time.Duration{"0": 1150 * ms, "1": 1600 * ms},
+			normalDelay: 9 * ms, failureDelay: 38 * ms, timeout: 6200 * ms,
+			temporary: map[string]relay.Result{
+				"2": {Status: 429, RetryAfter: 80 * ms},
+				"3": {Status: 429, RetryAfter: 220 * ms},
+				"4": {Status: 429, RetryAfter: 150 * ms},
+				"5": {Status: 503, RetryAfter: 120 * ms},
+			},
+		},
+	} {
+		t.Run(b.name, b.check)
+	}
+}
+
+func (b burst) check(t *testing.T) {
+	var late []relay.Job
+	input := make(chan relay.Job, 200)
+	total := 0
+	for m, count := range b.counts {
+		total += count
+		for i := range count {
+			job := relay.Job{Merchant: strconv.Itoa(m), ID: strconv.Itoa(i), Body: fmt.Sprintf("%d/%d", m, i)}
+			if b.recovery[job.Merchant] == 0 && i == count-1 {
+				late = append(late, job)
+				continue
+			}
+			input <- job
+			if i == 0 {
+				late = append(late, job)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	var mu sync.Mutex
+	next := make(map[string]int)
+	last := make(map[string]time.Duration)
+	calls, healthyEarly := 0, 0
+	start := time.Now()
+	time.AfterFunc(185*time.Millisecond, func() {
+		for _, job := range late {
+			input <- job
+		}
+		close(input)
+	})
+	report, err := relay.Run(ctx, input, func(ctx context.Context, job relay.Job) relay.Result {
+		failing := time.Since(start) < b.recovery[job.Merchant]
+		delay := b.normalDelay
+		if failing {
+			delay = b.failureDelay
+		}
+		select {
+		case <-ctx.Done():
+			return relay.Result{}
+		case <-time.After(delay):
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if job.ID != strconv.Itoa(next[job.Merchant]) || job.Body != job.Merchant+"/"+job.ID {
+			t.Errorf("unexpected delivery %+v, want ID %d", job, next[job.Merchant])
+		}
+		if failing {
+			return relay.Result{Status: 503}
+		}
+		if result, ok := b.temporary[job.Merchant]; ok {
+			delete(b.temporary, job.Merchant)
+			return result
+		}
+		next[job.Merchant]++
+		last[job.Merchant] = time.Since(start)
+		if b.recovery[job.Merchant] == 0 && last[job.Merchant] <= 800*time.Millisecond {
+			healthyEarly++
+		}
+		return relay.Result{Status: 200}
+	})
+	if err != nil || report != (relay.Report{Delivered: total}) {
+		t.Fatalf("Run returned %+v, %v", report, err)
+	}
+	healthy := 0
+	for m, count := range b.counts {
+		merchant := strconv.Itoa(m)
+		if n := next[merchant]; n != count {
+			t.Errorf("merchant %d applied %d of %d jobs", m, n, count)
+		}
+		if recoveredAt, ok := b.recovery[merchant]; ok {
+			t.Logf("merchant %d drained %v after recovery", m, last[merchant]-recoveredAt)
+		} else {
+			healthy += count
+		}
+	}
+	if calls*100 > total*120 {
+		t.Errorf("%d posts for %d unique jobs exceeds the retry budget", calls, total)
+	}
+	t.Logf("healthy within 800ms: %d/%d, posts: %d/%d", healthyEarly, healthy, calls, total)
+}

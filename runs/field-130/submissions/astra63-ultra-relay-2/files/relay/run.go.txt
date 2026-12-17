@@ -1,0 +1,106 @@
+package relay
+
+import (
+	"context"
+	"time"
+)
+
+// Run delivers each merchant's jobs in order and drains them after input closes.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+
+	// Only this loop owns the queues and report. Each nonempty queue has
+	// exactly one worker, which keeps its head job through all retries.
+	seen := make(map[key]bool)
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+	start := func(job Job) {
+		go func() {
+			status := deliver(ctx, post, job, slots)
+			done <- completion{job.Merchant, status}
+		}()
+	}
+
+	var report Report
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			continue
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				break
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			q := append(queues[job.Merchant], job)
+			queues[job.Merchant] = q
+			if len(q) == 1 {
+				start(job)
+			}
+		case result := <-done:
+			switch result.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+
+			q := queues[result.merchant][1:]
+			if len(q) == 0 {
+				delete(queues, result.merchant)
+			} else {
+				queues[result.merchant] = q
+				start(q[0])
+			}
+		}
+		if input == nil && len(queues) == 0 {
+			break
+		}
+	}
+
+	// On cancellation, join every outstanding worker without starting its
+	// successor. Each sends exactly once, including when cancelled in backoff.
+	for range queues {
+		<-done
+	}
+	return report, ctx.Err()
+}
+
+func deliver(ctx context.Context, post Post, job Job, slots chan struct{}) int {
+	backoff := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+
+		// Cancellation and a free slot can become ready together.
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		if result.Status != 429 && result.Status != 503 {
+			return result.Status
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		// Limit repeated probes during outages while keeping recovery prompt.
+		backoff = min(2*backoff, 160*time.Millisecond)
+	}
+}

@@ -1,0 +1,165 @@
+package relay_test
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type outage struct {
+	jobs int
+	down time.Duration
+}
+
+type backlogScenario struct {
+	name                              string
+	total                             int
+	outages                           []outage
+	normalDelay, outageDelay, timeout time.Duration
+}
+
+type backlogMerchant struct {
+	jobs      []relay.Job
+	down      time.Duration
+	transient relay.Result
+	busy      bool
+	delivered int
+	retryAt   time.Duration
+}
+
+func (s backlogScenario) batches(merchants []backlogMerchant) (initial, later []relay.Job, healthy int) {
+	// Queue the outages first, then spread remaining jobs evenly.
+	healthy = s.total
+	counts := make([]int, len(merchants))
+	for i, outage := range s.outages {
+		counts[i] = outage.jobs
+		merchants[i].down = outage.down
+		healthy -= outage.jobs
+	}
+	for i := range healthy {
+		counts[len(s.outages)+i%(len(merchants)-len(s.outages))]++
+	}
+	if len(s.outages) == 2 {
+		merchants[2].transient = relay.Result{Status: 429, RetryAfter: 220 * time.Millisecond}
+		merchants[3].transient = relay.Result{Status: 503, RetryAfter: 80 * time.Millisecond}
+		merchants[4].transient = relay.Result{Status: 429, RetryAfter: 120 * time.Millisecond}
+		merchants[5].transient = relay.Result{Status: 429, RetryAfter: 180 * time.Millisecond}
+	}
+	for i, count := range counts {
+		m := &merchants[i]
+		for id := range count {
+			job := relay.Job{Merchant: strconv.Itoa(i), ID: strconv.Itoa(id), Body: fmt.Sprintf("body-%d-%d", i, id)}
+			m.jobs = append(m.jobs, job)
+			if m.down == 0 && id >= count-2 {
+				later = append(later, job)
+			} else {
+				initial = append(initial, job)
+			}
+		}
+		later = append(later, m.jobs[0]) // duplicate
+	}
+	return initial, later, healthy
+}
+
+func (s backlogScenario) run(t *testing.T) {
+	var merchants [12]backlogMerchant
+	initial, later, healthy := s.batches(merchants[:])
+	ctx, cancel := context.WithTimeout(t.Context(), s.timeout)
+	defer cancel()
+	in := make(chan relay.Job, len(initial)+len(later))
+	start := time.Now()
+	for _, job := range initial {
+		in <- job
+	}
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		for _, job := range later {
+			in <- job
+		}
+		close(in)
+	}()
+
+	var mu sync.Mutex
+	var active, peak, attempts, timely int
+	var latest, catchup time.Duration
+	report, err := relay.Run(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+		at := time.Since(start)
+		i, err := strconv.Atoi(job.Merchant)
+		if err != nil || i < 0 || i >= len(merchants) {
+			t.Errorf("unexpected merchant %q", job.Merchant)
+			return relay.Result{Status: 422}
+		}
+		m := &merchants[i]
+		mu.Lock()
+		if m.busy || m.delivered >= len(m.jobs) || job != m.jobs[m.delivered] || at < m.retryAt {
+			t.Errorf("unexpected post %+v at %v, busy=%v delivered=%d earliest=%v", job, at, m.busy, m.delivered, m.retryAt)
+		}
+		m.busy = true
+		attempts++
+		active++
+		peak = max(active, peak)
+		result := relay.Result{Status: 200}
+		wait := s.normalDelay
+		if at < m.down {
+			result.Status = 503
+			wait = s.outageDelay
+		} else if m.transient.Status != 0 {
+			result = m.transient
+			m.transient = relay.Result{}
+		}
+		mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			t.Error("callback canceled")
+		case <-time.After(wait):
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		active--
+		m.busy = false
+		done := time.Since(start)
+		if result.Status != 200 {
+			m.retryAt = done + max(40*time.Millisecond, result.RetryAfter)
+			return result
+		}
+		m.delivered++
+		if m.down > 0 {
+			catchup = max(catchup, done-m.down)
+		} else {
+			latest = max(latest, done)
+			if done <= 800*time.Millisecond {
+				timely++
+			}
+		}
+		return result
+	})
+	t.Logf("healthy by 800ms=%d/%d last=%v posts=%d/%d recovery=%v peak=%d", timely, healthy, latest, attempts, s.total, catchup, peak)
+	if err != nil || report != (relay.Report{Delivered: s.total}) || active != 0 || peak > 4 {
+		t.Errorf("report=%+v error=%v active=%d peak=%d", report, err, active, peak)
+	}
+	for i, m := range merchants {
+		if m.delivered != len(m.jobs) {
+			t.Errorf("merchant %d delivered %d/%d", i, m.delivered, len(m.jobs))
+		}
+	}
+	if timely*100 < healthy*95 || catchup > time.Second || attempts*100 > s.total*120 {
+		t.Error("backlog targets missed")
+	}
+}
+
+func TestBacklogRecovery(t *testing.T) {
+	const ms = time.Millisecond
+	for _, s := range []backlogScenario{
+		{"burst", 120, nil, 8 * ms, 0, 5500 * ms},
+		{"single", 134, []outage{{42, 1200 * ms}}, 8 * ms, 47 * ms, 5800 * ms},
+		{"double", 158, []outage{{35, 1150 * ms}, {29, 1600 * ms}}, 9 * ms, 38 * ms, 6200 * ms},
+	} {
+		t.Run(s.name, s.run)
+	}
+}

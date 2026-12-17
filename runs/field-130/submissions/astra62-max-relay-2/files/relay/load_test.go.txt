@@ -1,0 +1,151 @@
+package relay_test
+
+import (
+	"context"
+	"maps"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type loadCase struct {
+	name          string
+	jobs          [12]int
+	recovery      map[string]time.Duration
+	throttle      map[relay.Job]relay.Result
+	normalLatency time.Duration
+	faultLatency  time.Duration
+	timeout       time.Duration
+}
+
+// Each iteration delivers a burst and a later batch in one Run.
+func BenchmarkMerchantRecovery(b *testing.B) {
+	const ms = time.Millisecond
+	for _, load := range []loadCase{
+		{
+			name:          "burst",
+			jobs:          [12]int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
+			normalLatency: 8 * ms,
+			timeout:       5500 * ms,
+		},
+		{
+			name:          "one_outage",
+			jobs:          [12]int{42, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 8},
+			recovery:      map[string]time.Duration{"0": 1200 * ms},
+			normalLatency: 8 * ms,
+			faultLatency:  47 * ms,
+			timeout:       5800 * ms,
+		},
+		{
+			name:     "two_outages",
+			jobs:     [12]int{35, 29, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9},
+			recovery: map[string]time.Duration{"0": 1150 * ms, "1": 1600 * ms},
+			throttle: map[relay.Job]relay.Result{
+				{Merchant: "2", ID: "0"}: {Status: 429, RetryAfter: 220 * ms},
+				{Merchant: "2", ID: "2"}: {Status: 429, RetryAfter: 80 * ms},
+				{Merchant: "3", ID: "0"}: {Status: 503, RetryAfter: 130 * ms},
+				{Merchant: "4", ID: "2"}: {Status: 429, RetryAfter: 160 * ms},
+			},
+			normalLatency: 9 * ms,
+			faultLatency:  38 * ms,
+			timeout:       6200 * ms,
+		},
+	} {
+		b.Run(load.name, func(b *testing.B) { benchmarkLoad(b, load) })
+	}
+}
+
+func benchmarkLoad(b *testing.B, load loadCase) {
+	var burst, later []relay.Job
+	expected := make(map[relay.Job]struct{})
+	healthy := 0
+	for m, count := range load.jobs {
+		merchant := strconv.Itoa(m)
+		if load.recovery[merchant] == 0 {
+			healthy += count
+		}
+		for id := range count {
+			job := relay.Job{Merchant: merchant, ID: strconv.Itoa(id)}
+			expected[job] = struct{}{}
+			if id == count-1 && load.recovery[merchant] == 0 {
+				later = append(later, job)
+			} else {
+				burst = append(burst, job)
+			}
+			if id == 0 {
+				later = append(later, job)
+			}
+		}
+	}
+
+	var posts, onTime int
+	var longestDrain time.Duration
+	for b.Loop() {
+		pending := maps.Clone(expected)
+		throttle := maps.Clone(load.throttle)
+		ctx, cancel := context.WithTimeout(b.Context(), load.timeout)
+		start := time.Now()
+		input := make(chan relay.Job, len(burst)+len(later))
+		for _, job := range burst {
+			input <- job
+		}
+		timer := time.AfterFunc(time.Until(start.Add(185*time.Millisecond)), func() {
+			for _, job := range later {
+				input <- job
+			}
+			close(input)
+		})
+
+		var mu sync.Mutex
+		report, err := relay.Run(ctx, input, func(ctx context.Context, job relay.Job) relay.Result {
+			callStart := time.Since(start)
+			recovery := load.recovery[job.Merchant]
+			latency := load.normalLatency
+			result := relay.Result{Status: 204}
+			mu.Lock()
+			posts++
+			if callStart < recovery {
+				latency = load.faultLatency
+				result.Status = 503
+			} else if retry, ok := throttle[job]; ok {
+				result = retry
+				delete(throttle, job)
+			}
+			mu.Unlock()
+
+			select {
+			case <-ctx.Done():
+				return relay.Result{}
+			case <-time.After(latency):
+			}
+			if result.Status == 204 {
+				elapsed := time.Since(start)
+				mu.Lock()
+				if _, ok := pending[job]; !ok {
+					b.Errorf("unexpected delivery of %+v", job)
+				}
+				delete(pending, job)
+				if recovery > 0 {
+					longestDrain = max(longestDrain, elapsed-recovery)
+				} else if elapsed <= 800*time.Millisecond {
+					onTime++
+				}
+				mu.Unlock()
+			}
+			return result
+		})
+		cancel()
+		timer.Stop()
+		if err != nil || len(pending) != 0 || report != (relay.Report{Delivered: len(expected)}) {
+			b.Fatalf("%d jobs pending, report %+v, error %v", len(pending), report, err)
+		}
+	}
+	b.ReportMetric(100*float64(onTime)/float64(b.N*healthy), "%healthy-by-800ms")
+	b.ReportMetric(float64(posts)/float64(b.N*len(expected)), "posts/job")
+	if len(load.recovery) > 0 {
+		b.ReportMetric(float64(longestDrain)/float64(time.Millisecond), "ms-to-drain-after-recovery")
+	}
+}

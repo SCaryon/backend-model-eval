@@ -1,0 +1,115 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type completion struct {
+	merchant string
+	status   int
+}
+
+// Run owns the queues. Only the first job in each queue can be sent, and it
+// stays at the head until its callback returns a terminal status.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	seen := make(map[jobKey]struct{})
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := deliver(ctx, job, post, slots)
+			select {
+			case done <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	closed := false
+	for !closed || len(queues) > 0 {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				closed = true
+				input = nil
+				continue
+			}
+			key := jobKey{job.Merchant, job.ID}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			queue := append(queues[job.Merchant], job)
+			queues[job.Merchant] = queue
+			if len(queue) == 1 {
+				start(job)
+			}
+		case c := <-done:
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+			if c.status == 422 {
+				report.Rejected++
+			} else {
+				report.Delivered++
+			}
+			queue := queues[c.merchant]
+			if len(queue) == 1 {
+				delete(queues, c.merchant)
+			} else {
+				queue[0] = Job{}
+				queues[c.merchant] = queue[1:]
+				start(queue[1])
+			}
+		}
+	}
+	return report, ctx.Err()
+}
+
+// Keep the slot only during Post. Repeated failures slow down probes to a
+// merchant, while a bounded local backoff lets it resume soon after recovery.
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	backoff := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, 160*time.Millisecond)
+	}
+}

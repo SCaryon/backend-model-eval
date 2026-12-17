@@ -1,0 +1,94 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Run delivers each merchant's queue in arrival order.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	type identity struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+	seen := make(map[identity]bool)
+	queues := make(map[string][]Job)
+	finished := make(chan completion)
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for delay := 40 * time.Millisecond; ctx.Err() == nil; delay = min(2*delay, 160*time.Millisecond) {
+				select {
+				case <-ctx.Done():
+					return
+				case slots <- struct{}{}:
+				}
+				if ctx.Err() != nil {
+					<-slots
+					return
+				}
+				result := post(ctx, job)
+				<-slots
+				switch result.Status {
+				case 200, 204, 422:
+					select {
+					case finished <- completion{job.Merchant, result.Status}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(max(delay, result.RetryAfter)):
+				}
+			}
+		}()
+	}
+
+	inputClosed := false
+	for ctx.Err() == nil && (!inputClosed || len(queues) > 0) {
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				inputClosed = true
+				input = nil
+				continue
+			}
+			key := identity{job.Merchant, job.ID}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			queue := queues[job.Merchant]
+			queues[job.Merchant] = append(queue, job)
+			if len(queue) == 0 {
+				start(job)
+			}
+		case done := <-finished:
+			if done.status == 422 {
+				report.Rejected++
+			} else {
+				report.Delivered++
+			}
+			rest := queues[done.merchant][1:]
+			if len(rest) == 0 {
+				delete(queues, done.merchant)
+			} else {
+				queues[done.merchant] = rest
+				start(rest[0])
+			}
+		}
+	}
+	return report, ctx.Err()
+}

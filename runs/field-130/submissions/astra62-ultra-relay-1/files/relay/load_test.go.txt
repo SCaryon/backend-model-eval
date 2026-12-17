@@ -1,0 +1,122 @@
+package relay_test
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+func TestMerchantBacklogRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		counts     []int
+		outages    []time.Duration
+		normalPost time.Duration
+		failedPost time.Duration
+	}{
+		{"burst", []int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10}, nil, 8 * time.Millisecond, 0},
+		{"hotspot", []int{42, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 8}, []time.Duration{1200 * time.Millisecond}, 8 * time.Millisecond, 47 * time.Millisecond},
+		{"two_outages", []int{35, 29, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9}, []time.Duration{1150 * time.Millisecond, 1600 * time.Millisecond}, 9 * time.Millisecond, 38 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			in := make(chan relay.Job, 200)
+			var late []relay.Job
+			var unique, healthy int
+			for m, count := range tc.counts {
+				unique += count
+				if m >= len(tc.outages) {
+					healthy += count
+				}
+				for i := range count {
+					job := relay.Job{Merchant: strconv.Itoa(m), ID: strconv.Itoa(i)}
+					if i == count-1 {
+						late = append(late, job)
+					} else {
+						in <- job
+						if i == 0 {
+							in <- job
+						}
+					}
+				}
+			}
+			start := time.Now()
+			go func() {
+				time.Sleep(180 * time.Millisecond)
+				for _, job := range late {
+					in <- job
+				}
+				close(in)
+			}()
+			var mu sync.Mutex
+			var attempts, onTime, active int
+			next := make([]int, len(tc.counts))
+			busy := make([]bool, len(tc.counts))
+			throttled := make(map[string]bool)
+			report, err := relay.Run(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+				elapsed := time.Since(start)
+				m, err := strconv.Atoi(job.Merchant)
+				if err != nil || m < 0 || m >= len(busy) {
+					t.Errorf("unexpected merchant %q", job.Merchant)
+					return relay.Result{Status: 422}
+				}
+				mu.Lock()
+				active++
+				attempts++
+				if busy[m] || active > 4 || job.ID != strconv.Itoa(next[m]) {
+					t.Errorf("merchant %d busy=%t active=%d expected id=%d got %q", m, busy[m], active, next[m], job.ID)
+				}
+				busy[m] = true
+				delay := tc.normalPost
+				result := relay.Result{Status: 204}
+				if m < len(tc.outages) && elapsed < tc.outages[m] {
+					result.Status = 503
+					delay = tc.failedPost
+				} else if len(tc.outages) == 2 && m >= 2 && m <= 5 && job.ID == "1" && !throttled[job.Merchant] {
+					throttled[job.Merchant] = true
+					result = relay.Result{Status: 429, RetryAfter: time.Duration(80+(m-2)*45) * time.Millisecond}
+					if m == 5 {
+						result.Status = 503
+					}
+				}
+				mu.Unlock()
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					result = relay.Result{}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				active--
+				busy[m] = false
+				if result.Status == 204 {
+					next[m]++
+					finished := time.Since(start)
+					if m >= len(tc.outages) && finished <= 800*time.Millisecond {
+						onTime++
+					}
+					if m < len(tc.outages) && finished > tc.outages[m]+time.Second {
+						t.Errorf("merchant %d completed %q at %v", m, job.ID, finished)
+					}
+				}
+				return result
+			})
+			if err != nil || report != (relay.Report{Delivered: unique}) {
+				t.Fatalf("report=%+v err=%v", report, err)
+			}
+			for m, want := range tc.counts {
+				if next[m] != want {
+					t.Errorf("merchant %d completed %d, want %d", m, next[m], want)
+				}
+			}
+			if 100*onTime < 95*healthy || 100*attempts > 120*unique {
+				t.Errorf("healthy on time %d/%d, attempts %d for %d jobs", onTime, healthy, attempts, unique)
+			}
+		})
+	}
+}

@@ -1,0 +1,101 @@
+package relay_test
+
+import (
+	"context"
+	"notify/relay"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestRecoveryUnderLoad(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		total        int
+		backlog      []int
+		recovery     []time.Duration
+		normal, slow time.Duration
+	}{
+		{"burst", 120, nil, nil, 8 * ms, 0},
+		{"single", 134, []int{42}, []time.Duration{1200 * ms}, 8 * ms, 47 * ms},
+		{"double", 158, []int{35, 29}, []time.Duration{1150 * ms, 1600 * ms}, 9 * ms, 38 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6500*ms)
+			defer cancel()
+			in := make(chan relay.Job, 200)
+			healthy := tc.total
+			for i, n := range tc.backlog {
+				healthy -= n
+				for id := range n {
+					in <- relay.Job{Merchant: strconv.Itoa(i), ID: strconv.Itoa(id)}
+				}
+			}
+			faults := len(tc.backlog)
+			for id := range healthy {
+				j := relay.Job{Merchant: strconv.Itoa(faults + id%(12-faults)), ID: strconv.Itoa(id)}
+				in <- j
+				if id%5 == 0 {
+					in <- j
+				}
+			}
+			close(in)
+			var mu sync.Mutex
+			var calls, timely int
+			last := make([]time.Duration, faults)
+			delivered := make(map[relay.Job]bool)
+			limits := map[string]time.Duration{}
+			if faults == 2 {
+				limits = map[string]time.Duration{"0": 80 * ms, "1": 120 * ms, "2": 180 * ms, "3": 220 * ms}
+			}
+			start := time.Now()
+			report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+				i, _ := strconv.Atoi(j.Merchant)
+				failed := i < faults && time.Since(start) < tc.recovery[i]
+				if failed {
+					time.Sleep(tc.slow)
+				} else {
+					time.Sleep(tc.normal)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				if failed {
+					return relay.Result{Status: 503}
+				}
+				if i >= faults {
+					if delay, ok := limits[j.ID]; ok {
+						delete(limits, j.ID)
+						status := 429
+						if j.ID == "3" {
+							status = 503
+						}
+						return relay.Result{Status: status, RetryAfter: delay}
+					}
+				}
+				if delivered[j] {
+					t.Errorf("duplicate delivery %+v", j)
+				}
+				delivered[j] = true
+				elapsed := time.Since(start)
+				if i < faults {
+					last[i] = elapsed - tc.recovery[i]
+				} else if elapsed <= 800*ms {
+					timely++
+				}
+				return relay.Result{Status: 204}
+			})
+			t.Logf("healthy by 800ms=%d/%d calls=%d unique=%d drain=%v", timely, healthy, calls, len(delivered), last)
+			if err != nil || report != (relay.Report{Delivered: tc.total}) || len(delivered) != tc.total || timely*100 < 95*healthy || calls*100 > 120*tc.total {
+				t.Fatalf("load target missed report=%+v err=%v", report, err)
+			}
+			for i, d := range last {
+				if d > time.Second {
+					t.Errorf("merchant %d drained in %v", i, d)
+				}
+			}
+		})
+	}
+}

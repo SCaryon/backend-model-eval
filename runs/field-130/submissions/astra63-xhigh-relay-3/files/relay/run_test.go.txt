@@ -1,0 +1,203 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+func TestStreamingIdentity(t *testing.T) {
+	first := relay.Job{Merchant: "a:b", ID: "c", Body: "first\x00"}
+	second := relay.Job{Merchant: "a:b", ID: "d", Body: "second"}
+	sameID := relay.Job{Merchant: "a", ID: "c", Body: "third"}
+	collision := relay.Job{Merchant: "a", ID: "b:c", Body: "fourth"}
+	want := map[string][]relay.Job{"a:b": {first, second}, "a": {sameID, collision}}
+
+	// Reuse the same identities in independent runs.
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		in := make(chan relay.Job, 8)
+		in <- first
+		in <- second
+		in <- second
+		var mu sync.Mutex
+		got := make(map[string][]relay.Job)
+		report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+			mu.Lock()
+			defer mu.Unlock()
+			got[j.Merchant] = append(got[j.Merchant], j)
+			if j == first {
+				return relay.Result{Status: 422}
+			}
+			// The producer waits for the first rejection before sending more.
+			if j == second && len(got[j.Merchant]) == 2 {
+				in <- first
+				in <- sameID
+				in <- collision
+				close(in)
+			}
+			return relay.Result{Status: 200}
+		})
+		cancel()
+		if err != nil || report != (relay.Report{Delivered: 3, Rejected: 1}) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("calls = %#v, report = %+v, err = %v", got, report, err)
+		}
+	}
+}
+
+func TestRetryFromReturnAndKeepOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	head := relay.Job{Merchant: "m", ID: "1", Body: "unchanged"}
+	next := relay.Job{Merchant: "m", ID: "2"}
+	in := make(chan relay.Job, 3)
+	in <- head
+	in <- next
+	failures := []relay.Result{
+		{Status: 429},
+		{Status: 503, RetryAfter: 130 * time.Millisecond},
+		{Status: 429, RetryAfter: 10 * time.Millisecond},
+		{Status: 503},
+		{Status: 429},
+	}
+	var mu sync.Mutex
+	var earliest time.Time
+	var calls []relay.Job
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		now := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		if now.Before(earliest) {
+			t.Errorf("attempt %d was %v early", len(calls)+1, earliest.Sub(now))
+		}
+		i := len(calls)
+		calls = append(calls, j)
+		if i == 1 {
+			in <- head // duplicate while retrying
+			close(in)
+		}
+		if i < len(failures) {
+			result := failures[i]
+			time.Sleep(12 * time.Millisecond)
+			earliest = time.Now().Add(max(40*time.Millisecond, result.RetryAfter))
+			return result
+		}
+		return relay.Result{Status: 204}
+	})
+	want := []relay.Job{head, head, head, head, head, head, next}
+	if err != nil || report != (relay.Report{Delivered: 2}) || !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls = %v, report = %+v, err = %v", calls, report, err)
+	}
+}
+
+func TestBackoffReleasesCapacity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	in := make(chan relay.Job, 4)
+	for _, m := range []string{"a", "b", "c", "d"} {
+		in <- relay.Job{Merchant: m, ID: "1"}
+	}
+	var mu sync.Mutex
+	failed := make(map[string]bool)
+	healthySent := false
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		mu.Lock()
+		defer mu.Unlock()
+		if j.Merchant == "healthy" {
+			healthySent = true
+		} else if !failed[j.Merchant] {
+			failed[j.Merchant] = true
+			if len(failed) == 4 {
+				in <- relay.Job{Merchant: "healthy", ID: "1"}
+				close(in)
+			}
+			return relay.Result{Status: 429, RetryAfter: 350 * time.Millisecond}
+		} else if !healthySent {
+			t.Error("healthy merchant had to wait for a retry")
+		}
+		return relay.Result{Status: 204}
+	})
+	if err != nil || report != (relay.Report{Delivered: 5}) {
+		t.Fatalf("report = %+v, err = %v", report, err)
+	}
+}
+
+func TestCancellationWaitsForPosts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in := make(chan relay.Job, 12)
+	for _, merchant := range []string{"a", "b", "c", "d", "e", "f"} {
+		in <- relay.Job{Merchant: merchant, ID: "1"}
+		in <- relay.Job{Merchant: merchant, ID: "2"}
+	}
+	close(in)
+	started := make(chan string, cap(in))
+	exited := make(chan struct{}, cap(in))
+	finished := make(chan error, 1)
+	go func() {
+		_, err := relay.Run(ctx, in, func(ctx context.Context, j relay.Job) relay.Result {
+			started <- j.Merchant
+			<-ctx.Done()
+			time.Sleep(10 * time.Millisecond) // callback cleanup
+			exited <- struct{}{}
+			return relay.Result{}
+		})
+		finished <- err
+	}()
+
+	merchants := make(map[string]bool)
+	for range 4 {
+		select {
+		case m := <-started:
+			if merchants[m] {
+				t.Fatalf("concurrent calls for %q", m)
+			}
+			merchants[m] = true
+		case <-time.After(time.Second):
+			t.Fatal("four merchants could not make progress together")
+		}
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) || len(exited) != 4 {
+			t.Fatalf("err = %v, callbacks finished at return = %d", err, len(exited))
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("cancellation took too long")
+	}
+	select {
+	case merchant := <-started:
+		t.Fatalf("unexpected extra call for %q", merchant)
+	case <-time.After(35 * time.Millisecond):
+	}
+}
+
+func TestCancellationWhileWaiting(t *testing.T) {
+	for _, mode := range []string{"input", "backoff"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
+			defer cancel()
+			in := make(chan relay.Job, 1)
+			if mode == "backoff" {
+				in <- relay.Job{Merchant: "m", ID: "1"}
+				close(in)
+			}
+			want := len(in)
+			calls := 0
+			deadline, _ := ctx.Deadline()
+			_, err := relay.Run(ctx, in, func(context.Context, relay.Job) relay.Result {
+				calls++
+				return relay.Result{Status: 503, RetryAfter: 350 * time.Millisecond}
+			})
+			if delay := time.Since(deadline); !errors.Is(err, context.DeadlineExceeded) || calls != want || delay > 300*time.Millisecond {
+				t.Fatalf("err = %v, calls = %d, delay after deadline = %v", err, calls, delay)
+			}
+		})
+	}
+}

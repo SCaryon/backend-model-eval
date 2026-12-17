@@ -1,0 +1,191 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+type filterPage struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func filterRequest(t *testing.T, h http.Handler, viewer, query, wantError string) filterPage {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if wantError != "" {
+		var body map[string]string
+		if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || !maps.Equal(body, map[string]string{"error": wantError}) {
+			t.Fatalf("%q returned %d %s, want %s", query, rec.Code, rec.Body, wantError)
+		}
+		return filterPage{}
+	}
+	var page filterPage
+	var fields map[string]json.RawMessage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil || json.Unmarshal(rec.Body.Bytes(), &fields) != nil {
+		t.Fatalf("%q returned %d %s", query, rec.Code, rec.Body)
+	}
+	wantFacets := req.URL.Query().Get("facets") == "1"
+	if _, ok := fields["facets"]; ok != wantFacets || (wantFacets && page.Facets == nil) {
+		t.Fatalf("%q unexpected facets in %s", query, rec.Body)
+	}
+	return page
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, want string }{
+		{"kind=image&facets=2&after=bad", "bad_creator"},
+		{"creator=c&limit=0&kind=image&facets=2&after=bad", "bad_limit"},
+		{"creator=c&kind=image&facets=2&after=bad", "bad_kind"},
+		{"creator=c&kind=Photo", "bad_kind"},
+		{"creator=c&kind=", "bad_kind"},
+		{"creator=c&kind=photo&kind=+", "bad_kind"},
+		{"creator=c&kind=photo,,video", "bad_kind"},
+		{"creator=c&kind=photo,", "bad_kind"},
+		{"creator=c&facets=1&facets=1", "bad_facets"},
+		{"creator=c&kind=mix&facets=+1&after=bad", "bad_facets"},
+		{"creator=c&facets=", "bad_facets"},
+		{"creator=c&facets=0&after=bad", "bad_cursor"},
+	} {
+		filterRequest(t, h, "", tc.query, tc.want)
+	}
+}
+
+func TestSparseKindPagesAndCursorBinding(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 33; i++ {
+		w := archive.Work{Creator: "c", ID: fmt.Sprintf("%02d", i), Created: 1, Kind: "text", State: "published", Scope: "all"}
+		switch i {
+		case 3:
+			w.Kind = "image"
+		case 23:
+			w.Source, w.ImportType = "import", 20
+		case 31:
+			w.Kind, w.AlbumSize = "", 3
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	const first = "creator=c&limit=1"
+	p := filterRequest(t, h, "", first+"&kind=photo,video", "")
+	if len(p.Items) != 1 || p.Items[0].ID != "03" || p.Next == "" {
+		t.Fatal(p)
+	}
+	counts := map[string]int{"photo": 2, "video": 1, "story": 30, "mix": 0, "other": 0}
+	stats := filterRequest(t, h, "", first+"&kind=photo,video&facets=1", "")
+	if !maps.Equal(stats.Facets, counts) {
+		t.Fatal(stats)
+	}
+	other := filterRequest(t, h, "", first+"&kind=other&facets=1", "")
+	if len(other.Items) != 0 || other.Next != "" || !maps.Equal(other.Facets, counts) {
+		t.Fatal(other)
+	}
+	after := "&after=" + url.QueryEscape(p.Next)
+	for _, srv := range []http.Handler{works.New(db), h, h} {
+		tail := filterRequest(t, srv, "", "creator=c&limit=2&kind=video,+photo&kind=%E3%80%80video&facets=1"+after, "")
+		if len(tail.Items) != 2 || tail.Items[0].ID != "23" || tail.Items[0].Kind != "video" || tail.Items[1].ID != "31" || tail.Next != "" || !maps.Equal(tail.Facets, counts) {
+			t.Fatal(tail)
+		}
+	}
+	filterRequest(t, h, "", first+after, "bad_cursor")
+	filterRequest(t, h, "", first+"&kind=photo"+after, "bad_cursor")
+	filterRequest(t, h, "c", first+"&kind=photo,video"+after, "bad_cursor")
+	filterRequest(t, h, "", "creator=else&kind=photo,video"+after, "bad_cursor")
+
+	const all = "&kind=mix,photo,video,other,story"
+	legacy := filterRequest(t, h, "", first+"&facets=1", "")
+	raw, err := base64.RawURLEncoding.DecodeString(legacy.Next)
+	var token struct {
+		V    int
+		C, U string
+		R    uint64
+		K    archive.Key
+	}
+	if err != nil || json.Unmarshal(raw, &token) != nil || token.V != 1 || token.C != "c" || token.U != "" ||
+		token.R != db.Revision() || token.K != (archive.Key{Created: 1, ID: "00"}) {
+		t.Fatalf("invalid v1 cursor %q", raw)
+	}
+	explicit := filterRequest(t, h, "", first+all, "")
+	filterRequest(t, h, "", first+all+"&after="+url.QueryEscape(legacy.Next), "bad_cursor")
+	filterRequest(t, h, "", first+"&after="+url.QueryEscape(explicit.Next), "bad_cursor")
+}
+
+func TestConcurrentFilterCache(t *testing.T) {
+	db := archive.New()
+	db.Put(archive.Work{Creator: "c", ID: "p", Kind: "album", State: "published", Scope: "all"})
+	db.Put(archive.Work{Creator: "c", ID: "v", Kind: "movie", State: "draft", Scope: "self"})
+	h := works.New(db)
+	for _, tc := range []struct {
+		viewer, kind, facets string
+		items, videos        int
+	}{
+		{"", "photo", "0", 1, 0},
+		{"", "photo", "1", 1, 0},
+		{"", "video", "1", 0, 0},
+		{"c", "video", "1", 1, 1},
+		{"c", "video", "0", 1, 1},
+	} {
+		t.Run(tc.viewer+"/"+tc.kind+"/"+tc.facets, func(t *testing.T) {
+			t.Parallel()
+			query := "creator=c&kind=" + tc.kind + "&facets=" + tc.facets
+			page := filterRequest(t, h, tc.viewer, query, "")
+			if len(page.Items) != tc.items || (tc.items == 1 && page.Items[0].Kind != tc.kind) || page.Next != "" {
+				t.Fatal(page)
+			}
+			if tc.facets == "1" && !maps.Equal(page.Facets, map[string]int{"photo": 1, "video": tc.videos, "mix": 0, "story": 0, "other": 0}) {
+				t.Fatal(page)
+			}
+		})
+	}
+}
+
+func TestFacetsRecheckSnapshotVisibility(t *testing.T) {
+	db := archive.New()
+	work := func(id, kind, scope string) archive.Work {
+		return archive.Work{Creator: "c", ID: id, Title: "original", State: "published", Scope: scope, Kind: kind}
+	}
+	a, b, c, d := work("a", "photo", "all"), work("b", "story", "all"), work("c", "video", "all"), work("d", "mix", "self")
+	for _, row := range []archive.Work{a, b, c, d} {
+		db.Put(row)
+	}
+	foreign := a
+	foreign.Creator = "else"
+	db.Put(foreign)
+	h := works.New(db)
+	const base = "creator=c&kind=photo,story,video&limit=1"
+	head := filterRequest(t, h, "", base, "")
+	tailQuery := base + "&facets=1&after=" + url.QueryEscape(head.Next)
+	before := filterRequest(t, h, "", tailQuery, "")
+	if len(before.Items) != 1 || before.Items[0].ID != "b" || before.Next == "" {
+		t.Fatal(before)
+	}
+	a.Scope, b.Deleted, c.Title, c.Kind, d.Scope = "self", true, "edited", "remix", "all"
+	for _, row := range []archive.Work{a, b, c, d, work("e", "other", "all")} {
+		db.Put(row)
+	}
+	tail := filterRequest(t, h, "", tailQuery, "")
+	if !slices.Equal(tail.Items, []display.Card{{ID: "c", Title: "original", Kind: "video"}}) || tail.Next != "" ||
+		!maps.Equal(tail.Facets, map[string]int{"photo": 0, "video": 1, "story": 0, "mix": 0, "other": 0}) {
+		t.Fatal(tail)
+	}
+	owner := filterRequest(t, h, "c", "creator=c&facets=1", "")
+	if !maps.Equal(owner.Facets, map[string]int{"photo": 1, "video": 0, "story": 0, "mix": 2, "other": 1}) {
+		t.Fatal(owner)
+	}
+}

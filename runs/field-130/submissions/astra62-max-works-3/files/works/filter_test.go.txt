@@ -1,0 +1,241 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+type kindPage struct {
+	Items  []display.Card
+	Next   string
+	Facets json.RawMessage
+}
+
+func requestKinds(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkKindPage(t *testing.T, h http.Handler, viewer, query string, counts map[string]int, ids ...string) kindPage {
+	t.Helper()
+	rec := requestKinds(h, viewer, query)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%s returned %d: %s", query, rec.Code, rec.Body)
+	}
+	var page kindPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || page.Items == nil {
+		t.Fatalf("invalid page: %s", rec.Body)
+	}
+	gotIDs := make([]string, len(page.Items))
+	for i, card := range page.Items {
+		gotIDs[i] = card.ID
+	}
+	if !slices.Equal(gotIDs, ids) {
+		t.Fatalf("%s: got IDs %q, want %q", query, gotIDs, ids)
+	}
+	if counts == nil {
+		if page.Facets != nil {
+			t.Fatalf("%s: unexpected facets %s", query, page.Facets)
+		}
+	} else {
+		var got map[string]int
+		if err := json.Unmarshal(page.Facets, &got); err != nil || !maps.Equal(got, counts) {
+			t.Fatalf("%s: got facets %s, want %v", query, page.Facets, counts)
+		}
+	}
+	return page
+}
+
+func checkKindError(t *testing.T, h http.Handler, viewer, query, code string) {
+	t.Helper()
+	rec := requestKinds(h, viewer, query)
+	var body map[string]string
+	if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != code {
+		t.Errorf("%s: got %d %s, want 400 %s", query, rec.Code, rec.Body, code)
+	}
+}
+
+func TestKindAndFacetsValidation(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, code string }{
+		{"limit=0&kind=&facets=2&after=bad", "bad_creator"},
+		{"creator=one&limit=0&kind=&facets=2&after=bad", "bad_limit"},
+		{"creator=one&kind=&facets=2&after=bad", "bad_kind"},
+		{"creator=one&kind=photo&kind=%09+", "bad_kind"},
+		{"creator=one&kind=photo,", "bad_kind"},
+		{"creator=one&kind=,photo", "bad_kind"},
+		{"creator=one&kind=photo,,story", "bad_kind"},
+		{"creator=one&kind=" + url.QueryEscape("photo，video"), "bad_kind"},
+		{"creator=one&kind=Photo", "bad_kind"},
+		{"creator=one&kind=movie", "bad_kind"},
+		{"creator=one&kind=unknown", "bad_kind"},
+		{"creator=one&kind=video&facets=1&facets=1&after=bad", "bad_facets"},
+		{"creator=one&facets=0&facets=1", "bad_facets"},
+		{"creator=one&facets=&after=bad", "bad_facets"},
+		{"creator=one&facets=+1", "bad_facets"},
+		{"creator=one&facets=01", "bad_facets"},
+		{"creator=one&facets=true", "bad_facets"},
+		{"creator=one&kind=story&facets=0&after=bad", "bad_cursor"},
+	} {
+		checkKindError(t, h, "", tc.query, tc.code)
+	}
+}
+
+func TestSparseKindPagesAndFacets(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 42; i++ {
+		row := archive.Work{Creator: "one", ID: fmt.Sprintf("%02d", i), Created: int64(i), Kind: "text", State: "published", Scope: "all"}
+		switch i {
+		case 39:
+			row.Kind = " MOVIE "
+		case 33:
+			row.Kind, row.Scope = "image", "self"
+		case 19:
+			row.Kind, row.Source, row.ImportType = "photo", "import", 20
+		case 11:
+			row.Kind, row.AlbumSize = "", 3
+		case 8:
+			row.Kind, row.AlbumSize, row.FootageMS = "", 1, 8
+		case 4:
+			row.Kind, row.Source, row.ImportType = "photo", "import", 99
+		case 3:
+			row.Kind, row.State = "image", "draft"
+		}
+		db.Put(row)
+	}
+	db.Put(archive.Work{Creator: "two", ID: "39", Kind: "image", State: "published", Scope: "all"})
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 2, "story": 35, "mix": 1, "other": 1}
+	base := "creator=one&limit=2"
+	head := checkKindPage(t, h, "reader", base+"&kind="+url.QueryEscape("　photo , video\t")+"&kind=photo&facets=1", counts, "39", "19")
+	if head.Next == "" {
+		t.Fatal("missing cursor to the remaining photo")
+	}
+	tailQuery := "creator=one&limit=1&kind=video&kind=photo,video&after=" + url.QueryEscape(head.Next)
+	tail := checkKindPage(t, h, "reader", tailQuery, nil, "11")
+	replay := checkKindPage(t, works.New(db), "reader", tailQuery+"&facets=1", counts, "11")
+	if tail.Next != "" || replay.Next != "" {
+		t.Fatal("trailing nonmatches produced a cursor")
+	}
+
+	for _, tc := range []struct {
+		name, query string
+		counts      map[string]int
+		ids         []string
+	}{
+		{"facets off", base + "&kind=video,photo&facets=0", nil, []string{"39", "19"}},
+		{"unknown import", base + "&kind=other&facets=1", counts, []string{"04"}},
+		{"inferred mix", base + "&kind=mix&facets=1", counts, []string{"08"}},
+		{"story", base + "&kind=story", nil, []string{"41", "40"}},
+		{"empty match", "creator=two&limit=2&kind=video&facets=1", map[string]int{"photo": 1, "video": 0, "story": 0, "mix": 0, "other": 0}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkKindPage(t, h, "reader", tc.query, tc.counts, tc.ids...)
+		})
+	}
+}
+
+func TestKindCursorContextAndLegacyFormat(t *testing.T) {
+	db := archive.New()
+	const creator, viewer = "作者|甲", "客,乙"
+	for _, id := range []string{"b,二", "a|一"} {
+		db.Put(archive.Work{Creator: creator, ID: id, Created: 7, Kind: "photo", State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	base := "creator=" + url.QueryEscape(creator) + "&limit=1"
+	all := "&kind=photo,video,story,mix,other"
+	counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+	legacy := checkKindPage(t, h, viewer, base+"&facets=1", counts, "a|一")
+	raw, err := base64.RawURLEncoding.DecodeString(legacy.Next)
+	type legacyPosition struct {
+		V    int
+		C, U string
+		R    uint64
+		K    archive.Key
+	}
+	var got legacyPosition
+	want := legacyPosition{V: 1, C: creator, U: viewer, R: db.Revision(), K: archive.Key{Created: 7, ID: "a|一"}}
+	if err != nil || json.Unmarshal(raw, &got) != nil || got != want {
+		t.Fatalf("got legacy cursor %q, want %+v", raw, want)
+	}
+	filtered := checkKindPage(t, h, viewer, base+all, nil, "a|一")
+	if filtered.Next == "" {
+		t.Fatal("missing explicit all-kinds cursor")
+	}
+	after := "&after=" + url.QueryEscape(filtered.Next)
+	checkKindError(t, h, viewer, base+all+"&after="+url.QueryEscape(legacy.Next), "bad_cursor")
+	checkKindError(t, h, viewer, base+after, "bad_cursor")
+	checkKindError(t, h, viewer, base+"&kind=photo"+after, "bad_cursor")
+	checkKindError(t, h, viewer, "creator=two"+all+after, "bad_cursor")
+	checkKindError(t, h, "another", base+all+after, "bad_cursor")
+	tail := checkKindPage(t, works.New(db), viewer, base+"&kind=mix,other&kind=story,photo,video,photo&facets=1"+after, counts, "b,二")
+	if tail.Next != "" {
+		t.Fatal("cursor on final tied timestamp")
+	}
+}
+
+func TestKindFacetsRespectSnapshotAndRevocations(t *testing.T) {
+	db := archive.New()
+	put := func(id string, created int64, kind, scope string) archive.Work {
+		w := archive.Work{Creator: "one", ID: id, Created: created, Title: id, Kind: kind, State: "published", Scope: scope}
+		db.Put(w)
+		return w
+	}
+	head := put("head", 9, "image", "all")
+	edited := put("edited", 8, "Album", "all")
+	private := put("private", 7, "photo", "all")
+	deleted := put("deleted", 6, "photo", "all")
+	promoted := put("promoted", 5, "photo", "self")
+	put("story", 4, "text", "all")
+
+	h := works.New(db)
+	base := "creator=one&limit=1&kind=photo&facets=1"
+	initial := map[string]int{"photo": 4, "video": 0, "story": 1, "mix": 0, "other": 0}
+	first := checkKindPage(t, h, "", base, initial, "head")
+	if first.Next == "" {
+		t.Fatal("missing cursor to the editable photo")
+	}
+	tailQuery := base + "&after=" + url.QueryEscape(first.Next)
+	checkKindPage(t, h, "", tailQuery, initial, "edited")
+
+	head.State = "draft"
+	db.Put(head)
+	edited.Kind, edited.Title = "movie", "new title"
+	db.Put(edited)
+	private.Scope = "self"
+	db.Put(private)
+	deleted.Deleted = true
+	db.Put(deleted)
+	promoted.Scope = "all"
+	db.Put(promoted)
+	put("new", 10, "photo", "all")
+
+	remaining := map[string]int{"photo": 1, "video": 0, "story": 1, "mix": 0, "other": 0}
+	tail := checkKindPage(t, h, "", tailQuery, remaining, "edited")
+	if tail.Next != "" || tail.Items[0].Kind != "photo" || tail.Items[0].Title != "edited" {
+		t.Fatalf("unexpected snapshot page %+v", tail)
+	}
+	all := "creator=one&facets=1"
+	current := map[string]int{"photo": 2, "video": 1, "story": 1, "mix": 0, "other": 0}
+	fresh := checkKindPage(t, h, "", all, current, "new", "edited", "promoted", "story")
+	if fresh.Items[1].Kind != "video" || fresh.Items[1].Title != "new title" {
+		t.Fatalf("stale card %+v", fresh.Items[1])
+	}
+	owner := map[string]int{"photo": 4, "video": 1, "story": 1, "mix": 0, "other": 0}
+	checkKindPage(t, h, "one", all, owner, "new", "head", "edited", "private", "promoted", "story")
+}

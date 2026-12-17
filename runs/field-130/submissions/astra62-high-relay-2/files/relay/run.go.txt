@@ -1,0 +1,112 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type completion struct {
+	merchant string
+	status   int
+}
+
+// deliver holds a callback slot only while Post is running. Repeated failures
+// increase the retry interval, capped to keep recovery prompt.
+func deliver(ctx context.Context, slots chan struct{}, job Job, post Post) int {
+	delay := 40 * time.Millisecond
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(result.RetryAfter, delay)):
+		}
+		delay = min(2*delay, 240*time.Millisecond)
+	}
+	return 0
+}
+
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	seen := make(map[jobKey]bool)
+	// A merchant has a queue entry exactly while its head is in progress.
+	// The slice contains only jobs waiting behind that head.
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := deliver(ctx, slots, job, post)
+			select {
+			case done <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	inputClosed := false
+	for ctx.Err() == nil && (!inputClosed || len(queues) > 0) {
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				inputClosed = true
+				input = nil
+				continue
+			}
+			key := jobKey{job.Merchant, job.ID}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if queue, active := queues[job.Merchant]; active {
+				queues[job.Merchant] = append(queue, job)
+			} else {
+				queues[job.Merchant] = nil
+				start(job)
+			}
+		case c := <-done:
+			switch c.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			queue := queues[c.merchant]
+			if len(queue) == 0 {
+				delete(queues, c.merchant)
+			} else {
+				start(queue[0])
+				queues[c.merchant] = queue[1:]
+			}
+		}
+	}
+	return report, ctx.Err()
+}

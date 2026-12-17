@@ -1,0 +1,153 @@
+package relay_test
+
+import (
+	"context"
+	"maps"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+type backlogProfile struct {
+	name         string
+	sizes        [12]int
+	outages      map[string]time.Duration
+	oneFailure   map[string]relay.Result
+	latency      time.Duration
+	faultLatency time.Duration
+	deadline     time.Duration
+}
+
+// Use -benchtime=1x -count=5 to observe five independent samples per profile.
+func BenchmarkRunBacklog(b *testing.B) {
+	const ms = time.Millisecond
+	profiles := []backlogProfile{
+		{
+			name: "burst", sizes: [12]int{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
+			latency: 8 * ms, deadline: 5500 * ms,
+		},
+		{
+			name: "single", sizes: [12]int{42, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 8},
+			outages: map[string]time.Duration{"0": 1200 * ms},
+			latency: 8 * ms, faultLatency: 47 * ms, deadline: 5800 * ms,
+		},
+		{
+			name: "double", sizes: [12]int{35, 29, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9},
+			outages: map[string]time.Duration{"0": 1150 * ms, "1": 1600 * ms},
+			oneFailure: map[string]relay.Result{
+				"2": {Status: 429, RetryAfter: 220 * ms}, "3": {Status: 429, RetryAfter: 80 * ms},
+				"4": {Status: 429, RetryAfter: 120 * ms}, "5": {Status: 503, RetryAfter: 160 * ms},
+			},
+			latency: 9 * ms, faultLatency: 38 * ms, deadline: 6200 * ms,
+		},
+	}
+	for _, profile := range profiles {
+		b.Run(profile.name, func(b *testing.B) {
+			minOnTime := 100.0
+			var maxRatio float64
+			var maxRecovery time.Duration
+			for range b.N {
+				onTime, ratio, recovery := measureBacklog(b, profile)
+				minOnTime = min(minOnTime, onTime)
+				maxRatio = max(maxRatio, ratio)
+				maxRecovery = max(maxRecovery, recovery)
+			}
+			b.ReportMetric(minOnTime, "%healthy-by-800ms")
+			b.ReportMetric(maxRatio, "posts/job")
+			b.ReportMetric(float64(maxRecovery.Microseconds())/1000, "ms/max-recovery")
+		})
+	}
+}
+
+func measureBacklog(b *testing.B, profile backlogProfile) (float64, float64, time.Duration) {
+	b.Helper()
+	in := make(chan relay.Job, 200)
+	var jobs, late []relay.Job
+	for m, count := range profile.sizes {
+		merchant := strconv.Itoa(m)
+		for i := range count {
+			id := strconv.Itoa(i)
+			job := relay.Job{Merchant: merchant, ID: id, Body: "notice " + id}
+			jobs = append(jobs, job)
+			if profile.outages[merchant] == 0 && i >= count-2 {
+				late = append(late, job)
+			} else {
+				in <- job
+			}
+			if i == 0 {
+				late = append(late, job)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(b.Context(), profile.deadline)
+	defer cancel()
+	var mu sync.Mutex
+	posts := 0
+	temporary := maps.Clone(profile.oneFailure)
+	applied := make(map[relay.Job]time.Duration)
+	start := time.Now()
+	done := startRun(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+		elapsed := time.Since(start)
+		result := relay.Result{Status: 200}
+		latency := profile.latency
+		mu.Lock()
+		posts++
+		if elapsed < profile.outages[job.Merchant] {
+			result.Status = 503
+			latency = profile.faultLatency
+		} else if failure, ok := temporary[job.Merchant]; ok && job.ID == "1" {
+			result = failure
+			delete(temporary, job.Merchant)
+		}
+		mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return relay.Result{}
+		case <-time.After(latency):
+		}
+		if result.Status == 200 {
+			mu.Lock()
+			if _, exists := applied[job]; exists {
+				b.Errorf("job applied twice: %+v", job)
+			}
+			applied[job] = time.Since(start)
+			mu.Unlock()
+		}
+		return result
+	})
+	time.Sleep(180 * time.Millisecond)
+	for _, job := range late {
+		in <- job
+	}
+	close(in)
+	select {
+	case out := <-done:
+		if out.err != nil || out.report != (relay.Report{Delivered: len(jobs)}) {
+			b.Fatalf("report %+v, error %v, want %d deliveries", out.report, out.err, len(jobs))
+		}
+	case <-ctx.Done():
+		b.Fatal(ctx.Err())
+	}
+
+	var healthy, onTime int
+	var recovery time.Duration
+	for _, job := range jobs {
+		at, ok := applied[job]
+		if !ok {
+			b.Fatalf("job never applied: %+v", job)
+		}
+		if down := profile.outages[job.Merchant]; down != 0 {
+			recovery = max(recovery, at-down)
+		} else {
+			healthy++
+			if at <= 800*time.Millisecond {
+				onTime++
+			}
+		}
+	}
+	return 100 * float64(onTime) / float64(healthy), float64(posts) / float64(len(jobs)), recovery
+}

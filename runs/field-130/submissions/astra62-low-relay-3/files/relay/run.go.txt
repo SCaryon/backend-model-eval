@@ -1,0 +1,97 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type identity struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+	var report Report
+	seen := make(map[identity]bool)
+	// A present key means the merchant has one active job.
+	pending := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			delay := 40 * time.Millisecond
+			for ctx.Err() == nil {
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() != nil {
+					<-slots
+					return
+				}
+				r := post(ctx, job)
+				<-slots
+				switch r.Status {
+				case 200, 204, 422:
+					select {
+					case done <- completion{job.Merchant, r.Status}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(max(delay, r.RetryAfter)):
+				}
+				delay = min(2*delay, 200*time.Millisecond)
+			}
+		}()
+	}
+
+	closed := false
+	for ctx.Err() == nil && (!closed || len(pending) > 0) {
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				closed = true
+				continue
+			}
+			key := identity{job.Merchant, job.ID}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if queue, active := pending[job.Merchant]; active {
+				pending[job.Merchant] = append(queue, job)
+			} else {
+				pending[job.Merchant] = nil
+				start(job)
+			}
+		case c := <-done:
+			if c.status == 422 {
+				report.Rejected++
+			} else {
+				report.Delivered++
+			}
+			queue := pending[c.merchant]
+			if len(queue) == 0 {
+				delete(pending, c.merchant)
+			} else {
+				pending[c.merchant] = queue[1:]
+				start(queue[0])
+			}
+		}
+	}
+	return report, ctx.Err()
+}

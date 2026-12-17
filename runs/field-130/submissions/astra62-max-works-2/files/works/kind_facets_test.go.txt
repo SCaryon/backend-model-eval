@@ -1,0 +1,243 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func publishedKindWork(creator, id, kind string) archive.Work {
+	return archive.Work{Creator: creator, ID: id, Kind: kind, State: "published", Scope: "all"}
+}
+
+func kindRequest(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkKindError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := kindRequest(h, viewer, query)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("%s returned %d %s, want 400", query, rec.Code, rec.Body)
+	}
+	var fields map[string]string
+	if json.Unmarshal(rec.Body.Bytes(), &fields) != nil || !maps.Equal(fields, map[string]string{"error": want}) {
+		t.Fatalf("%s returned %s, want error %q", query, rec.Body, want)
+	}
+}
+
+func checkKindPage(t *testing.T, h http.Handler, viewer, query string, wantFacets map[string]int, wantIDs ...string) ([]display.Card, string) {
+	t.Helper()
+	rec := kindRequest(h, viewer, query)
+	var page struct {
+		Items  []display.Card
+		Next   *string
+		Facets json.RawMessage
+	}
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("%s returned %d %s", query, rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || page.Items == nil || page.Next == nil {
+		t.Fatalf("%s returned invalid page %s", query, rec.Body)
+	}
+	ids := make([]string, len(page.Items))
+	for i, card := range page.Items {
+		ids[i] = card.ID
+	}
+	if !slices.Equal(ids, wantIDs) {
+		t.Fatalf("%s returned IDs %q, want %q", query, ids, wantIDs)
+	}
+	if (page.Facets != nil) != (wantFacets != nil) {
+		t.Fatalf("%s returned unexpected fields in %s", query, rec.Body)
+	}
+	if wantFacets != nil {
+		var counts map[string]int
+		if json.Unmarshal(page.Facets, &counts) != nil || !maps.Equal(counts, wantFacets) {
+			t.Fatalf("%s returned facets %s, want %v", query, page.Facets, wantFacets)
+		}
+	}
+	return page.Items, *page.Next
+}
+
+func TestKindFacetValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, want string }{
+		{"limit=0&kind=Movie&facets=2&after=broken", "bad_creator"},
+		{"creator=c&limit=0&kind=Movie&facets=2&after=broken", "bad_limit"},
+		{"creator=c&kind=Movie&facets=2&after=broken", "bad_kind"},
+		{"creator=c&kind=Photo", "bad_kind"},
+		{"creator=c&kind=movie", "bad_kind"},
+		{"creator=c&kind=photo&kind=unknown", "bad_kind"},
+		{"creator=c&kind", "bad_kind"},
+		{"creator=c&kind=%20&kind=video", "bad_kind"},
+		{"creator=c&kind=,photo", "bad_kind"},
+		{"creator=c&kind=photo,", "bad_kind"},
+		{"creator=c&kind=photo,,video", "bad_kind"},
+		{"creator=c&kind=" + url.QueryEscape("photo，video"), "bad_kind"},
+		{"creator=c&kind=video&facets=2&after=broken", "bad_facets"},
+		{"creator=c&facets", "bad_facets"},
+		{"creator=c&facets=01", "bad_facets"},
+		{"creator=c&facets=%201", "bad_facets"},
+		{"creator=c&facets=0&facets=0", "bad_facets"},
+		{"creator=c&facets=1&facets=0", "bad_facets"},
+		{"creator=c&kind=other&facets=0&after=broken", "bad_cursor"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			checkKindError(t, h, "", tc.query, tc.want)
+		})
+	}
+	zero := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0}
+	if _, next := checkKindPage(t, h, "", "creator=c&facets=1", zero); next != "" {
+		t.Fatal("empty archive returned a cursor")
+	}
+}
+
+func TestSparseKindPagesWithFacets(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 60; i++ {
+		w := publishedKindWork("c", strconv.Itoa(i), "album")
+		w.Created = int64(i)
+		switch i {
+		case 49:
+			w.Source, w.ImportType = "import", 20
+		case 28:
+			w.Kind = " movie "
+		case 12:
+			w.Kind, w.FootageMS = "", 9
+		case 10:
+			w.Kind, w.FootageMS, w.AlbumSize = "", 9, 1
+		case 3:
+			w.Source, w.ImportType = "import", 99
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 55, "video": 3, "story": 0, "mix": 1, "other": 1}
+	first := "creator=c&limit=2&facets=1&kind=" + url.QueryEscape("\u3000video\t, video ") + "&kind=mix"
+	_, cursor := checkKindPage(t, h, "", first, counts, "49", "28")
+	tail := "creator=c&kind=mix,video&after=" + url.QueryEscape(cursor)
+	if _, next := checkKindPage(t, works.New(db), "", tail+"&limit=3&facets=0", nil, "12", "10"); next != "" {
+		t.Fatal("trailing nonmatching windows produced a cursor")
+	}
+	_, cursor = checkKindPage(t, h, "", tail+"&limit=1&facets=1", counts, "12")
+	end := "creator=c&kind=video&kind=mix&limit=1&facets=1&after=" + url.QueryEscape(cursor)
+	if _, next := checkKindPage(t, h, "", end, counts, "10"); next != "" {
+		t.Fatal("full final page produced a cursor")
+	}
+	if _, next := checkKindPage(t, h, "", "creator=c&kind=story&facets=1", counts); next != "" {
+		t.Fatal("empty selection produced a cursor")
+	}
+}
+
+func TestKindFacetsRespectBothRevisions(t *testing.T) {
+	db := archive.New()
+	const creator = "画&室"
+	a := publishedKindWork(creator, "a/首", "album")
+	b := publishedKindWork(creator, "b", "photo")
+	b.Title = "original"
+	c := publishedKindWork(creator, "c", "movie")
+	d := publishedKindWork(creator, "d", "remix")
+	e := publishedKindWork(creator, "e", "text")
+	e.State = "draft"
+	f := publishedKindWork(creator, "f", "unknown")
+	for _, w := range []archive.Work{b, d, e, c, a, f, publishedKindWork("elsewhere", "b", "story")} {
+		db.Put(w)
+	}
+	h := works.New(db)
+	base := "creator=" + url.QueryEscape(creator) + "&facets=1"
+	filter := base + "&kind=photo&limit=1"
+	counts := map[string]int{"photo": 2, "video": 1, "story": 0, "mix": 1, "other": 1}
+	_, cursor := checkKindPage(t, h, "", filter, counts, "a/首")
+	tail := filter + "&after=" + url.QueryEscape(cursor)
+	checkKindPage(t, h, "", tail, counts, "b")
+
+	a.Scope = "self"
+	b.Title, b.Kind = "edited", "movie"
+	c.Deleted = true
+	d.State = "draft"
+	e.State = "published"
+	for _, w := range []archive.Work{a, b, c, d, e, publishedKindWork(creator, "g", "image")} {
+		db.Put(w)
+	}
+	remaining := map[string]int{"photo": 1, "video": 0, "story": 0, "mix": 0, "other": 1}
+	cards, next := checkKindPage(t, h, "", tail, remaining, "b")
+	if cards[0].Title != "original" || cards[0].Kind != "photo" || next != "" {
+		t.Fatalf("resumed page has cards %v and cursor %q", cards, next)
+	}
+	fresh := map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 0, "other": 1}
+	cards, _ = checkKindPage(t, h, "", base, fresh, "b", "e", "f", "g")
+	if cards[0].Title != "edited" || cards[0].Kind != "video" {
+		t.Fatalf("fresh card has stale fields %+v", cards[0])
+	}
+	owner := map[string]int{"photo": 2, "video": 1, "story": 1, "mix": 1, "other": 1}
+	checkKindPage(t, h, creator, base, owner, "a/首", "b", "d", "e", "f", "g")
+}
+
+func TestExplicitAllKindsCursorBinding(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b"} {
+		w := publishedKindWork("c", id, "image")
+		w.Created = 7
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+	_, legacy := checkKindPage(t, h, "reader", "creator=c&facets=1&limit=1", counts, "a")
+	type v1Position struct {
+		V    int
+		C, U string
+		R    uint64
+		K    archive.Key
+	}
+	want := v1Position{V: 1, C: "c", U: "reader", R: 2, K: archive.Key{Created: 7, ID: "a"}}
+	var old v1Position
+	raw, err := base64.RawURLEncoding.DecodeString(legacy)
+	if err != nil || json.Unmarshal(raw, &old) != nil || old != want {
+		t.Fatalf("unfiltered cursor cannot be read as v1: %q", raw)
+	}
+	checkKindPage(t, works.New(db), "reader", "creator=c&facets=1&after="+url.QueryEscape(legacy), counts, "b")
+
+	const all = "kind=photo,video,story,mix,other"
+	_, filtered := checkKindPage(t, h, "reader", "creator=c&limit=1&"+all, nil, "a")
+	checkKindError(t, h, "reader", "creator=c&"+all+"&after="+url.QueryEscape(legacy), "bad_cursor")
+	after := "&after=" + url.QueryEscape(filtered)
+	checkKindError(t, h, "reader", "creator=c"+after, "bad_cursor")
+	checkKindError(t, h, "reader", "creator=c&kind=photo"+after, "bad_cursor")
+	checkKindError(t, h, "reader", "creator=elsewhere&"+all+after, "bad_cursor")
+	checkKindError(t, h, "owner", "creator=c&"+all+after, "bad_cursor")
+	checkKindPage(t, works.New(db), "reader", "creator=c&facets=1&kind=other,mix&kind=story,video,photo"+after, counts, "b")
+}
+
+func TestConcurrentKindCacheVariants(t *testing.T) {
+	db := archive.New()
+	labels := []string{"photo", "video", "story", "mix", "other"}
+	for _, label := range labels {
+		db.Put(publishedKindWork("c", label, label))
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 1, "other": 1}
+	for _, label := range labels {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			query := "creator=c&kind=" + label
+			for range 3 {
+				checkKindPage(t, h, "", query+"&facets=1", counts, label)
+				checkKindPage(t, h, "", query+"&facets=0", nil, label)
+			}
+		})
+	}
+}

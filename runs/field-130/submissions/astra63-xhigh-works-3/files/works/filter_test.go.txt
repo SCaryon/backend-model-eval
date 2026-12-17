@@ -1,0 +1,217 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func filterRequest(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	r.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec
+}
+
+func checkFilterError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := filterRequest(h, viewer, query)
+	var body map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != want {
+		t.Errorf("%s as %q: want 400 %s, got %d %s", query, viewer, want, rec.Code, rec.Body)
+	}
+}
+
+type facetedPage struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func facetRequest(t *testing.T, h http.Handler, viewer, query string, counts map[string]int, ids ...string) facetedPage {
+	t.Helper()
+	rec := filterRequest(h, viewer, query+"&facets=1")
+	var page facetedPage
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" ||
+		json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil {
+		t.Fatalf("%s: invalid page %d %s", query, rec.Code, rec.Body)
+	}
+	if !maps.Equal(page.Facets, counts) {
+		t.Errorf("%s: facets %v, want %v", query, page.Facets, counts)
+	}
+	if len(page.Items) != len(ids) {
+		t.Fatalf("%s: items %v, want IDs %v", query, page.Items, ids)
+	}
+	for i, id := range ids {
+		if page.Items[i].ID != id {
+			t.Fatalf("%s: items %v, want IDs %v", query, page.Items, ids)
+		}
+	}
+	return page
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	checkFilterError(t, h, "", "limit=0&kind=&facets=x&after=!", "bad_creator")
+	checkFilterError(t, h, "", "creator=a&limit=0&kind=&facets=x&after=!", "bad_limit")
+	for _, kind := range []string{"", ",mix", "photo,", "photo,%09,video", "photo&kind=", "Photo", "album", "movie", "mix&kind=unknown"} {
+		checkFilterError(t, h, "", "creator=a&kind="+kind+"&facets=x&after=!", "bad_kind")
+	}
+	for _, facets := range []string{"", "01", "true", "1+", "2", "0&facets=0", "1&facets=0"} {
+		checkFilterError(t, h, "", "creator=a&kind=mix&facets="+facets+"&after=!", "bad_facets")
+	}
+	checkFilterError(t, h, "", "creator=a&kind=mix&facets=0&after=!", "bad_cursor")
+	empty := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0}
+	if p := facetRequest(t, h, "", "creator=a&kind=mix", empty); p.Next != "" {
+		t.Fatal(p)
+	}
+}
+
+func TestSparseKindPages(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 40; i++ {
+		w := archive.Work{Creator: "cat", ID: fmt.Sprintf("%02d", i), Created: 7, State: "published", Scope: "all", Kind: "text"}
+		switch i {
+		case 2:
+			w.Kind = " Album "
+		case 19:
+			w.Source, w.ImportType, w.Kind = "import", 20, "photo"
+		case 31:
+			w.Kind, w.AlbumSize = "", 2
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 37, "mix": 0, "other": 0}
+	query := "creator=cat&limit=1&kind=" + url.QueryEscape("　photo, photo ") + "&kind=video"
+	first := facetRequest(t, h, "", query, counts, "02")
+	if first.Next == "" || first.Items[0].Kind != "photo" {
+		t.Fatal(first)
+	}
+	after := "&after=" + url.QueryEscape(first.Next)
+	tail := "creator=cat&limit=2&kind=video,%09photo" + after
+	p := facetRequest(t, works.New(db), "", tail, counts, "19", "31")
+	if p.Next != "" || p.Items[0].Kind != "video" {
+		t.Fatal(p)
+	}
+	// Reuse the token, switching facets off and changing the page size.
+	middle := oldRequest(t, h, "", query+after+"&facets=0", 200)
+	if len(middle.Items) != 1 || middle.Items[0].ID != "19" || middle.Next == "" {
+		t.Fatal(middle)
+	}
+	last := facetRequest(t, h, "", query+"&after="+url.QueryEscape(middle.Next), counts, "31")
+	if last.Next != "" {
+		t.Fatal(last)
+	}
+	if none := facetRequest(t, h, "", "creator=cat&limit=1&kind=mix", counts); none.Next != "" {
+		t.Fatal(none)
+	}
+	checkFilterError(t, h, "", "creator=cat&kind=photo"+after, "bad_cursor")
+	checkFilterError(t, h, "cat", query+after, "bad_cursor")
+	checkFilterError(t, h, "", "creator=dog&kind=photo,video"+after, "bad_cursor")
+}
+
+func TestExplicitAllKindsAndV1(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"p", "q"} {
+		db.Put(archive.Work{Creator: "cat", ID: id, Created: 22, Kind: "photo", State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	const base = "creator=cat&limit=1"
+	const all = "&kind=photo,video,story,mix,other"
+	v1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"cat","u":"","r":2,"k":{"Created":22,"ID":"p"}}`))
+	counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+	if p := facetRequest(t, h, "", base, counts, "p"); p.Next != v1 {
+		t.Fatalf("unexpected v1 cursor %q", p.Next)
+	}
+	facetRequest(t, h, "", base+"&after="+v1, counts, "q")
+	filtered := facetRequest(t, h, "", base+all, counts, "p")
+	checkFilterError(t, h, "", base+all+"&after="+v1, "bad_cursor")
+	checkFilterError(t, h, "", base+"&after="+url.QueryEscape(filtered.Next), "bad_cursor")
+	facetRequest(t, h, "", base+all+"&after="+url.QueryEscape(filtered.Next), counts, "q")
+}
+
+func TestFacetSnapshotAndRevocations(t *testing.T) {
+	db := archive.New()
+	a := archive.Work{Creator: "cat", ID: "a", Created: 6, State: "published", Scope: "all", Kind: "photo"}
+	b, c, d, e, f := a, a, a, a, a
+	b.ID, b.Title, b.Source, b.ImportType = "b", "original", "import", 20
+	c.ID, c.Scope = "c", "self"
+	d.ID, d.Kind = "d", "movie"
+	e.ID, e.Kind, e.FootageMS, e.AlbumSize = "e", "", 3, 1
+	f.ID, f.Kind = "f", "unknown"
+	for _, row := range []archive.Work{a, b, c, d, e, f} {
+		db.Put(row)
+	}
+	h := works.New(db)
+	const base = "creator=cat&kind=photo,video"
+	before := map[string]int{"photo": 1, "video": 2, "story": 0, "mix": 1, "other": 1}
+	first := facetRequest(t, h, "", base+"&limit=1", before, "a")
+	tail := base + "&after=" + url.QueryEscape(first.Next)
+	facetRequest(t, h, "", tail, before, "b", "d")
+
+	a.Scope = "self" // A previous page also contributes to the totals.
+	b.Title, b.ImportType = "edited", 10
+	c.Scope = "all"
+	d.State = "draft"
+	e.Deleted = true
+	newPhoto := c
+	newPhoto.ID, newPhoto.Created = "new", 7
+	for _, row := range []archive.Work{a, b, c, d, e, newPhoto} {
+		db.Put(row)
+	}
+	after := map[string]int{"photo": 0, "video": 1, "story": 0, "mix": 0, "other": 1}
+	for _, srv := range []http.Handler{h, works.New(db)} {
+		p := facetRequest(t, srv, "", tail, after, "b")
+		if p.Next != "" || p.Items[0].Kind != "video" || p.Items[0].Title != "original" {
+			t.Fatal(p)
+		}
+	}
+	fresh := map[string]int{"photo": 3, "video": 0, "story": 0, "mix": 0, "other": 1}
+	p := facetRequest(t, h, "", base, fresh, "new", "b", "c")
+	if p.Items[1].Title != "edited" || p.Items[1].Kind != "photo" {
+		t.Fatal(p)
+	}
+	owner := map[string]int{"photo": 4, "video": 1, "story": 0, "mix": 0, "other": 1}
+	facetRequest(t, h, "cat", base, owner, "new", "a", "b", "c", "d")
+}
+
+func TestConcurrentFilterCache(t *testing.T) {
+	db := archive.New()
+	for _, creator := range []string{"a", "b"} {
+		for _, kind := range []string{"photo", "mix", "other"} {
+			db.Put(archive.Work{Creator: creator, ID: kind, Title: creator, Kind: kind, State: "published", Scope: "all"})
+		}
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 0, "story": 0, "mix": 1, "other": 1}
+	for i := 0; i < 24; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			creator := []string{"a", "b"}[i%2]
+			kind := []string{"photo", "mix", "other"}[i%3]
+			query := "creator=" + creator + "&kind=" + kind
+			if i%4 < 2 {
+				p := facetRequest(t, h, "", query, counts, kind)
+				if p.Items[0].Title != creator || p.Next != "" {
+					t.Fatal(p)
+				}
+			} else {
+				p := oldRequest(t, h, "", query, 200)
+				if len(p.Items) != 1 || p.Items[0].ID != kind || p.Items[0].Title != creator || p.Next != "" {
+					t.Fatal(p)
+				}
+			}
+		})
+	}
+}

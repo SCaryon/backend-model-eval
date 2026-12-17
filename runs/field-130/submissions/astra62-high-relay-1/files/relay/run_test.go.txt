@@ -1,0 +1,132 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+func TestStreamingMerchantIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	first := relay.Job{Merchant: "a:b", ID: "c", Body: "first"}
+	second := relay.Job{Merchant: "a:b", ID: "next", Body: "second"}
+	other := relay.Job{Merchant: "a", ID: "b:c", Body: "other"}
+	sharedID := relay.Job{Merchant: "a", ID: "c", Body: "shared ID"}
+
+	input := make(chan relay.Job, 8)
+	input <- first
+	input <- second
+	firstStarted := make(chan struct{})
+	healthyDone := make(chan struct{})
+	go func() {
+		defer close(input)
+		select {
+		case <-ctx.Done():
+			return
+		case <-firstStarted:
+		}
+		for _, job := range []relay.Job{first, second, other, sharedID} {
+			input <- job
+		}
+		select {
+		case <-healthyDone:
+			input <- other
+		case <-ctx.Done():
+		}
+	}()
+
+	var mu sync.Mutex
+	var hot, healthy []relay.Job
+	var earliest time.Time
+	report, err := relay.Run(ctx, input, func(ctx context.Context, job relay.Job) relay.Result {
+		mu.Lock()
+		defer mu.Unlock()
+		if job.Merchant == other.Merchant {
+			healthy = append(healthy, job)
+			if len(healthy) == 2 {
+				close(healthyDone)
+			}
+			return relay.Result{Status: 204}
+		}
+		hot = append(hot, job)
+		if time.Now().Before(earliest) {
+			t.Error("merchant retried before its deadline")
+		}
+		switch len(hot) {
+		case 1:
+			close(firstStarted)
+			// Hold the first Post open until the other merchant finishes.
+			mu.Unlock()
+			select {
+			case <-healthyDone:
+			case <-ctx.Done():
+			}
+			mu.Lock()
+			earliest = time.Now().Add(70 * time.Millisecond)
+			return relay.Result{Status: 429, RetryAfter: 70 * time.Millisecond}
+		case 2:
+			earliest = time.Now().Add(40 * time.Millisecond)
+			return relay.Result{Status: 503}
+		case 3:
+			return relay.Result{Status: 422}
+		default:
+			return relay.Result{Status: 200}
+		}
+	})
+	if err != nil || report != (relay.Report{Delivered: 3, Rejected: 1}) {
+		t.Fatalf("report = %+v, err = %v", report, err)
+	}
+	if !reflect.DeepEqual(hot, []relay.Job{first, first, first, second}) ||
+		!reflect.DeepEqual(healthy, []relay.Job{other, sharedID}) {
+		t.Fatalf("unexpected deliveries: hot %v, healthy %v", hot, healthy)
+	}
+}
+
+func TestCancelWithFourActiveMerchants(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := make(chan relay.Job, 12)
+	for _, merchant := range "abcdefghijkl" {
+		input <- relay.Job{Merchant: string(merchant), ID: "1"}
+	}
+	started := make(chan struct{}, cap(input))
+	exited := make(chan struct{}, cap(input))
+	done := make(chan error, 1)
+	go func() {
+		_, err := relay.Run(ctx, input, func(ctx context.Context, _ relay.Job) relay.Result {
+			started <- struct{}{}
+			<-ctx.Done()
+			exited <- struct{}{}
+			return relay.Result{}
+		})
+		done <- err
+	}()
+	timeout := time.After(2 * time.Second)
+	for range 4 {
+		select {
+		case <-started:
+		case <-timeout:
+			t.Fatal("four independent callbacks did not start")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("more than four concurrent callbacks")
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || len(exited) != 4 || len(started) != 0 {
+			t.Fatalf("err = %v, exits = %d, extra starts = %d", err, len(exited), len(started))
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("Run did not return promptly after cancellation")
+	}
+}

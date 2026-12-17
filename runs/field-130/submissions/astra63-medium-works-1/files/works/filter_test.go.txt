@@ -1,0 +1,134 @@
+package works_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func requestWorks(t *testing.T, h http.Handler, query string, wantErr string) works.Page {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/works?"+query, nil))
+	if wantErr != "" {
+		var body map[string]string
+		if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != wantErr {
+			t.Fatalf("%s: want %s, got %d %s", query, wantErr, rec.Code, rec.Body)
+		}
+		return works.Page{}
+	}
+	var p works.Page
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &p) != nil || p.Items == nil {
+		t.Fatalf("%s: got %d %s", query, rec.Code, rec.Body)
+	}
+	return p
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	for q, want := range map[string]string{
+		"limit=0&kind=":                          "bad_creator",
+		"creator=a&limit=0&kind=":                "bad_limit",
+		"creator=a&kind=photo,&facets=x&after=x": "bad_kind",
+		"creator=a&kind=video&kind=+":            "bad_kind",
+		"creator=a&kind=Photo":                   "bad_kind",
+		"creator=a&kind=movie":                   "bad_kind",
+		"creator=a&facets=1&facets=1":            "bad_facets",
+		"creator=a&facets=+1&after=x":            "bad_facets",
+		"creator=a&facets":                       "bad_facets",
+		"creator=a&kind=mix&facets=0&after=x":    "bad_cursor",
+	} {
+		requestWorks(t, h, q, want)
+	}
+}
+
+func TestSparseKindsAndSnapshotFacets(t *testing.T) {
+	db := archive.New()
+	row := archive.Work{Creator: "a", State: "published", Scope: "all", Kind: "text"}
+	for i := 0; i < 22; i++ {
+		row.ID = fmt.Sprint(i)
+		row.Created = int64(i)
+		db.Put(row)
+	}
+	first := archive.Work{Creator: "a", ID: "22", Created: 22, State: "published", Scope: "all", Kind: "album"}
+	last := archive.Work{Creator: "a", ID: "0", State: "published", Scope: "all", Source: "import", ImportType: 20, Kind: "photo", Title: "old"}
+	db.Put(first)
+	db.Put(last)
+	h := works.New(db)
+	const base = "creator=a&limit=1"
+	const filter = "&kind=+video,photo+&kind=photo"
+	p := requestWorks(t, h, base+filter+"&facets=1", "")
+	counts := map[string]int{"photo": 1, "video": 1, "story": 21, "other": 0, "mix": 0}
+	if len(p.Items) != 1 || p.Items[0].ID != "22" || p.Next == "" || !maps.Equal(p.Facets, counts) {
+		t.Fatal(p)
+	}
+	if got := oldRequest(t, h, "", base+filter+"&facets=0", 200); got.Next != p.Next {
+		t.Fatal(got)
+	}
+	if got := oldRequest(t, h, "", base+"&kind=video", 200); len(got.Items) != 1 || got.Items[0].ID != "0" || got.Next != "" {
+		t.Fatal(got)
+	}
+	const all = "&kind=photo,video,story,mix,other"
+	legacy := oldRequest(t, h, "", base, 200)
+	requestWorks(t, h, base+all+"&after="+legacy.Next, "bad_cursor")
+	for _, f := range []string{"", "&kind=photo", all} {
+		requestWorks(t, h, base+f+"&after="+p.Next, "bad_cursor")
+	}
+	tail := "creator=a&kind=photo,video&facets=1&after=" + p.Next
+	check := func(handler http.Handler) {
+		t.Helper()
+		got := requestWorks(t, handler, tail, "")
+		if len(got.Items) != 1 || got.Items[0].Title != "old" || got.Items[0].Kind != "video" || got.Next != "" || !maps.Equal(got.Facets, counts) {
+			t.Fatal(got)
+		}
+	}
+	check(works.New(db))
+	check(h)
+	first.Scope = "self"
+	db.Put(first)
+	last.ImportType = 10
+	last.Title = "edited"
+	db.Put(last)
+	row.ID = "new"
+	db.Put(row)
+	counts["photo"] = 0
+	check(h)
+	last.Deleted = true
+	db.Put(last)
+	counts["video"] = 0
+	if got := requestWorks(t, h, tail, ""); len(got.Items) != 0 || got.Next != "" || !maps.Equal(got.Facets, counts) {
+		t.Fatal(got)
+	}
+}
+
+func TestConcurrentFilterCache(t *testing.T) {
+	db := archive.New()
+	for _, kind := range []string{"photo", "video"} {
+		db.Put(archive.Work{Creator: "a", ID: kind, Kind: kind, State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	for i := range 16 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			kind := []string{"photo", "video"}[i%2]
+			q := "creator=a&kind=" + kind
+			if i%4 < 2 {
+				p := oldRequest(t, h, "", q, 200)
+				if len(p.Items) != 1 || p.Items[0].Kind != kind || p.Next != "" {
+					t.Fatal(p)
+				}
+				return
+			}
+			p := requestWorks(t, h, q+"&facets=1", "")
+			if len(p.Items) != 1 || p.Items[0].Kind != kind || p.Next != "" || p.Facets["photo"] != 1 || p.Facets["video"] != 1 {
+				t.Fatal(p)
+			}
+		})
+	}
+}

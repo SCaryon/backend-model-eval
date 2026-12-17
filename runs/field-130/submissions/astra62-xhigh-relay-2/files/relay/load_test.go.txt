@@ -1,0 +1,121 @@
+package relay_test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+func TestMerchantBacklogRecovery(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name          string
+		total         int
+		backlogs      []int
+		recoveries    []time.Duration
+		normal, fault time.Duration
+	}{
+		{"burst", 120, nil, nil, 8 * ms, 0},
+		{"one_backlog", 134, []int{42}, []time.Duration{1200 * ms}, 8 * ms, 47 * ms},
+		{"two_backlogs", 158, []int{35, 29}, []time.Duration{1150 * ms, 1600 * ms}, 9 * ms, 38 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			recovery := make(map[string]time.Duration)
+			var counts [12]int
+			hotCount := copy(counts[:], tc.backlogs)
+			healthy := tc.total
+			for i, count := range tc.backlogs {
+				recovery[fmt.Sprint(i)] = tc.recoveries[i]
+				healthy -= count
+			}
+			for j := 0; j < healthy; j++ {
+				counts[hotCount+j%(len(counts)-hotCount)]++
+			}
+			in := make(chan relay.Job, 200)
+			var late []relay.Job
+			for i, count := range counts {
+				merchant := fmt.Sprint(i)
+				for j := 0; j < count; j++ {
+					job := relay.Job{Merchant: merchant, ID: fmt.Sprint(j), Body: "event"}
+					if j == count-1 {
+						late = append(late, job, job)
+					} else {
+						in <- job
+					}
+				}
+			}
+
+			// Each throttled healthy merchant has one temporary failure.
+			limits := map[string]relay.Result{}
+			if len(tc.backlogs) == 2 {
+				limits["2"] = relay.Result{Status: 429, RetryAfter: 220 * ms}
+				limits["3"] = relay.Result{Status: 503, RetryAfter: 160 * ms}
+				limits["4"] = relay.Result{Status: 429, RetryAfter: 120 * ms}
+				limits["5"] = relay.Result{Status: 429, RetryAfter: 80 * ms}
+			}
+			var mu sync.Mutex
+			attempts := 0
+			completed := make(map[relay.Job]time.Duration)
+			start := time.Now()
+			done := runAsync(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+				failed := time.Since(start) < recovery[job.Merchant]
+				mu.Lock()
+				attempts++
+				result, limited := limits[job.Merchant]
+				delete(limits, job.Merchant)
+				mu.Unlock()
+				delay := tc.normal
+				if failed {
+					delay = tc.fault
+					result = relay.Result{Status: 503}
+				} else if !limited {
+					result = relay.Result{Status: 200}
+				}
+				select {
+				case <-ctx.Done():
+					return relay.Result{}
+				case <-time.After(delay):
+				}
+				if result.Status == 200 {
+					elapsed := time.Since(start)
+					mu.Lock()
+					if _, duplicate := completed[job]; duplicate {
+						t.Errorf("duplicate success for %+v", job)
+					}
+					completed[job] = elapsed
+					mu.Unlock()
+				}
+				return result
+			})
+			time.Sleep(185 * ms)
+			for _, job := range late {
+				in <- job
+			}
+			close(in)
+			got := <-done
+			if got.err != nil || got.report != (relay.Report{Delivered: tc.total}) || len(completed) != tc.total {
+				t.Fatalf("result %+v, observed %d unique successes", got, len(completed))
+			}
+			onTime := 0
+			var longestRecovery time.Duration
+			for job, elapsed := range completed {
+				if restored, hot := recovery[job.Merchant]; hot {
+					longestRecovery = max(longestRecovery, elapsed-restored)
+				} else if elapsed <= 800*ms {
+					onTime++
+				}
+			}
+			t.Logf("healthy within 800ms: %d/%d, calls: %d/%d, longest recovery: %v",
+				onTime, healthy, attempts, tc.total, longestRecovery.Round(ms))
+			if onTime*100 < healthy*95 || attempts*100 > tc.total*120 || longestRecovery > time.Second {
+				t.Fatal("missed backlog performance target")
+			}
+		})
+	}
+}

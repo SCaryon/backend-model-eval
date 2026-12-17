@@ -1,0 +1,206 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"notify/relay"
+)
+
+func TestMerchantIdentityAcrossBatches(t *testing.T) {
+	first := relay.Job{Merchant: "a:b", ID: "c", Body: "one"}
+	next := relay.Job{Merchant: "a:b", ID: "d", Body: "two"}
+	shared := relay.Job{Merchant: "a", ID: "c", Body: "three"}
+	collision := relay.Job{Merchant: "a", ID: "b:c", Body: "four"}
+	want := map[string][]relay.Job{"a:b": {first, next}, "a": {shared, collision}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for range 2 { // Each Run must start with a fresh set of identities.
+		in := make(chan relay.Job, 6)
+		in <- first
+		in <- next
+		in <- next
+		var mu sync.Mutex
+		got := make(map[string][]relay.Job)
+		report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+			mu.Lock()
+			defer mu.Unlock()
+			got[j.Merchant] = append(got[j.Merchant], j)
+			if j == first {
+				return relay.Result{Status: 422}
+			}
+			if j == next && len(got[j.Merchant]) == 2 {
+				// The input stays open until the first rejection has been processed.
+				in <- first
+				in <- shared
+				in <- collision
+				close(in)
+			}
+			return relay.Result{Status: 204}
+		})
+		if err != nil || report != (relay.Report{Delivered: 3, Rejected: 1}) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("calls = %v, report = %+v, err = %v", got, report, err)
+		}
+	}
+}
+
+func TestRetryKeepsQueueHead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	first := relay.Job{Merchant: "shop", ID: "A"}
+	next := relay.Job{Merchant: "shop", ID: "B"}
+	in := make(chan relay.Job, 3)
+	in <- first
+	in <- next
+	failures := []relay.Result{
+		{Status: 503},
+		{Status: 429, RetryAfter: 110 * time.Millisecond},
+		{Status: 503},
+		{Status: 429},
+		{Status: 503, RetryAfter: 220 * time.Millisecond},
+	}
+	var mu sync.Mutex
+	var calls []relay.Job
+	var earliest time.Time
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		start := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		if start.Before(earliest) {
+			t.Errorf("%s started %v early", j.ID, earliest.Sub(start))
+		}
+		attempt := len(calls)
+		calls = append(calls, j)
+		if attempt == 1 {
+			in <- first // Duplicate during retry.
+			close(in)
+		}
+		if attempt < len(failures) {
+			time.Sleep(10 * time.Millisecond)
+			result := failures[attempt]
+			earliest = time.Now().Add(max(40*time.Millisecond, result.RetryAfter))
+			return result
+		}
+		return relay.Result{Status: 200}
+	})
+	want := []relay.Job{first, first, first, first, first, first, next}
+	if err != nil || !reflect.DeepEqual(calls, want) || report != (relay.Report{Delivered: 2}) {
+		t.Fatalf("calls = %v, report = %+v, err = %v", calls, report, err)
+	}
+}
+
+func TestBackoffReleasesAllSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	in := make(chan relay.Job, 4)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		in <- relay.Job{Merchant: name, ID: "1"}
+	}
+	var mu sync.Mutex
+	failed := make(map[string]bool)
+	recovered := false
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		mu.Lock()
+		defer mu.Unlock()
+		if j.Merchant == "healthy" {
+			recovered = true
+		}
+		if recovered {
+			return relay.Result{Status: 200}
+		}
+		// Recovery depends on a new merchant being served while all four retry.
+		if !failed[j.Merchant] {
+			failed[j.Merchant] = true
+			if len(failed) == 4 {
+				in <- relay.Job{Merchant: "healthy", ID: "1"}
+				close(in)
+			}
+		}
+		return relay.Result{Status: 503}
+	})
+	if err != nil || report != (relay.Report{Delivered: 5}) {
+		t.Fatalf("report = %+v, err = %v", report, err)
+	}
+}
+
+func TestCancelWaitsForInFlightPosts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	in := make(chan relay.Job, 16)
+	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		in <- relay.Job{Merchant: name, ID: "first"}
+		in <- relay.Job{Merchant: name, ID: "second"}
+	}
+	close(in)
+	var mu sync.Mutex
+	started := make(map[string]bool)
+	exited := 0
+	_, err := relay.Run(ctx, in, func(ctx context.Context, j relay.Job) relay.Result {
+		mu.Lock()
+		if ctx.Err() != nil || started[j.Merchant] || j.ID != "first" {
+			t.Errorf("unexpected call %+v", j)
+		}
+		started[j.Merchant] = true
+		mu.Unlock()
+
+		<-ctx.Done()
+		time.Sleep(10 * time.Millisecond) // Simulate cleanup after cancellation.
+		mu.Lock()
+		exited++
+		mu.Unlock()
+		return relay.Result{}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(deadline) > 300*time.Millisecond {
+		t.Fatalf("returned %v after deadline, err = %v", time.Since(deadline), err)
+	}
+	if len(started) != 4 || exited != len(started) {
+		t.Fatalf("started = %v, exited = %d", started, exited)
+	}
+}
+
+func TestCancelDuringBackoffWithOpenInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	in := make(chan relay.Job, 1)
+	in <- relay.Job{Merchant: "shop", ID: "1"}
+	calls := 0
+	canceled := make(chan time.Time, 1)
+	_, err := relay.Run(ctx, in, func(context.Context, relay.Job) relay.Result {
+		calls++
+		if calls == 1 {
+			time.AfterFunc(20*time.Millisecond, func() {
+				canceled <- time.Now()
+				cancel()
+			})
+		}
+		return relay.Result{Status: 429, RetryAfter: 350 * time.Millisecond}
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("calls = %d, err = %v", calls, err)
+	}
+	if elapsed := time.Since(<-canceled); elapsed > 300*time.Millisecond {
+		t.Fatalf("returned %v after cancellation", elapsed)
+	}
+}
+
+func TestAlreadyCanceledLeavesInputUntouched(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	in := make(chan relay.Job, 1)
+	in <- relay.Job{Merchant: "shop", ID: "1"}
+	_, err := relay.Run(ctx, in, func(context.Context, relay.Job) relay.Result {
+		t.Error("unexpected post after cancellation")
+		return relay.Result{}
+	})
+	if !errors.Is(err, context.Canceled) || len(in) != 1 {
+		t.Fatalf("unread = %d, err = %v", len(in), err)
+	}
+}

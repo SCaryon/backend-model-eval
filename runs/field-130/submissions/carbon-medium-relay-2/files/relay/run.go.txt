@@ -1,0 +1,319 @@
+package relay
+
+import (
+	"container/heap"
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	queue      []Job
+	inFlight   bool
+	backingOff bool
+	queued     bool
+	failCount  int
+	wakeAt     time.Time
+	heapIdx    int
+}
+
+type backoffHeap []*merchantState
+
+func (h backoffHeap) Len() int           { return len(h) }
+func (h backoffHeap) Less(i, j int) bool { return h[i].wakeAt.Before(h[j].wakeAt) }
+func (h backoffHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+
+func (h *backoffHeap) Push(x any) {
+	m := x.(*merchantState)
+	m.heapIdx = len(*h)
+	*h = append(*h, m)
+}
+
+func (h *backoffHeap) Pop() any {
+	old := *h
+	n := len(old)
+	m := old[n-1]
+	old[n-1] = nil
+	m.heapIdx = -1
+	*h = old[:n-1]
+	return m
+}
+
+type workReq struct {
+	merchant *merchantState
+	job      Job
+}
+
+type postOutcome struct {
+	merchant   *merchantState
+	result     Result
+	finishedAt time.Time
+}
+
+func retryBackoff(failCount int, retryAfter time.Duration) time.Duration {
+	var d time.Duration
+	switch {
+	case failCount <= 1:
+		d = minRetryDelay
+	case failCount == 2:
+		d = 80 * time.Millisecond
+	case failCount == 3:
+		d = 150 * time.Millisecond
+	default:
+		d = 220 * time.Millisecond
+	}
+	if retryAfter > d {
+		d = retryAfter
+	}
+	if d < minRetryDelay {
+		d = minRetryDelay
+	}
+	return d
+}
+
+// Run delivers unique (Merchant, ID) notifications concurrently across merchants
+// while preserving per-merchant FIFO completion order and bounded concurrency.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	var (
+		report       Report
+		seen         = make(map[jobKey]struct{})
+		merchants    = make(map[string]*merchantState)
+		normalReady  []*merchantState
+		retryReady   []*merchantState
+		normalStreak int
+		bHeap        backoffHeap
+		retryTimer   *time.Timer
+		timerC       <-chan time.Time
+		armedWake    time.Time
+		pendingJobs  int
+		inFlight     int
+		spawned      int
+		inCh         = input
+		workCh       = make(chan workReq, maxGlobalInFlight)
+		doneCh       = make(chan postOutcome, maxGlobalInFlight)
+		wg           sync.WaitGroup
+	)
+
+	cleanup := func(rep Report, err error) (Report, error) {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		close(workCh)
+		wg.Wait()
+		return rep, err
+	}
+
+	startWorker := func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for req := range workCh {
+				var res Result
+				if ctx.Err() == nil {
+					res = post(ctx, req.job)
+				}
+				doneCh <- postOutcome{
+					merchant:   req.merchant,
+					result:     res,
+					finishedAt: time.Now(),
+				}
+			}
+		}()
+	}
+
+	enqueueReady := func(m *merchantState) {
+		if m.queued || m.inFlight || m.backingOff || len(m.queue) == 0 {
+			return
+		}
+		m.queued = true
+		if m.failCount >= 2 {
+			retryReady = append(retryReady, m)
+		} else {
+			normalReady = append(normalReady, m)
+		}
+	}
+
+	popReady := func() *merchantState {
+		takeRetry := len(retryReady) > 0 && (len(normalReady) == 0 || normalStreak >= 8)
+		var m *merchantState
+		if takeRetry {
+			m = retryReady[0]
+			retryReady[0] = nil
+			retryReady = retryReady[1:]
+			if len(retryReady) == 0 {
+				retryReady = retryReady[:0]
+			}
+			normalStreak = 0
+		} else if len(normalReady) > 0 {
+			m = normalReady[0]
+			normalReady[0] = nil
+			normalReady = normalReady[1:]
+			if len(normalReady) == 0 {
+				normalReady = normalReady[:0]
+			}
+			if len(retryReady) > 0 {
+				normalStreak++
+			} else {
+				normalStreak = 0
+			}
+		} else {
+			return nil
+		}
+		m.queued = false
+		return m
+	}
+
+	armTimer := func(now time.Time) {
+		for len(bHeap) > 0 && !now.Before(bHeap[0].wakeAt) {
+			m := heap.Pop(&bHeap).(*merchantState)
+			m.backingOff = false
+			enqueueReady(m)
+		}
+		if len(bHeap) == 0 {
+			if retryTimer != nil {
+				retryTimer.Stop()
+			}
+			timerC = nil
+			armedWake = time.Time{}
+			return
+		}
+		nextWake := bHeap[0].wakeAt
+		if timerC != nil && armedWake.Equal(nextWake) {
+			return
+		}
+		wait := nextWake.Sub(now)
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(wait)
+		} else {
+			retryTimer.Reset(wait)
+		}
+		timerC = retryTimer.C
+		armedWake = nextWake
+	}
+
+	dispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		for inFlight < maxGlobalInFlight {
+			m := popReady()
+			if m == nil {
+				return
+			}
+			m.inFlight = true
+			inFlight++
+			if spawned < inFlight {
+				spawned++
+				startWorker()
+			}
+			workCh <- workReq{
+				merchant: m,
+				job:      m.queue[0],
+			}
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return cleanup(Report{}, err)
+		}
+		armTimer(time.Now())
+		dispatch()
+		if inCh == nil && pendingJobs == 0 {
+			return cleanup(report, nil)
+		}
+		if err := ctx.Err(); err != nil {
+			return cleanup(Report{}, err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return cleanup(Report{}, ctx.Err())
+
+		case job, ok := <-inCh:
+			if err := ctx.Err(); err != nil {
+				return cleanup(Report{}, err)
+			}
+			if !ok {
+				inCh = nil
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			pendingJobs++
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{heapIdx: -1}
+				merchants[job.Merchant] = m
+			}
+			m.queue = append(m.queue, job)
+			enqueueReady(m)
+
+		case out := <-doneCh:
+			inFlight--
+			m := out.merchant
+			m.inFlight = false
+			if err := ctx.Err(); err != nil {
+				return cleanup(Report{}, err)
+			}
+			switch out.result.Status {
+			case 200, 204:
+				report.Delivered++
+				pendingJobs--
+				m.failCount = 0
+				m.queue[0] = Job{}
+				m.queue = m.queue[1:]
+				if len(m.queue) == 0 {
+					m.queue = nil
+				} else {
+					enqueueReady(m)
+				}
+			case 422:
+				report.Rejected++
+				pendingJobs--
+				m.failCount = 0
+				m.queue[0] = Job{}
+				m.queue = m.queue[1:]
+				if len(m.queue) == 0 {
+					m.queue = nil
+				} else {
+					enqueueReady(m)
+				}
+			default:
+				m.failCount++
+				delay := retryBackoff(m.failCount, out.result.RetryAfter)
+				m.wakeAt = out.finishedAt.Add(delay)
+				m.backingOff = true
+				heap.Push(&bHeap, m)
+			}
+
+		case <-timerC:
+			timerC = nil
+			armedWake = time.Time{}
+			if err := ctx.Err(); err != nil {
+				return cleanup(Report{}, err)
+			}
+		}
+	}
+}

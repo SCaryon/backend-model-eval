@@ -1,0 +1,227 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxInFlight   = 4
+	minRetryDelay = 40 * time.Millisecond
+	maxBackoff    = 250 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantQueue struct {
+	name                string
+	jobs                []Job
+	inFlight            bool
+	backingOff          bool
+	consecutiveFailures int
+	backoffTimer        *time.Timer
+}
+
+type postOutcome struct {
+	merchant string
+	res      Result
+}
+
+func retryDelay(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	backoff := minRetryDelay
+	for i := 1; i < consecutiveFailures && backoff < maxBackoff; i++ {
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+	if retryAfter > backoff {
+		return retryAfter
+	}
+	return backoff
+}
+
+func scheduleWakeup(done <-chan struct{}, wakeups chan<- string, merchant string, delay time.Duration) *time.Timer {
+	readyAt := time.Now().Add(delay)
+	return time.AfterFunc(delay, func() {
+		for {
+			rem := time.Until(readyAt)
+			if rem <= 0 {
+				break
+			}
+			t := time.NewTimer(rem)
+			select {
+			case <-done:
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+		select {
+		case wakeups <- merchant:
+		case <-done:
+		}
+	})
+}
+
+// Run delivers notifications concurrently across merchants while preserving
+// per-merchant ordering, global concurrency limits, deduplication, and backoff.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	var (
+		report      Report
+		seen        = make(map[jobKey]struct{})
+		merchants   = make(map[string]*merchantQueue)
+		ready       []*merchantQueue
+		inFlight    int
+		pendingJobs int
+		inputClosed bool
+
+		in      = input
+		results = make(chan postOutcome, maxInFlight)
+		wakeups = make(chan string, 32)
+		done    = make(chan struct{})
+		wg      sync.WaitGroup
+	)
+
+	stopAllTimers := func() {
+		close(done)
+		for _, mq := range merchants {
+			if mq.backoffTimer != nil {
+				mq.backoffTimer.Stop()
+				mq.backoffTimer = nil
+			}
+		}
+	}
+
+	dispatch := func() {
+		for inFlight < maxInFlight && len(ready) > 0 && ctx.Err() == nil {
+			mq := ready[0]
+			ready[0] = nil
+			ready = ready[1:]
+			if len(ready) == 0 {
+				ready = ready[:0]
+			}
+
+			mq.inFlight = true
+			inFlight++
+			job := mq.jobs[0]
+
+			wg.Add(1)
+			go func(merchant string, j Job) {
+				defer wg.Done()
+				res := post(ctx, j)
+				results <- postOutcome{merchant: merchant, res: res}
+			}(mq.name, job)
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			stopAllTimers()
+			wg.Wait()
+			return Report{}, err
+		}
+		if inputClosed && pendingJobs == 0 {
+			stopAllTimers()
+			wg.Wait()
+			return report, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			stopAllTimers()
+			wg.Wait()
+			return Report{}, ctx.Err()
+
+		case job, ok := <-in:
+			if !ok {
+				in = nil
+				inputClosed = true
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				stopAllTimers()
+				wg.Wait()
+				return Report{}, err
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			pendingJobs++
+
+			mq, exists := merchants[job.Merchant]
+			if !exists {
+				mq = &merchantQueue{name: job.Merchant}
+				merchants[job.Merchant] = mq
+			}
+			mq.jobs = append(mq.jobs, job)
+			if !mq.inFlight && !mq.backingOff && len(mq.jobs) == 1 {
+				ready = append(ready, mq)
+			}
+			dispatch()
+
+		case out := <-results:
+			inFlight--
+			if err := ctx.Err(); err != nil {
+				stopAllTimers()
+				wg.Wait()
+				return Report{}, err
+			}
+			mq := merchants[out.merchant]
+			mq.inFlight = false
+
+			switch out.res.Status {
+			case 200, 204:
+				report.Delivered++
+				mq.consecutiveFailures = 0
+				pendingJobs--
+				mq.jobs[0] = Job{}
+				mq.jobs = mq.jobs[1:]
+				if len(mq.jobs) == 0 {
+					mq.jobs = nil
+				} else {
+					ready = append(ready, mq)
+				}
+			case 422:
+				report.Rejected++
+				mq.consecutiveFailures = 0
+				pendingJobs--
+				mq.jobs[0] = Job{}
+				mq.jobs = mq.jobs[1:]
+				if len(mq.jobs) == 0 {
+					mq.jobs = nil
+				} else {
+					ready = append(ready, mq)
+				}
+			default:
+				mq.consecutiveFailures++
+				delay := retryDelay(mq.consecutiveFailures, out.res.RetryAfter)
+				mq.backingOff = true
+				mq.backoffTimer = scheduleWakeup(done, wakeups, mq.name, delay)
+			}
+			dispatch()
+
+		case name := <-wakeups:
+			if err := ctx.Err(); err != nil {
+				stopAllTimers()
+				wg.Wait()
+				return Report{}, err
+			}
+			mq := merchants[name]
+			mq.backingOff = false
+			mq.backoffTimer = nil
+			ready = append(ready, mq)
+			dispatch()
+		}
+	}
+}

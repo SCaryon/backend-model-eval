@@ -1,0 +1,232 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func publicWork(id, kind string, created int64) archive.Work {
+	return archive.Work{
+		Creator: "one", ID: id, Title: id, Kind: kind, Created: created,
+		State: "published", Scope: "all",
+	}
+}
+
+func dashboardRequest(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func requireError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := dashboardRequest(h, viewer, query)
+	var body map[string]string
+	if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != want {
+		t.Fatalf("%s returned %d %s, want 400 %s", query, rec.Code, rec.Body, want)
+	}
+}
+
+func facetedRequest(t *testing.T, h http.Handler, viewer, query string, want map[string]int) oldPage {
+	t.Helper()
+	rec := dashboardRequest(h, viewer, query)
+	var page struct {
+		oldPage
+		Facets map[string]int
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+		t.Fatalf("%s returned %d %s", query, rec.Code, rec.Body)
+	}
+	if page.Items == nil || !maps.Equal(page.Facets, want) {
+		t.Fatalf("%s returned %d %s, want facets %v", query, rec.Code, rec.Body, want)
+	}
+	return page.oldPage
+}
+
+func requirePage(t *testing.T, page oldPage, more bool, ids ...string) {
+	t.Helper()
+	got := make([]string, len(page.Items))
+	for i, card := range page.Items {
+		got[i] = card.ID
+	}
+	if !slices.Equal(got, ids) || (page.Next != "") != more {
+		t.Fatalf("got IDs %v and next %q, want IDs %v and more=%t", got, page.Next, ids, more)
+	}
+}
+
+func TestKindAndFacetsValidation(t *testing.T) {
+	h := works.New(archive.New())
+	requireError(t, h, "", "limit=0&kind=Movie&facets=2&after=broken", "bad_creator")
+	requireError(t, h, "", "creator=one&limit=0&kind=Movie&facets=2&after=broken", "bad_limit")
+	for _, option := range []string{
+		"kind", "kind=photo&kind=%09", "kind=photo,,video", "kind=,story", "kind=story,",
+		"kind=Photo", "kind=movie", "kind=story,unknown", "kind=photo%EF%BC%8Cvideo",
+	} {
+		requireError(t, h, "", "creator=one&"+option+"&facets=2&after=broken", "bad_kind")
+	}
+	for _, option := range []string{"facets=", "facets=01", "facets=+1", "facets=true", "facets=1&facets=1", "facets=0&facets=1"} {
+		requireError(t, h, "", "creator=one&kind=mix&"+option+"&after=broken", "bad_facets")
+	}
+	requireError(t, h, "", "creator=one&kind=mix&facets=0&after=broken", "bad_cursor")
+}
+
+func TestSparseFilteredPagesAndFacetTotals(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 36; i++ {
+		w := publicWork(fmt.Sprintf("w%02d", i), "text", int64(i))
+		switch i {
+		case 33:
+			w.Kind = " Album "
+		case 26:
+			w.Kind, w.FootageMS, w.AlbumSize = "", 9, 1
+		case 23:
+			w.Kind, w.Scope = "movie", "self"
+		case 17:
+			w.Kind, w.Source, w.ImportType = "photo", "import", 20
+		case 4:
+			w.Kind, w.Source, w.ImportType = "photo", "import", 99
+		case 0:
+			w.Kind, w.AlbumSize = "", 3
+		}
+		db.Put(w)
+	}
+	otherCreator := publicWork("w17", "movie", 17)
+	otherCreator.Creator = "two"
+	db.Put(otherCreator)
+
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 30, "mix": 1, "other": 1}
+	firstQuery := "creator=one&limit=1&kind=" + url.QueryEscape("\u3000photo ,\tvideo ") + "&kind=photo"
+	first := facetedRequest(t, h, "reader", firstQuery+"&facets=1", counts)
+	requirePage(t, first, true, "w33")
+	requirePage(t, oldRequest(t, h, "reader", firstQuery+"&facets=0", 200), true, "w33")
+
+	query := "creator=one&kind=video&kind=photo,video&after=" + url.QueryEscape(first.Next)
+	requirePage(t, oldRequest(t, works.New(db), "reader", query+"&limit=2", 200), false, "w17", "w00")
+	second := facetedRequest(t, h, "reader", query+"&limit=1&facets=1", counts)
+	requirePage(t, second, true, "w17")
+	lastQuery := "creator=one&kind=photo,video&limit=50&facets=1&after=" + url.QueryEscape(second.Next)
+	requirePage(t, facetedRequest(t, works.New(db), "reader", lastQuery, counts), false, "w00")
+
+	for _, tc := range []struct {
+		kind, firstID string
+		more          bool
+	}{
+		{"photo", "w33", true}, {"video", "w17", false}, {"story", "w35", true},
+		{"mix", "w26", false}, {"other", "w04", false},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			t.Parallel()
+			query := "creator=one&limit=1&facets=1&kind=" + tc.kind
+			page := facetedRequest(t, h, "reader", query, counts)
+			requirePage(t, page, tc.more, tc.firstID)
+			if page.Items[0].Kind != tc.kind {
+				t.Fatalf("kind=%s returned card %+v", tc.kind, page.Items[0])
+			}
+		})
+	}
+}
+
+func TestExplicitAllKindsAndLegacyCursors(t *testing.T) {
+	db := archive.New()
+	a := publicWork("a:春|1", "image", 7)
+	db.Put(publicWork("c", "image", 7))
+	db.Put(a)
+	db.Put(publicWork("b", "image", 7))
+	h := works.New(db)
+	counts := map[string]int{"photo": 3, "video": 0, "story": 0, "mix": 0, "other": 0}
+	first := facetedRequest(t, h, "reader", "creator=one&limit=1&facets=1", counts)
+	requirePage(t, first, true, a.ID)
+	type legacyCursor struct {
+		V    int
+		C, U string
+		R    uint64
+		K    archive.Key
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(first.Next)
+	want := legacyCursor{V: 1, C: a.Creator, U: "reader", R: db.Revision(), K: a.Key()}
+	var got legacyCursor
+	if err != nil || json.Unmarshal(raw, &got) != nil || got != want {
+		t.Fatalf("legacy reader decoded %+v from %q, want %+v", got, raw, want)
+	}
+
+	const all = "photo,video,story,mix,other"
+	allPage := oldRequest(t, h, "reader", "creator=one&limit=1&kind="+all, 200)
+	requirePage(t, allPage, true, a.ID)
+	v1 := "&after=" + url.QueryEscape(first.Next)
+	filtered := "&after=" + url.QueryEscape(allPage.Next)
+	requirePage(t, facetedRequest(t, h, "reader", "creator=one&facets=1"+v1, counts), false, "b", "c")
+	for _, query := range []string{
+		"creator=one&kind=" + all + v1,
+		"creator=one&kind=photo" + v1,
+		"creator=one" + filtered,
+		"creator=one&kind=photo" + filtered,
+		"creator=two&kind=" + all + filtered,
+	} {
+		requireError(t, h, "reader", query, "bad_cursor")
+	}
+	requireError(t, h, "one", "creator=one&kind="+all+filtered, "bad_cursor")
+	tail := facetedRequest(t, works.New(db), "reader", "creator=one&kind=other,mix,story,video,photo&facets=1"+filtered, counts)
+	requirePage(t, tail, false, "b", "c")
+	emptyCounts := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0}
+	requirePage(t, facetedRequest(t, h, "", "creator=empty&facets=1", emptyCounts), false)
+}
+
+func TestFilteredSnapshotVisibilityAndCache(t *testing.T) {
+	db := archive.New()
+	head := publicWork("head", "image", 6)
+	hidden := publicWork("hidden", "image", 5)
+	hidden.State = "draft"
+	edited := publicWork("edited", "image", 4)
+	edited.Title = "first title"
+	deleted := publicWork("deleted", "movie", 3)
+	private := publicWork("private", "image", 2)
+	for _, w := range []archive.Work{head, hidden, edited, deleted, private, publicWork("story", "text", 1)} {
+		db.Put(w)
+	}
+	h := works.New(db)
+	const query = "creator=one&kind=photo&facets=1&limit=1"
+	counts := map[string]int{"photo": 3, "video": 1, "story": 1, "mix": 0, "other": 0}
+	first := facetedRequest(t, h, "", query, counts)
+	requirePage(t, first, true, "head")
+	tailQuery := query + "&after=" + url.QueryEscape(first.Next)
+	requirePage(t, facetedRequest(t, h, "", tailQuery, counts), true, "edited")
+
+	head.State = "draft"
+	hidden.State = "published"
+	edited.Title, edited.Kind = "new title", "text"
+	deleted.Deleted = true
+	private.Scope = "self"
+	for _, w := range []archive.Work{head, hidden, edited, deleted, private, publicWork("new", "remix", 0)} {
+		db.Put(w)
+	}
+	oldCounts := map[string]int{"photo": 1, "video": 0, "story": 1, "mix": 0, "other": 0}
+	tail := facetedRequest(t, h, "", tailQuery, oldCounts)
+	requirePage(t, tail, false, "edited")
+	if card := tail.Items[0]; card.Kind != "photo" || card.Title != "first title" {
+		t.Fatalf("old snapshot returned %+v", card)
+	}
+
+	freshCounts := map[string]int{"photo": 1, "video": 0, "story": 2, "mix": 1, "other": 0}
+	requirePage(t, facetedRequest(t, h, "", query, freshCounts), false, "hidden")
+	stories := facetedRequest(t, h, "", "creator=one&kind=story&facets=1", freshCounts)
+	requirePage(t, stories, false, "edited", "story")
+	if card := stories.Items[0]; card.Kind != "story" || card.Title != "new title" {
+		t.Fatalf("fresh snapshot returned %+v", card)
+	}
+	requirePage(t, facetedRequest(t, h, "", "creator=one&kind=video&facets=1", freshCounts), false)
+	ownerCounts := map[string]int{"photo": 3, "video": 0, "story": 2, "mix": 1, "other": 0}
+	requirePage(t, facetedRequest(t, h, "one", query, ownerCounts), true, "head")
+}

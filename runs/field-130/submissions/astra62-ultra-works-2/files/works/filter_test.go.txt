@@ -1,0 +1,182 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func requestJSON(t *testing.T, h http.Handler, viewer, query string, status int, dst any) {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != status || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("%s: HTTP %d, headers %v, body %s", query, rec.Code, rec.Header(), rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), dst); err != nil {
+		t.Fatalf("%s: %v (body %s)", query, err, rec.Body)
+	}
+}
+
+func expectFailure(t *testing.T, h http.Handler, viewer, query, code string) {
+	t.Helper()
+	var body map[string]string
+	requestJSON(t, h, viewer, query, 400, &body)
+	if !maps.Equal(body, map[string]string{"error": code}) {
+		t.Fatalf("%s: got %v, want %s", query, body, code)
+	}
+}
+
+func TestKindAndFacetsValidation(t *testing.T) {
+	h := works.New(archive.New())
+	for _, q := range []string{"kind", "kind=%09", "kind=photo,", "kind=,video", "kind=mix,,other",
+		"kind=photo&kind=", "kind=Photo", "kind=image", "kind=photo%EF%BC%8Cvideo", "kind=unknown"} {
+		expectFailure(t, h, "", "creator=a&"+q+"&facets=x&after=x", "bad_kind")
+	}
+	for _, q := range []string{"facets", "facets=true", "facets=01", "facets=+1", "facets=0&facets=0", "facets=1&facets=0"} {
+		expectFailure(t, h, "", "creator=a&kind=other&"+q+"&after=x", "bad_facets")
+	}
+	expectFailure(t, h, "", "limit=0&kind=x&facets=x&after=x", "bad_creator")
+	expectFailure(t, h, "", "creator=a&limit=0&kind=x&facets=x&after=x", "bad_limit")
+	expectFailure(t, h, "", "creator=a&kind=photo&facets=0&after=x", "bad_cursor")
+}
+
+func checkCounts(t *testing.T, pg works.Page, counts map[string]int, ids ...string) {
+	t.Helper()
+	if !maps.Equal(pg.Facets, counts) || pg.Items == nil {
+		t.Fatalf("unexpected page %+v, want counts %v and IDs %v", pg, counts, ids)
+	}
+	var got []string
+	for _, item := range pg.Items {
+		got = append(got, item.ID)
+	}
+	if !slices.Equal(got, ids) {
+		t.Fatalf("items %v, want %v", got, ids)
+	}
+}
+
+func TestFilteredPagesAcrossRevisions(t *testing.T) {
+	db := archive.New()
+	rows := make([]archive.Work, 28)
+	for i := range rows {
+		w := archive.Work{ID: fmt.Sprintf("%02d", i), Creator: "a", Created: 42, State: "published", Scope: "all", Kind: "movie"}
+		switch i {
+		case 0:
+			w.State = "draft"
+		case 1:
+			w.Kind = " Album "
+		case 17:
+			w.Source, w.ImportType, w.Title = "import", 40, "original"
+		case 24:
+			w.Kind, w.AlbumSize = "", 1
+		}
+		rows[i] = w
+		db.Put(w)
+	}
+	h := works.New(db)
+	read := func(query string) works.Page {
+		t.Helper()
+		var pg works.Page
+		requestJSON(t, h, "", "creator=a&"+query, 200, &pg)
+		return pg
+	}
+	counts := map[string]int{"photo": 2, "mix": 1, "video": 24, "story": 0, "other": 0}
+	first := read("kind=%E3%80%80mix+%2Cphoto&kind=photo&limit=1&facets=1")
+	checkCounts(t, first, counts, "01")
+	if first.Next == "" {
+		t.Fatal("missing cursor before second match")
+	}
+	tailQuery := "kind=photo,mix&limit=2&facets=1&after=" + url.QueryEscape(first.Next)
+	h = works.New(db)
+	for i := 0; i < 2; i++ {
+		pg := read(tailQuery)
+		checkCounts(t, pg, counts, "17", "24")
+		if pg.Next != "" {
+			t.Fatal("cursor after final match")
+		}
+	}
+	checkCounts(t, read("kind=other&facets=1"), counts)
+	plain := oldRequest(t, h, "", "creator=a&kind=mix,photo&limit=2&facets=0&after="+url.QueryEscape(first.Next), 200)
+	if len(plain.Items) != 2 || plain.Next != "" {
+		t.Fatal(plain)
+	}
+
+	rows[1].Scope = "self" // Revoke a match before the cursor.
+	rows[17].ImportType, rows[17].Title = 30, "edited"
+	rows[24].Deleted = true
+	rows[0].State, rows[0].Kind = "published", "mix"
+	for _, i := range []int{0, 1, 17, 24} {
+		db.Put(rows[i])
+	}
+	db.Put(archive.Work{Creator: "a", ID: "new", State: "published", Scope: "all", Kind: "photo"})
+	tail := read(tailQuery)
+	checkCounts(t, tail, map[string]int{"photo": 0, "mix": 1, "video": 24, "story": 0, "other": 0}, "17")
+	if tail.Next != "" || tail.Items[0] != (display.Card{ID: "17", Title: "original", Created: 42, Kind: "mix"}) {
+		t.Fatalf("old snapshot returned %+v", tail)
+	}
+	checkCounts(t, read("kind=photo,mix&facets=1"),
+		map[string]int{"photo": 1, "mix": 1, "video": 24, "story": 1, "other": 0}, "00", "new")
+}
+
+func TestCursorFilterBinding(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b"} {
+		db.Put(archive.Work{ID: id, Creator: "x", Kind: "photo"})
+	}
+	h := works.New(db)
+	const all = "&kind=mix,photo,other,story,video"
+	const base = "creator=x&limit=1"
+	v1 := oldRequest(t, h, "x", base, 200)
+	raw, err := base64.RawURLEncoding.DecodeString(v1.Next)
+	var legacy struct {
+		V    int
+		C, U string
+		R    uint64
+		K    archive.Key
+	}
+	if err != nil || json.Unmarshal(raw, &legacy) != nil || legacy.V != 1 || legacy.C != "x" ||
+		legacy.U != "x" || legacy.R != 2 || legacy.K != (archive.Key{ID: "a"}) {
+		t.Fatalf("legacy reader cannot resume at expected position: %q", raw)
+	}
+	filtered := oldRequest(t, h, "x", base+all, 200)
+	after := "&after=" + url.QueryEscape(filtered.Next)
+	expectFailure(t, h, "x", base+all+"&after="+url.QueryEscape(v1.Next), "bad_cursor")
+	expectFailure(t, h, "x", base+after, "bad_cursor")
+	expectFailure(t, h, "x", base+"&kind=photo"+after, "bad_cursor")
+	expectFailure(t, h, "", base+all+after, "bad_cursor")
+	expectFailure(t, h, "x", "creator=y"+all+after, "bad_cursor")
+
+	for _, kind := range []string{"mix", "photo", "other", "story", "video"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			counts := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0}
+			for i := 0; i < 3; i++ {
+				var pg works.Page
+				requestJSON(t, h, "x", base+"&kind="+kind+"&facets=1", 200, &pg)
+				if kind == "photo" {
+					checkCounts(t, pg, counts, "a")
+					if pg.Next == "" {
+						t.Fatal("missing cursor")
+					}
+				} else {
+					checkCounts(t, pg, counts)
+					if pg.Next != "" {
+						t.Fatalf("empty page has cursor %s", pg.Next)
+					}
+				}
+			}
+		})
+	}
+}

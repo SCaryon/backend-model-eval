@@ -1,0 +1,457 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"studio/archive"
+	"studio/works"
+	"sync"
+	"testing"
+)
+
+type apiCard struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Kind    string `json:"kind"`
+	Created int64  `json:"created"`
+}
+
+type apiFacets struct {
+	Photo int `json:"photo"`
+	Video int `json:"video"`
+	Story int `json:"story"`
+	Mix   int `json:"mix"`
+	Other int `json:"other"`
+}
+
+type apiPage struct {
+	Items  []apiCard  `json:"items"`
+	Next   string     `json:"next"`
+	Facets *apiFacets `json:"facets"`
+}
+
+func doReq(t *testing.T, h http.Handler, viewer, rawQuery string) (int, []byte) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/v1/works?"+rawQuery, nil)
+	if viewer != "" {
+		req.Header.Set("X-Viewer", viewer)
+	}
+	h.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func mustOK(t *testing.T, h http.Handler, viewer, rawQuery string, wantFacets bool) apiPage {
+	t.Helper()
+	code, body := doReq(t, h, viewer, rawQuery)
+	if code != 200 {
+		t.Fatalf("GET ?%s (viewer=%q) got %d: %s", rawQuery, viewer, code, body)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatalf("invalid json %s: %v", body, err)
+	}
+	if wantFacets {
+		if len(fields) != 3 || fields["items"] == nil || fields["next"] == nil || fields["facets"] == nil {
+			t.Fatalf("expected 3 top-level fields (items, next, facets), got %s", body)
+		}
+		var fMap map[string]json.RawMessage
+		if err := json.Unmarshal(fields["facets"], &fMap); err != nil {
+			t.Fatalf("invalid facets json %s: %v", fields["facets"], err)
+		}
+		if len(fMap) != 5 {
+			t.Fatalf("expected 5 facet keys, got %s", fields["facets"])
+		}
+		for _, k := range []string{"photo", "video", "story", "mix", "other"} {
+			if fMap[k] == nil {
+				t.Fatalf("missing facet key %q in %s", k, fields["facets"])
+			}
+		}
+	} else {
+		if len(fields) != 2 || fields["items"] == nil || fields["next"] == nil {
+			t.Fatalf("expected 2 top-level fields (items, next), got %s", body)
+		}
+	}
+	var pg apiPage
+	if err := json.Unmarshal(body, &pg); err != nil || pg.Items == nil {
+		t.Fatalf("failed decoding page %s: %v", body, err)
+	}
+	return pg
+}
+
+func mustErr(t *testing.T, h http.Handler, viewer, rawQuery, wantErr string) {
+	t.Helper()
+	code, body := doReq(t, h, viewer, rawQuery)
+	if code != 400 {
+		t.Fatalf("GET ?%s expected 400 %q, got %d: %s", rawQuery, wantErr, code, body)
+	}
+	var fields map[string]string
+	if err := json.Unmarshal(body, &fields); err != nil || len(fields) != 1 || fields["error"] != wantErr {
+		t.Fatalf("GET ?%s expected error %q, got %s", rawQuery, wantErr, body)
+	}
+}
+
+func TestKindAndFacetsValidation(t *testing.T) {
+	db := archive.New()
+	db.Put(archive.Work{Creator: "c1", ID: "w1", Created: 10, State: "published", Scope: "all", Kind: "photo"})
+	srv := works.New(db)
+
+	badKinds := []string{
+		"creator=c1&kind=",
+		"creator=c1&kind=%20%20",
+		"creator=c1&kind=photo,",
+		"creator=c1&kind=,photo",
+		"creator=c1&kind=photo,,video",
+		"creator=c1&kind=photo,%20,video",
+		"creator=c1&kind=photo&kind=",
+		"creator=c1&kind=Photo",
+		"creator=c1&kind=VIDEO",
+		"creator=c1&kind=album",
+		"creator=c1&kind=image",
+		"creator=c1&kind=movie",
+		"creator=c1&kind=text",
+		"creator=c1&kind=remix",
+		"creator=c1&kind=unknown",
+	}
+	for _, q := range badKinds {
+		mustErr(t, srv, "", q, "bad_kind")
+	}
+
+	badFacets := []string{
+		"creator=c1&facets=",
+		"creator=c1&facets=2",
+		"creator=c1&facets=-1",
+		"creator=c1&facets=true",
+		"creator=c1&facets=false",
+		"creator=c1&facets=%201%20",
+		"creator=c1&facets=01",
+		"creator=c1&facets=1&facets=1",
+		"creator=c1&facets=0&facets=0",
+		"creator=c1&facets=1&facets=0",
+	}
+	for _, q := range badFacets {
+		mustErr(t, srv, "", q, "bad_facets")
+	}
+
+	// Validation order: creator -> limit -> kind -> facets -> after
+	mustErr(t, srv, "", "limit=0&kind=bad&facets=2&after=broken", "bad_creator")
+	mustErr(t, srv, "", "creator=c1&limit=0&kind=bad&facets=2&after=broken", "bad_limit")
+	mustErr(t, srv, "", "creator=c1&limit=5&kind=bad&facets=2&after=broken", "bad_kind")
+	mustErr(t, srv, "", "creator=c1&limit=5&kind=photo&facets=2&after=broken", "bad_facets")
+	mustErr(t, srv, "", "creator=c1&limit=5&kind=photo&facets=1&after=broken", "bad_cursor")
+
+	// Valid facets=0 omits facets field
+	pg0 := mustOK(t, srv, "", "creator=c1&facets=0", false)
+	if len(pg0.Items) != 1 {
+		t.Fatalf("unexpected items: %+v", pg0)
+	}
+	// Valid facets=1 includes all 5 keys including zeros
+	pg1 := mustOK(t, srv, "", "creator=c1&facets=1", true)
+	want := apiFacets{Photo: 1, Video: 0, Story: 0, Mix: 0, Other: 0}
+	if *pg1.Facets != want {
+		t.Fatalf("facets got %+v, want %+v", *pg1.Facets, want)
+	}
+}
+
+func TestFilterByDisplayedLabelAndUnion(t *testing.T) {
+	db := archive.New()
+	rows := []archive.Work{
+		{Creator: "a", ID: "1", Created: 50, State: "published", Scope: "all", Kind: "Album"},                             // photo
+		{Creator: "a", ID: "2", Created: 40, State: "published", Scope: "all", Kind: "photo", Source: "import", ImportType: 20}, // video (import overrides Kind)
+		{Creator: "a", ID: "3", Created: 30, State: "published", Scope: "all", Kind: "  TEXT "},                           // story
+		{Creator: "a", ID: "4", Created: 20, State: "published", Scope: "all", Kind: "", AlbumSize: 2, FootageMS: 100},    // mix
+		{Creator: "a", ID: "5", Created: 10, State: "published", Scope: "all", Kind: "photo", Source: "import", ImportType: 99}, // other
+		{Creator: "a", ID: "6", Created: 5, State: "published", Scope: "all", Kind: ""},                                   // story
+	}
+	for _, r := range rows {
+		db.Put(r)
+	}
+	srv := works.New(db)
+
+	pg := mustOK(t, srv, "", "creator=a&kind=%20video%20,%20other&kind=video&facets=1", true)
+	if len(pg.Items) != 2 || pg.Items[0].ID != "2" || pg.Items[1].ID != "5" || pg.Next != "" {
+		t.Fatalf("unexpected filtered page: %+v", pg)
+	}
+	wantFacets := apiFacets{Photo: 1, Video: 1, Story: 2, Mix: 1, Other: 1}
+	if *pg.Facets != wantFacets {
+		t.Fatalf("facets got %+v, want %+v", *pg.Facets, wantFacets)
+	}
+
+	// Empty creator with facets=1
+	empty := mustOK(t, srv, "", "creator=nobody&facets=1", true)
+	if len(empty.Items) != 0 || empty.Next != "" || *empty.Facets != (apiFacets{}) {
+		t.Fatalf("unexpected empty page: %+v", empty)
+	}
+}
+
+func TestCursorCompatibilityAndFilterBinding(t *testing.T) {
+	db := archive.New()
+	for i := 1; i <= 6; i++ {
+		kinds := []string{"photo", "video", "story", "mix", "other", "photo"}
+		db.Put(archive.Work{
+			Creator: "u1",
+			ID:      fmt.Sprintf("id%d", i),
+			Created: int64(i * 10),
+			Title:   fmt.Sprintf("t%d", i),
+			State:   "published",
+			Scope:   "all",
+			Kind:    kinds[i-1],
+		})
+	}
+	srv := works.New(db)
+
+	// Unfiltered page 1 with facets=1 must still emit a v1 cursor.
+	pUnf := mustOK(t, srv, "", "creator=u1&limit=2&facets=1", true)
+	if pUnf.Next == "" {
+		t.Fatal("expected next cursor")
+	}
+	rawV1, err := base64.RawURLEncoding.DecodeString(pUnf.Next)
+	if err != nil {
+		t.Fatalf("decode v1 cursor: %v", err)
+	}
+	var v1Map map[string]any
+	if err := json.Unmarshal(rawV1, &v1Map); err != nil {
+		t.Fatalf("unmarshal v1 cursor: %v", err)
+	}
+	if v1Map["v"] != float64(1) || len(v1Map) != 5 {
+		t.Fatalf("unfiltered cursor must remain v1 with 5 fields, got %s", rawV1)
+	}
+
+	// v1 cursor rejected for any filter, including all 5 kinds.
+	mustErr(t, srv, "", "creator=u1&kind=photo&after="+url.QueryEscape(pUnf.Next), "bad_cursor")
+	mustErr(t, srv, "", "creator=u1&kind=photo,video,story,mix,other&after="+url.QueryEscape(pUnf.Next), "bad_cursor")
+
+	// v1 cursor accepted on unfiltered with toggled facets and changed limit on a fresh instance.
+	pUnf2 := mustOK(t, works.New(db), "", "creator=u1&limit=4&facets=0&after="+url.QueryEscape(pUnf.Next), false)
+	if len(pUnf2.Items) != 4 || pUnf2.Next != "" {
+		t.Fatalf("unexpected unfiltered page 2: %+v", pUnf2)
+	}
+
+	// Explicit all-5-kinds is a filter condition distinct from unfiltered.
+	pAll5 := mustOK(t, srv, "", "creator=u1&limit=2&kind=photo,video,story,mix,other", false)
+	if len(pAll5.Items) != 2 || pAll5.Next == "" {
+		t.Fatalf("unexpected all-5 page 1: %+v", pAll5)
+	}
+	// All-5 cursor rejected on unfiltered.
+	mustErr(t, srv, "", "creator=u1&after="+url.QueryEscape(pAll5.Next), "bad_cursor")
+	// All-5 cursor accepted when reordered, duplicated, and with spaces/facets/limit changes.
+	pAll5Next := mustOK(t, works.New(db), "", "creator=u1&limit=3&facets=1&kind=%20other,mix&kind=story,video,photo,photo&after="+url.QueryEscape(pAll5.Next), true)
+	if len(pAll5Next.Items) != 3 || pAll5Next.Next == "" {
+		t.Fatalf("unexpected all-5 page 2: %+v", pAll5Next)
+	}
+
+	// Filtered subset cursor binding checks.
+	pSub := mustOK(t, srv, "", "creator=u1&limit=1&kind=photo,video", false)
+	if len(pSub.Items) != 1 || pSub.Next == "" {
+		t.Fatalf("unexpected subset page 1: %+v", pSub)
+	}
+	// Same set with different syntax, repeated use, cross-instance.
+	qSame := "creator=u1&limit=5&kind=%20video%20&kind=photo,video&facets=1&after=" + url.QueryEscape(pSub.Next)
+	r1 := mustOK(t, srv, "", qSame, true)
+	r2 := mustOK(t, works.New(db), "", qSame, true)
+	if !reflect.DeepEqual(r1, r2) || len(r1.Items) != 2 || r1.Next != "" {
+		t.Fatalf("cross-instance/repeat mismatch: r1=%+v r2=%+v", r1, r2)
+	}
+	// Mismatched kind sets, viewer, creator -> bad_cursor.
+	mustErr(t, srv, "", "creator=u1&kind=photo&after="+url.QueryEscape(pSub.Next), "bad_cursor")
+	mustErr(t, srv, "", "creator=u1&kind=photo,video,story&after="+url.QueryEscape(pSub.Next), "bad_cursor")
+	mustErr(t, srv, "", "creator=u1&after="+url.QueryEscape(pSub.Next), "bad_cursor")
+	mustErr(t, srv, "u1", "creator=u1&kind=photo,video&after="+url.QueryEscape(pSub.Next), "bad_cursor")
+	mustErr(t, srv, "", "creator=u2&kind=photo,video&after="+url.QueryEscape(pSub.Next), "bad_cursor")
+
+	// Tampered v1 cursor carrying filter mask must be rejected.
+	tamperedV1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"u1","u":"","r":6,"k":{"Created":60,"ID":"id6"},"m":1}`))
+	mustErr(t, srv, "", "creator=u1&after="+url.QueryEscape(tamperedV1), "bad_cursor")
+	// Tampered v2 cursor with zero mask must be rejected.
+	tamperedV2 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"c":"u1","u":"","r":6,"k":{"Created":60,"ID":"id6"},"m":0}`))
+	mustErr(t, srv, "", "creator=u1&after="+url.QueryEscape(tamperedV2), "bad_cursor")
+}
+
+func TestFacetsSnapshotAndVisibilityUpdates(t *testing.T) {
+	db := archive.New()
+	w1 := archive.Work{Creator: "alice", ID: "1", Created: 50, Title: "p1", State: "published", Scope: "all", Kind: "photo"}
+	w2 := archive.Work{Creator: "alice", ID: "2", Created: 40, Title: "p2", State: "published", Scope: "all", Kind: "photo"}
+	w3 := archive.Work{Creator: "alice", ID: "3", Created: 30, Title: "v1", State: "published", Scope: "all", Kind: "video"}
+	w4 := archive.Work{Creator: "alice", ID: "4", Created: 20, Title: "draft1", State: "draft", Scope: "all", Kind: "story"}
+	w5 := archive.Work{Creator: "alice", ID: "5", Created: 10, Title: "s1", State: "published", Scope: "all", Kind: "story"}
+	for _, w := range []archive.Work{w1, w2, w3, w4, w5} {
+		db.Put(w)
+	}
+	srv := works.New(db)
+
+	// Page 1 for guest filtered by photo, limit 1, facets=1.
+	p1 := mustOK(t, srv, "", "creator=alice&kind=photo&limit=1&facets=1", true)
+	if len(p1.Items) != 1 || p1.Items[0].ID != "1" || p1.Next == "" {
+		t.Fatalf("unexpected p1: %+v", p1)
+	}
+	if *p1.Facets != (apiFacets{Photo: 2, Video: 1, Story: 1}) {
+		t.Fatalf("p1 facets: %+v", *p1.Facets)
+	}
+
+	// Now mutate the store after page 1's snapshot:
+	// 1) Add a brand-new published photo -> must NOT appear in old snapshot items or facets.
+	db.Put(archive.Work{Creator: "alice", ID: "6", Created: 5, Title: "new", State: "published", Scope: "all", Kind: "photo"})
+	// 2) Publish previously draft w4 -> must NOT appear in old snapshot items or facets.
+	w4.State = "published"
+	db.Put(w4)
+	// 3) Edit w2's title and kind from photo to mix (still visible) -> old snapshot keeps photo & "p2".
+	w2.Title = "p2-edited"
+	w2.Kind = "mix"
+	db.Put(w2)
+	// 4) Make w3 private (Scope: "self") -> immediately removed from guest's old snapshot facets.
+	w3.Scope = "self"
+	db.Put(w3)
+	// 5) Soft-delete w5 -> immediately removed from everyone's old snapshot facets.
+	w5.Deleted = true
+	db.Put(w5)
+
+	// Page 2 using p1's cursor:
+	// - w2 must still match kind=photo with snapshot title "p2" and kind "photo"
+	// - facets must count: w1(photo), w2(photo), NOT w3(private), NOT w4(was draft at snapshot), NOT w5(deleted), NOT w6(created after snapshot)
+	p2 := mustOK(t, srv, "", "creator=alice&kind=photo&limit=5&facets=1&after="+url.QueryEscape(p1.Next), true)
+	if len(p2.Items) != 1 || p2.Items[0].ID != "2" || p2.Items[0].Title != "p2" || p2.Items[0].Kind != "photo" || p2.Next != "" {
+		t.Fatalf("unexpected p2: %+v", p2)
+	}
+	if *p2.Facets != (apiFacets{Photo: 2, Video: 0, Story: 0, Mix: 0, Other: 0}) {
+		t.Fatalf("p2 facets got %+v, want photo=2 only", *p2.Facets)
+	}
+
+	// Fresh homepage for guest sees the updated state:
+	// w1(photo), w2(mix, "p2-edited"), w4(story), w6(photo); w3 is private, w5 is deleted.
+	freshGuest := mustOK(t, srv, "", "creator=alice&facets=1", true)
+	if *freshGuest.Facets != (apiFacets{Photo: 2, Video: 0, Story: 1, Mix: 1, Other: 0}) {
+		t.Fatalf("freshGuest facets got %+v", *freshGuest.Facets)
+	}
+
+	// Fresh homepage for creator ("alice") also sees private w3(video), still excludes deleted w5.
+	freshCreator := mustOK(t, srv, "alice", "creator=alice&facets=1", true)
+	if *freshCreator.Facets != (apiFacets{Photo: 2, Video: 1, Story: 1, Mix: 1, Other: 0}) {
+		t.Fatalf("freshCreator facets got %+v", *freshCreator.Facets)
+	}
+}
+
+func TestSparseResultsAcrossWindows(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 45; i++ {
+		w := archive.Work{
+			Creator: "sparse",
+			ID:      fmt.Sprintf("w%02d", i),
+			Created: int64(i),
+			State:   "published",
+			Scope:   "all",
+			Kind:    "story",
+		}
+		if i == 3 || i == 22 || i == 41 {
+			w.Kind = "mix"
+		}
+		if i%2 == 0 && w.Kind != "mix" {
+			w.State = "draft"
+		}
+		db.Put(w)
+	}
+	srv := works.New(db)
+
+	var gotIDs []string
+	cursor := ""
+	for {
+		q := "creator=sparse&kind=mix&limit=2&facets=1"
+		if cursor != "" {
+			q += "&after=" + url.QueryEscape(cursor)
+		}
+		pg := mustOK(t, srv, "", q, true)
+		for _, item := range pg.Items {
+			gotIDs = append(gotIDs, item.ID)
+		}
+		// 3 mix + odd story indices (45 total: 22 odd indices, 3 and 41 are mix so 20 odd stories)
+		if *pg.Facets != (apiFacets{Story: 20, Mix: 3}) {
+			t.Fatalf("unexpected sparse facets: %+v", *pg.Facets)
+		}
+		if pg.Next == "" {
+			break
+		}
+		cursor = pg.Next
+	}
+	wantIDs := []string{"w41", "w22", "w03"}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("got IDs %v, want %v", gotIDs, wantIDs)
+	}
+}
+
+func TestCacheIsolationAndConcurrentReads(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 20; i++ {
+		kinds := []string{"photo", "video", "story", "mix", "other"}
+		db.Put(archive.Work{
+			Creator: "conc",
+			ID:      fmt.Sprintf("c%02d", i),
+			Created: int64(i + 1),
+			Title:   fmt.Sprintf("title-%d", i),
+			State:   "published",
+			Scope:   "all",
+			Kind:    kinds[i%len(kinds)],
+		})
+	}
+	srv := works.New(db)
+
+	// Verify cache does not confuse facets=0 vs facets=1, or unfiltered vs all-5-kinds.
+	p0 := mustOK(t, srv, "", "creator=conc&limit=2&facets=0", false)
+	p1 := mustOK(t, srv, "", "creator=conc&limit=2&facets=1", true)
+	pAll := mustOK(t, srv, "", "creator=conc&limit=2&kind=photo,video,story,mix,other", false)
+	pPhoto := mustOK(t, srv, "", "creator=conc&limit=2&kind=photo", false)
+	if p0.Next == pAll.Next || p1.Next != p0.Next || len(pPhoto.Items) != 2 || pPhoto.Items[0].Kind != "photo" {
+		t.Fatalf("cache isolation failed: p0=%+v p1=%+v pAll=%+v pPhoto=%+v", p0, p1, pAll, pPhoto)
+	}
+
+	// 32 concurrent readers across mixed queries.
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for g := 0; g < 32; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var q string
+			wantFacets := false
+			switch id % 4 {
+			case 0:
+				q = "creator=conc&limit=3"
+			case 1:
+				q = "creator=conc&limit=3&facets=1"
+				wantFacets = true
+			case 2:
+				q = "creator=conc&limit=2&kind=photo,mix&facets=1"
+				wantFacets = true
+			case 3:
+				q = "creator=conc&limit=2&kind=photo,mix&after=" + url.QueryEscape(pPhoto.Next)
+				// pPhoto cursor is for photo only, so expect 400
+				code, _ := doReq(t, srv, "", q)
+				if code != 400 {
+					errs <- fmt.Errorf("goroutine %d expected 400, got %d", id, code)
+				}
+				return
+			}
+			code, body := doReq(t, srv, "", q)
+			if code != 200 {
+				errs <- fmt.Errorf("goroutine %d got %d: %s", id, code, body)
+				return
+			}
+			var pg apiPage
+			if err := json.Unmarshal(body, &pg); err != nil {
+				errs <- fmt.Errorf("goroutine %d decode: %v", id, err)
+				return
+			}
+			if wantFacets && (pg.Facets == nil || *pg.Facets != (apiFacets{Photo: 4, Video: 4, Story: 4, Mix: 4, Other: 4})) {
+				errs <- fmt.Errorf("goroutine %d bad facets: %+v", id, pg.Facets)
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}

@@ -1,0 +1,103 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Run delivers each merchant's notifications in order and drains on input close.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	type worker struct {
+		queue  chan Job
+		report Report
+	}
+	seen := make(map[key]bool)
+	workers := make(map[string]*worker)
+	slots := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+
+receive:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break receive
+		case job, ok := <-input:
+			if !ok {
+				break receive
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			w := workers[job.Merchant]
+			if w == nil {
+				// Buffer a full batch so a stalled merchant cannot block intake.
+				w = &worker{queue: make(chan Job, 200)}
+				workers[job.Merchant] = w
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for job := range w.queue {
+						if ctx.Err() != nil {
+							return
+						}
+						deliver(ctx, job, post, slots, &w.report)
+					}
+				}()
+			}
+			select {
+			case w.queue <- job:
+			case <-ctx.Done():
+				break receive
+			}
+		}
+	}
+
+	for _, w := range workers {
+		close(w.queue)
+	}
+	wg.Wait()
+	var report Report
+	for _, w := range workers {
+		report.Delivered += w.report.Delivered
+		report.Rejected += w.report.Rejected
+	}
+	return report, ctx.Err()
+}
+
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}, report *Report) {
+	backoff := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return
+		}
+		result := post(ctx, job)
+		<-slots
+
+		switch result.Status {
+		case 200, 204:
+			report.Delivered++
+			return
+		case 422:
+			report.Rejected++
+			return
+		}
+
+		// Cap only the local backoff. The downstream delay is always binding.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, 320*time.Millisecond)
+	}
+}

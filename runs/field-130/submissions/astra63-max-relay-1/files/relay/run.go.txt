@@ -1,0 +1,108 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Run delivers each distinct job in merchant order and drains the queues
+// when input closes. Cancellation stops both intake and delivery.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	seen := make(map[key]bool)
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+	var mu sync.Mutex // protects queues and report
+	var report Report
+
+	// A nonempty queue has exactly one worker. Keep its current job at
+	// the head, including during retries, so arrivals only append to it.
+	drain := func(job Job) {
+		defer workers.Done()
+		merchant := job.Merchant
+		for {
+			status := postWithRetry(ctx, job, post, slots)
+			if status == 0 {
+				return
+			}
+
+			mu.Lock()
+			if status == 422 {
+				report.Rejected++
+			} else {
+				report.Delivered++
+			}
+			rest := queues[merchant][1:]
+			if len(rest) == 0 {
+				delete(queues, merchant)
+				mu.Unlock()
+				return
+			}
+			queues[merchant] = rest
+			job = rest[0]
+			mu.Unlock()
+		}
+	}
+
+read:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break read
+		case job, ok := <-input:
+			if !ok {
+				break read
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+
+			mu.Lock()
+			queue := append(queues[job.Merchant], job)
+			queues[job.Merchant] = queue
+			if len(queue) == 1 {
+				workers.Add(1)
+				go drain(job)
+			}
+			mu.Unlock()
+		}
+	}
+	workers.Wait()
+	return report, ctx.Err()
+}
+
+// postWithRetry returns a terminal status, or zero on cancellation.
+func postWithRetry(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	backoff := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		// A slot and cancellation can become ready at the same time.
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+
+		// Back off outside the slot. Cap only our own delay so a longer
+		// RetryAfter is still honored and recovered merchants resume promptly.
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, 160*time.Millisecond)
+	}
+}

@@ -1,0 +1,215 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+	"testing"
+)
+
+func publishedWork(id, kind string, created int64) archive.Work {
+	return archive.Work{Creator: "cat", ID: id, Kind: kind, Created: created, State: "published", Scope: "all"}
+}
+
+func filterRequest(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkWorksError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := filterRequest(h, viewer, query)
+	var got map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got) != 1 || got["error"] != want {
+		t.Fatalf("%q: want 400 %s, got %d %s", query, want, rec.Code, rec.Body)
+	}
+}
+
+func TestFilterValidation(t *testing.T) {
+	h := works.New(archive.New())
+	checkWorksError(t, h, "", "limit=0&kind=&facets=2&after=broken", "bad_creator")
+	checkWorksError(t, h, "", "creator=cat&limit=0&kind=&facets=2&after=broken", "bad_limit")
+	for _, kind := range []string{"", "  ", ",photo", "video,", "mix, ,story", "photo,,video", "Photo", "album", "movie", "text", "remix", "unknown"} {
+		checkWorksError(t, h, "", "creator=cat&kind=photo&kind="+url.QueryEscape(kind)+"&facets=2&after=broken", "bad_kind")
+	}
+	for _, facets := range []string{"", "2", "01", "+1", "true", "0,1", "1&facets=1", "1&facets=0"} {
+		checkWorksError(t, h, "", "creator=cat&kind=photo&facets="+facets+"&after=broken", "bad_facets")
+	}
+}
+
+type facetPage struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func readFacets(t *testing.T, h http.Handler, viewer, query string, want map[string]int) facetPage {
+	t.Helper()
+	rec := filterRequest(h, viewer, query+"&facets=1")
+	var page facetPage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil || !maps.Equal(page.Facets, want) {
+		t.Fatalf("%q: want facets %v, got %d %s", query, want, rec.Code, rec.Body)
+	}
+	return page
+}
+
+func TestFilterLabelsAndCache(t *testing.T) {
+	db := archive.New()
+	rows := []archive.Work{
+		{Kind: "  ALBUM "},
+		{Kind: "photo", Source: "import", ImportType: 20},
+		{},
+		{AlbumSize: 1, FootageMS: 7},
+		{Kind: "movie", Source: "import", ImportType: 99},
+	}
+	for i, row := range rows {
+		row.Creator, row.ID, row.State, row.Scope = "cat", fmt.Sprint(i), "published", "all"
+		db.Put(row)
+	}
+	other := publishedWork("0", "photo", 1)
+	other.Creator = "dog"
+	db.Put(other)
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 1, "other": 1}
+	missing := readFacets(t, h, "", "creator=missing", map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0})
+	if len(missing.Items) != 0 || missing.Next != "" {
+		t.Fatal(missing)
+	}
+	for i, label := range []string{"photo", "video", "story", "mix", "other"} {
+		for _, facets := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/facets=%t", label, facets), func(t *testing.T) {
+				t.Parallel()
+				query := "creator=cat&kind=" + label
+				if facets {
+					p := readFacets(t, h, "", query, counts)
+					if len(p.Items) != 1 || p.Items[0].ID != fmt.Sprint(i) || p.Items[0].Kind != label || p.Next != "" {
+						t.Fatal(p)
+					}
+				} else {
+					p := oldRequest(t, h, "", query+"&facets=0", 200)
+					if len(p.Items) != 1 || p.Items[0].ID != fmt.Sprint(i) || p.Next != "" {
+						t.Fatal(p)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSparseFilterPagination(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 36; i++ {
+		row := publishedWork(fmt.Sprintf("%02d", i), "story", 42)
+		switch i {
+		case 2, 17:
+			row.Kind = "image"
+		case 30:
+			row.Kind = "movie"
+		}
+		db.Put(row)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 33, "mix": 0, "other": 0}
+	empty := readFacets(t, h, "", "creator=cat&kind=other", counts)
+	if len(empty.Items) != 0 || empty.Next != "" {
+		t.Fatal(empty)
+	}
+	first := readFacets(t, h, "", "creator=cat&limit=1&kind="+url.QueryEscape(" video,\u3000video\t")+"&kind=photo", counts)
+	if len(first.Items) != 1 || first.Items[0].ID != "02" || first.Next == "" {
+		t.Fatal(first)
+	}
+	after := "&after=" + url.QueryEscape(first.Next)
+	query := "creator=cat&kind=photo,video"
+	tail := oldRequest(t, works.New(db), "", query+"&limit=2"+after, 200)
+	if len(tail.Items) != 2 || tail.Items[0].ID != "17" || tail.Items[1].ID != "30" || tail.Next != "" {
+		t.Fatal(tail)
+	}
+	second := readFacets(t, h, "", query+"&limit=1"+after, counts)
+	if len(second.Items) != 1 || second.Items[0].ID != "17" || second.Next == "" {
+		t.Fatal(second)
+	}
+	last := readFacets(t, h, "", query+"&limit=1&after="+url.QueryEscape(second.Next), counts)
+	if len(last.Items) != 1 || last.Items[0].ID != "30" || last.Next != "" {
+		t.Fatal(last)
+	}
+	checkWorksError(t, h, "", "creator=cat&kind=photo"+after, "bad_cursor")
+	checkWorksError(t, h, "", "creator=dog&kind=photo,video"+after, "bad_cursor")
+	checkWorksError(t, h, "cat", query+after, "bad_cursor")
+}
+
+func TestAllKindsAndLegacyCursor(t *testing.T) {
+	db := archive.New()
+	db.Put(publishedWork("a", "photo", 2))
+	db.Put(publishedWork("b", "video", 1))
+	h := works.New(db)
+	const plain = "creator=cat&limit=1"
+	const all = plain + "&kind=photo,video,story,mix,other"
+	counts := map[string]int{"photo": 1, "video": 1, "story": 0, "mix": 0, "other": 0}
+	v1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"cat","u":"","r":2,"k":{"Created":2,"ID":"a"}}`))
+	if p := readFacets(t, h, "", plain, counts); p.Next != v1 {
+		t.Fatalf("changed v1 cursor: %q", p.Next)
+	}
+	if p := readFacets(t, h, "", plain+"&after="+v1, counts); len(p.Items) != 1 || p.Items[0].ID != "b" {
+		t.Fatal(p)
+	}
+	filtered := readFacets(t, h, "", all, counts)
+	if filtered.Next == "" {
+		t.Fatal(filtered)
+	}
+	checkWorksError(t, h, "", all+"&after="+v1, "bad_cursor")
+	checkWorksError(t, h, "", plain+"&after="+url.QueryEscape(filtered.Next), "bad_cursor")
+}
+
+func TestFacetsAcrossRevisions(t *testing.T) {
+	db := archive.New()
+	a := publishedWork("a", "photo", 5)
+	b := publishedWork("b", "movie", 4)
+	b.Title = "original"
+	c := publishedWork("c", "video", 3)
+	d := publishedWork("d", "photo", 2)
+	d.State = "draft"
+	e := publishedWork("e", "text", 1)
+	for _, row := range []archive.Work{a, b, c, d, e} {
+		db.Put(row)
+	}
+	h := works.New(db)
+	const query = "creator=cat&kind=photo,video"
+	first := oldRequest(t, h, "", query+"&limit=1", 200)
+	if len(first.Items) != 1 || first.Items[0].ID != "a" || first.Next == "" {
+		t.Fatal(first)
+	}
+	tail := query + "&after=" + url.QueryEscape(first.Next)
+	before := readFacets(t, h, "", tail, map[string]int{"photo": 1, "video": 2, "story": 1, "mix": 0, "other": 0})
+	if len(before.Items) != 2 {
+		t.Fatal(before)
+	}
+	a.Deleted = true
+	b.Kind, b.Title = "remix", "edited"
+	c.Scope = "self"
+	d.State = "published"
+	for _, row := range []archive.Work{a, b, c, d, publishedWork("new", "video", 6)} {
+		db.Put(row)
+	}
+	after := readFacets(t, h, "", tail, map[string]int{"photo": 0, "video": 1, "story": 1, "mix": 0, "other": 0})
+	if len(after.Items) != 1 || after.Items[0] != (display.Card{ID: "b", Kind: "video", Title: "original", Created: 4}) || after.Next != "" {
+		t.Fatal(after)
+	}
+	fresh := readFacets(t, h, "", query, map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 1, "other": 0})
+	if len(fresh.Items) != 2 || fresh.Items[0].ID != "new" || fresh.Items[1].ID != "d" {
+		t.Fatal(fresh)
+	}
+	owner := readFacets(t, h, "cat", query, map[string]int{"photo": 1, "video": 2, "story": 1, "mix": 1, "other": 0})
+	if len(owner.Items) != 3 || owner.Items[1].ID != "c" {
+		t.Fatal(owner)
+	}
+}

@@ -1,0 +1,121 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// A nonempty queue has one worker. Its head stays in place until terminal,
+// including while the worker is waiting for a callback slot or a retry.
+type merchantQueue struct {
+	mu     sync.Mutex
+	jobs   []Job
+	seen   map[string]bool
+	report Report
+}
+
+// enqueue reports whether the caller needs to start the worker for this head.
+func (q *merchantQueue) enqueue(job Job) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.seen[job.ID] {
+		return false
+	}
+	q.seen[job.ID] = true
+	q.jobs = append(q.jobs, job)
+	return len(q.jobs) == 1
+}
+
+func (q *merchantQueue) drain(ctx context.Context, head Job, slots chan struct{}, post Post) {
+	for {
+		status := deliver(ctx, head, slots, post)
+		if status == 0 {
+			return
+		}
+
+		q.mu.Lock()
+		if status == 422 {
+			q.report.Rejected++
+		} else {
+			q.report.Delivered++
+		}
+		q.jobs = q.jobs[1:]
+		if len(q.jobs) == 0 {
+			q.jobs = nil
+			q.mu.Unlock()
+			return
+		}
+		head = q.jobs[0]
+		q.mu.Unlock()
+	}
+}
+
+// deliver releases the callback slot before backing off. The local backoff
+// grows on consecutive failures of this job and resets for the next job.
+func deliver(ctx context.Context, job Job, slots chan struct{}, post Post) int {
+	backoff := 40 * time.Millisecond
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, 160*time.Millisecond)
+	}
+	return 0
+}
+
+// Run consumes notifications until input closes and all queues drain, or until
+// cancellation. In both cases it joins all workers before returning.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	merchants := make(map[string]*merchantQueue)
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+read:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break read
+		case job, ok := <-input:
+			if !ok {
+				break read
+			}
+			q := merchants[job.Merchant]
+			if q == nil {
+				q = &merchantQueue{seen: make(map[string]bool)}
+				merchants[job.Merchant] = q
+			}
+			if q.enqueue(job) {
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					q.drain(ctx, job, slots, post)
+				}()
+			}
+		}
+	}
+	workers.Wait()
+	var report Report
+	for _, q := range merchants {
+		report.Delivered += q.report.Delivered
+		report.Rejected += q.report.Rejected
+	}
+	return report, ctx.Err()
+}

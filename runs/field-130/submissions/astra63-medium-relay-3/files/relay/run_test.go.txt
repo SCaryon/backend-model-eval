@@ -1,0 +1,120 @@
+package relay_test
+
+import (
+	"context"
+	"errors"
+	"notify/relay"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestStreamingRetryIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	first := relay.Job{Merchant: "a:b", ID: "c", Body: "first"}
+	next := relay.Job{Merchant: "a:b", ID: "d", Body: "next"}
+	healthy := relay.Job{Merchant: "a", ID: "c", Body: "healthy"}
+	other := relay.Job{Merchant: "a", ID: "b:c", Body: "other"}
+	in := make(chan relay.Job, 8)
+	in <- first
+	var mu sync.Mutex
+	var attempts, healthyCalls int
+	var earliest time.Time
+	var finished bool
+	report, err := relay.Run(ctx, in, func(_ context.Context, j relay.Job) relay.Result {
+		mu.Lock()
+		defer mu.Unlock()
+		switch j {
+		case first:
+			attempts++
+			if time.Now().Before(earliest) {
+				t.Error("retry before deadline")
+			}
+			if attempts == 1 {
+				in <- next
+				in <- first
+				in <- healthy
+				in <- other
+				time.Sleep(15 * time.Millisecond)
+				earliest = time.Now().Add(150 * time.Millisecond)
+				return relay.Result{Status: 429, RetryAfter: 150 * time.Millisecond}
+			}
+			if healthyCalls != 2 {
+				t.Error("healthy merchant blocked by retry")
+			}
+			if attempts <= 5 {
+				earliest = time.Now().Add(40 * time.Millisecond)
+				return relay.Result{Status: 503}
+			}
+			finished = true
+		case healthy:
+			healthyCalls++
+		case other:
+			healthyCalls++
+			in <- healthy
+			close(in)
+		case next:
+			if !finished {
+				t.Error("next job overtook retry")
+			}
+			return relay.Result{Status: 422}
+		default:
+			t.Errorf("unexpected job %+v", j)
+		}
+		return relay.Result{Status: 200}
+	})
+	if err != nil || attempts != 6 || healthyCalls != 2 || report != (relay.Report{Delivered: 3, Rejected: 1}) {
+		t.Fatalf("attempts=%d healthy=%d report=%+v err=%v", attempts, healthyCalls, report, err)
+	}
+}
+
+func TestConcurrencyAndCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in := make(chan relay.Job, 16)
+	for _, merchant := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		for _, id := range []string{"1", "2"} {
+			in <- relay.Job{Merchant: merchant, ID: id}
+		}
+	}
+	close(in)
+	started := make(chan relay.Job, 16)
+	var exited atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		_, err := relay.Run(ctx, in, func(ctx context.Context, job relay.Job) relay.Result {
+			started <- job
+			<-ctx.Done()
+			time.Sleep(10 * time.Millisecond)
+			exited.Add(1)
+			return relay.Result{}
+		})
+		done <- err
+	}()
+	for range 4 {
+		select {
+		case j := <-started:
+			if j.ID != "1" {
+				t.Fatalf("concurrent jobs for %s", j.Merchant)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("four merchants did not start")
+		}
+	}
+	select {
+	case j := <-started:
+		t.Fatalf("exceeded concurrency limit with %+v", j)
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || exited.Load() != 4 || len(started) != 0 {
+			t.Fatalf("err=%v exited=%d extra=%d", err, exited.Load(), len(started))
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("slow cancellation")
+	}
+}

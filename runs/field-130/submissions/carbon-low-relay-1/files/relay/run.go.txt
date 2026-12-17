@@ -1,0 +1,349 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+	maxBackoffCap     = 230 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	jobs      []Job
+	head      int
+	failures  int
+	inFlight  bool
+	inReady   bool
+	inBackoff bool
+	readyAt   time.Time
+}
+
+func (m *merchantState) pushJob(j Job) {
+	m.jobs = append(m.jobs, j)
+}
+
+func (m *merchantState) peekJob() Job {
+	return m.jobs[m.head]
+}
+
+func (m *merchantState) popJob() {
+	m.jobs[m.head] = Job{}
+	m.head++
+	if m.head == len(m.jobs) {
+		m.jobs = m.jobs[:0]
+		m.head = 0
+	} else if m.head >= 32 && m.head*2 >= len(m.jobs) {
+		n := copy(m.jobs, m.jobs[m.head:])
+		clear(m.jobs[n:])
+		m.jobs = m.jobs[:n]
+		m.head = 0
+	}
+}
+
+func (m *merchantState) hasJobs() bool {
+	return m.head < len(m.jobs)
+}
+
+type merchantQueue struct {
+	items []*merchantState
+	head  int
+}
+
+func (q *merchantQueue) push(m *merchantState) {
+	q.items = append(q.items, m)
+}
+
+func (q *merchantQueue) pop() *merchantState {
+	m := q.items[q.head]
+	q.items[q.head] = nil
+	q.head++
+	if q.head == len(q.items) {
+		q.items = q.items[:0]
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
+	}
+	return m
+}
+
+func (q *merchantQueue) len() int {
+	return len(q.items) - q.head
+}
+
+type workReq struct {
+	merchant *merchantState
+	job      Job
+}
+
+type workRes struct {
+	merchant   *merchantState
+	result     Result
+	finishedAt time.Time
+}
+
+func retryDelay(failures int, retryAfter time.Duration) time.Duration {
+	backoff := minRetryDelay
+	for i := 1; i < failures && backoff < maxBackoffCap; i++ {
+		backoff *= 2
+		if backoff > maxBackoffCap {
+			backoff = maxBackoffCap
+		}
+	}
+	return max(backoff, retryAfter)
+}
+
+// Run delivers unique (Merchant, ID) jobs concurrently across merchants while
+// preserving per-merchant arrival order, per-merchant single in-flight Post,
+// global 4-way concurrency, and non-blocking retry backoff.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if ctx.Err() != nil {
+		return Report{}, ctx.Err()
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	var (
+		report        Report
+		seen          = make(map[jobKey]struct{})
+		merchants     = make(map[string]*merchantState)
+		readyQueue    merchantQueue
+		backoffList   []*merchantState
+		pendingJobs   int
+		inFlight      int
+		workers       int
+		workCh        = make(chan workReq, maxGlobalInFlight)
+		doneCh        = make(chan workRes, maxGlobalInFlight)
+		wg            sync.WaitGroup
+		backoffTimer  *time.Timer
+		timerArmed    bool
+		armedDeadline time.Time
+	)
+
+	shutdown := func(cancelWorkers bool) {
+		if backoffTimer != nil {
+			backoffTimer.Stop()
+		}
+		if cancelWorkers {
+			runCancel()
+		}
+		close(workCh)
+		wg.Wait()
+	}
+
+	ingest := func(job Job) {
+		key := jobKey{merchant: job.Merchant, id: job.ID}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		m := merchants[job.Merchant]
+		if m == nil {
+			m = &merchantState{}
+			merchants[job.Merchant] = m
+		}
+		m.pushJob(job)
+		pendingJobs++
+		if !m.inFlight && !m.inBackoff && !m.inReady {
+			m.inReady = true
+			readyQueue.push(m)
+		}
+	}
+
+	insertBackoff := func(m *merchantState) {
+		idx := len(backoffList)
+		for idx > 0 && m.readyAt.Before(backoffList[idx-1].readyAt) {
+			idx--
+		}
+		backoffList = append(backoffList, nil)
+		copy(backoffList[idx+1:], backoffList[idx:])
+		backoffList[idx] = m
+	}
+
+	releaseDueBackoffs := func() {
+		if len(backoffList) == 0 {
+			return
+		}
+		now := time.Now()
+		i := 0
+		for i < len(backoffList) && !now.Before(backoffList[i].readyAt) {
+			m := backoffList[i]
+			backoffList[i] = nil
+			m.inBackoff = false
+			m.inReady = true
+			readyQueue.push(m)
+			i++
+		}
+		if i > 0 {
+			n := copy(backoffList, backoffList[i:])
+			clear(backoffList[n:])
+			backoffList = backoffList[:n]
+		}
+	}
+
+	dispatch := func() {
+		for inFlight < maxGlobalInFlight && readyQueue.len() > 0 {
+			m := readyQueue.pop()
+			m.inReady = false
+			m.inFlight = true
+			inFlight++
+			if workers < inFlight {
+				workers++
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for req := range workCh {
+						if runCtx.Err() != nil {
+							continue
+						}
+						res := post(runCtx, req.job)
+						doneCh <- workRes{
+							merchant:   req.merchant,
+							result:     res,
+							finishedAt: time.Now(),
+						}
+					}
+				}()
+			}
+			workCh <- workReq{
+				merchant: m,
+				job:      m.peekJob(),
+			}
+		}
+	}
+
+	for {
+		if ctx.Err() != nil {
+			shutdown(true)
+			return report, ctx.Err()
+		}
+
+		releaseDueBackoffs()
+		dispatch()
+
+		if input == nil && pendingJobs == 0 {
+			shutdown(false)
+			return report, nil
+		}
+
+		var timerCh <-chan time.Time
+		if len(backoffList) > 0 {
+			nextReady := backoffList[0].readyAt
+			if !timerArmed || !armedDeadline.Equal(nextReady) {
+				wait := time.Until(nextReady)
+				if wait <= 0 {
+					continue
+				}
+				if backoffTimer == nil {
+					backoffTimer = time.NewTimer(wait)
+				} else {
+					if timerArmed && !backoffTimer.Stop() {
+						select {
+						case <-backoffTimer.C:
+						default:
+						}
+					}
+					backoffTimer.Reset(wait)
+				}
+				timerArmed = true
+				armedDeadline = nextReady
+			}
+			timerCh = backoffTimer.C
+		} else if timerArmed {
+			if !backoffTimer.Stop() {
+				select {
+				case <-backoffTimer.C:
+				default:
+				}
+			}
+			timerArmed = false
+		}
+
+		select {
+		case <-ctx.Done():
+			shutdown(true)
+			return report, ctx.Err()
+
+		case <-timerCh:
+			timerArmed = false
+
+		case job, ok := <-input:
+			if ctx.Err() != nil {
+				shutdown(true)
+				return report, ctx.Err()
+			}
+			if !ok {
+				input = nil
+				continue
+			}
+			ingest(job)
+			for batch := 0; batch < 63 && input != nil; batch++ {
+				if ctx.Err() != nil {
+					shutdown(true)
+					return report, ctx.Err()
+				}
+				select {
+				case nextJob, nextOK := <-input:
+					if ctx.Err() != nil {
+						shutdown(true)
+						return report, ctx.Err()
+					}
+					if !nextOK {
+						input = nil
+					} else {
+						ingest(nextJob)
+					}
+				default:
+					batch = 63
+				}
+			}
+
+		case res := <-doneCh:
+			inFlight--
+			if ctx.Err() != nil {
+				shutdown(true)
+				return report, ctx.Err()
+			}
+			m := res.merchant
+			m.inFlight = false
+			switch res.result.Status {
+			case 200, 204:
+				report.Delivered++
+				m.popJob()
+				m.failures = 0
+				pendingJobs--
+				if m.hasJobs() {
+					m.inReady = true
+					readyQueue.push(m)
+				}
+			case 422:
+				report.Rejected++
+				m.popJob()
+				m.failures = 0
+				pendingJobs--
+				if m.hasJobs() {
+					m.inReady = true
+					readyQueue.push(m)
+				}
+			default:
+				m.failures++
+				delay := retryDelay(m.failures, res.result.RetryAfter)
+				m.inBackoff = true
+				m.readyAt = res.finishedAt.Add(delay)
+				insertBackoff(m)
+			}
+		}
+	}
+}

@@ -1,0 +1,117 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxConcurrentPosts = 4
+	minRetryDelay      = 40 * time.Millisecond
+	maxBackoff         = 160 * time.Millisecond
+)
+
+// Run delivers each merchant's unique jobs in input order and drains them
+// when input closes. Cancellation interrupts both callbacks and retry waits.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type identity struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+
+	slots := make(chan struct{}, maxConcurrentPosts)
+	finished := make(chan completion)
+	var workers sync.WaitGroup
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := postUntilTerminal(ctx, job, post, slots)
+			if status == 0 {
+				return
+			}
+			select {
+			case finished <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	// Only this loop owns the queues. A nonempty queue has one worker for
+	// its head, including while that job is waiting to retry.
+	queues := make(map[string][]Job)
+	seen := make(map[identity]struct{})
+	var report Report
+	closed := false
+dispatch:
+	for ctx.Err() == nil && (!closed || len(queues) > 0) {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case job, ok := <-input:
+			if !ok {
+				closed = true
+				input = nil
+				continue
+			}
+			key := identity{job.Merchant, job.ID}
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			queue := append(queues[job.Merchant], job)
+			queues[job.Merchant] = queue
+			if len(queue) == 1 {
+				start(job)
+			}
+		case result := <-finished:
+			switch result.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			queue := queues[result.merchant]
+			queue[0] = Job{}
+			queue = queue[1:]
+			if len(queue) == 0 {
+				delete(queues, result.merchant)
+			} else {
+				queues[result.merchant] = queue
+				start(queue[0])
+			}
+		}
+	}
+	workers.Wait()
+	return report, ctx.Err()
+}
+
+// Each attempt holds a slot only during the callback. The job keeps its
+// backoff across attempts until it reaches a terminal status or is canceled.
+func postUntilTerminal(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	for delay := minRetryDelay; ; delay = min(2*delay, maxBackoff) {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return 0
+		}
+		// A slot and cancellation may become ready together.
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(delay, result.RetryAfter)):
+		}
+	}
+}

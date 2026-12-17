@@ -1,0 +1,177 @@
+package works_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func recorder(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func wantError(t *testing.T, h http.Handler, viewer, query, code string) {
+	t.Helper()
+	rec := recorder(h, viewer, query)
+	var data map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &data) != nil || !maps.Equal(data, map[string]string{"error": code}) {
+		t.Fatalf("query %q: got %d %s, want 400 %s", query, rec.Code, rec.Body, code)
+	}
+}
+
+func TestFilterValidation(t *testing.T) {
+	h := works.New(archive.New())
+	for _, test := range []struct{ query, code string }{
+		{"kind=album&facets=no&limit=0", "bad_creator"},
+		{"creator=a&kind=album&facets=no&limit=0", "bad_limit"},
+		{"creator=a&kind=album&facets=no&after=!", "bad_kind"},
+		{"creator=a&kind=mix&facets=no&after=!", "bad_facets"},
+		{"creator=a&kind=mix&facets=1&after=!", "bad_cursor"},
+	} {
+		wantError(t, h, "", test.query, test.code)
+	}
+	for _, kind := range []string{"kind", "kind=Photo", "kind=movie", "kind=unknown", "kind=,photo", "kind=story,", "kind=other,+,mix", "kind=video&kind="} {
+		wantError(t, h, "", "creator=a&"+kind, "bad_kind")
+	}
+	for _, facets := range []string{"", "01", "true", "+1", "0&facets=0", "1&facets=0"} {
+		wantError(t, h, "", "creator=a&facets="+facets, "bad_facets")
+	}
+}
+
+type filterPage struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func listed(t *testing.T, h http.Handler, viewer, query string, counts map[string]int, ids ...string) filterPage {
+	t.Helper()
+	rec := recorder(h, viewer, query)
+	var page filterPage
+	var fields map[string]json.RawMessage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || json.Unmarshal(rec.Body.Bytes(), &fields) != nil {
+		t.Fatalf("query %q: %d %s", query, rec.Code, rec.Body)
+	}
+	_, hasFacets := fields["facets"]
+	if hasFacets != (counts != nil) || !maps.Equal(page.Facets, counts) {
+		t.Fatalf("query %q: got %s, want facets %v", query, rec.Body, counts)
+	}
+	got := make([]string, len(page.Items))
+	for i, card := range page.Items {
+		got[i] = card.ID
+	}
+	if page.Items == nil || !slices.Equal(got, ids) {
+		t.Fatalf("query %q: got items %s, want IDs %v", query, rec.Body, ids)
+	}
+	return page
+}
+
+func TestSparseFilteredPages(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 28; i++ {
+		row := archive.Work{ID: fmt.Sprintf("%02d", i), Creator: "a", Created: 7, State: "published", Scope: "all", Kind: "TEXT"}
+		switch i {
+		case 1:
+			row.Kind = "Album"
+		case 19:
+			row.Source, row.ImportType = "import", 20
+		case 26:
+			row.Kind, row.AlbumSize = "", 2
+		}
+		db.Put(row)
+	}
+	h := works.New(db)
+	const base = "creator=a&limit=1"
+	counts := map[string]int{"photo": 2, "video": 1, "story": 25, "mix": 0, "other": 0}
+	first := listed(t, h, "", base+"&kind=video&kind="+url.QueryEscape("　photo ,video "), nil, "01")
+	if first.Next == "" {
+		t.Fatal("missing cursor before sparse matches")
+	}
+	after := "&after=" + url.QueryEscape(first.Next)
+	for _, srv := range []http.Handler{h, works.New(db), h} {
+		tail := listed(t, srv, "", "creator=a&limit=2&kind=photo,video&facets=1"+after, counts, "19", "26")
+		if tail.Next != "" {
+			t.Fatal("unexpected cursor after last match")
+		}
+	}
+	listed(t, h, "", base+"&kind=other&facets=1", counts)
+	listed(t, h, "", base+"&kind=other&facets=0", nil)
+	listed(t, h, "", base+"&kind=video", nil, "19")
+	for _, query := range []string{"creator=a", "creator=a&kind=photo", "creator=b&kind=photo,video"} {
+		wantError(t, h, "", query+after, "bad_cursor")
+	}
+	wantError(t, h, "a", base+"&kind=photo,video"+after, "bad_cursor")
+
+	const all = "&kind=video,photo,mix,other,story"
+	legacy := listed(t, h, "", base+"&facets=1", counts, "00")
+	explicit := listed(t, h, "", base+all, nil, "00")
+	wantError(t, h, "", base+all+"&after="+legacy.Next, "bad_cursor")
+	wantError(t, h, "", base+"&after="+explicit.Next, "bad_cursor")
+	listed(t, h, "", base+"&after="+legacy.Next, nil, "01")
+	listed(t, h, "", base+all+"&after="+explicit.Next, nil, "01")
+
+	// Start with a cold cache shared by interleaved readers.
+	concurrent := works.New(db)
+	for i := 0; i < 8; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			listed(t, concurrent, "", base+"&kind=photo,video"+after, nil, "19")
+			listed(t, concurrent, "", base+"&kind=photo,video&facets=1"+after, counts, "19")
+			listed(t, concurrent, "", base+"&kind=photo&facets=1", counts, "01")
+			listed(t, concurrent, "", base+"&kind=story&facets=1", counts, "00")
+		})
+	}
+}
+
+func TestFacetVisibilityOnResume(t *testing.T) {
+	db := archive.New()
+	photo := archive.Work{Creator: "a", ID: "p", Created: 4, Kind: "image", State: "published", Scope: "all"}
+	video := archive.Work{Creator: "a", ID: "v", Created: 3, Kind: "movie", Title: "original", State: "published", Scope: "all"}
+	removed := archive.Work{Creator: "a", ID: "s", Created: 2, Kind: "text", State: "published", Scope: "all"}
+	private := archive.Work{Creator: "a", ID: "m", Created: 1, Kind: "remix", Scope: "self"}
+	for _, row := range []archive.Work{photo, video, removed, private} {
+		db.Put(row)
+	}
+	h := works.New(db)
+	const base = "creator=a&limit=1&kind=photo,video&facets=1"
+	before := map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 0, "other": 0}
+	first := listed(t, h, "", base, before, "p")
+	tail := base + "&after=" + first.Next
+	listed(t, h, "", tail, before, "v")
+
+	photo.Scope = "self"
+	video.Kind, video.Title = "album", "edited"
+	removed.Deleted = true
+	private.State, private.Scope = "published", "all"
+	for _, row := range []archive.Work{photo, video, removed, private} {
+		db.Put(row)
+	}
+	video.ID = "new"
+	db.Put(video)
+	video.Creator, video.ID = "b", "p"
+	db.Put(video)
+
+	after := map[string]int{"photo": 0, "video": 1, "story": 0, "mix": 0, "other": 0}
+	page := listed(t, h, "", tail, after, "v")
+	want := display.Card{ID: "v", Title: "original", Kind: "video", Created: 3}
+	if page.Items[0] != want || page.Next != "" {
+		t.Fatalf("old snapshot returned %+v", page)
+	}
+	current := map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 1, "other": 0}
+	listed(t, h, "", base, current, "new")
+	owner := map[string]int{"photo": 3, "video": 0, "story": 0, "mix": 1, "other": 0}
+	listed(t, h, "a", base, owner, "p")
+}

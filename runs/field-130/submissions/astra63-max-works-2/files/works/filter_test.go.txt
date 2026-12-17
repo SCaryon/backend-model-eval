@@ -1,0 +1,218 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"studio/archive"
+	"studio/display"
+	"studio/works"
+)
+
+func filterRequest(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func checkError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := filterRequest(h, viewer, query)
+	var got map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got) != 1 || got["error"] != want {
+		t.Fatalf("%s: want 400 %s, got %d %s", query, want, rec.Code, rec.Body)
+	}
+}
+
+type filterPage struct {
+	Items  []display.Card
+	Next   string
+	Facets map[string]int
+}
+
+func checkPage(t *testing.T, h http.Handler, viewer, query string, counts map[string]int, ids ...string) filterPage {
+	t.Helper()
+	rec := filterRequest(h, viewer, query)
+	var p filterPage
+	var fields map[string]json.RawMessage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &p) != nil || p.Items == nil ||
+		json.Unmarshal(rec.Body.Bytes(), &fields) != nil || fields["next"] == nil ||
+		(fields["facets"] != nil) != (counts != nil) || !maps.Equal(p.Facets, counts) {
+		t.Fatalf("%s: want facets %v, got %d %s", query, counts, rec.Code, rec.Body)
+	}
+	if len(p.Items) != len(ids) {
+		t.Fatalf("%s: want IDs %v, got %v", query, ids, p.Items)
+	}
+	for i, id := range ids {
+		if p.Items[i].ID != id {
+			t.Fatalf("%s: want IDs %v, got %v", query, ids, p.Items)
+		}
+	}
+	return p
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, want string }{
+		{"limit=0&kind=&facets=2", "bad_creator"},
+		{"creator=c&limit=0&kind=&facets=2", "bad_limit"},
+		{"creator=c&kind=&facets=2", "bad_kind"},
+		{"creator=c&kind=photo&kind", "bad_kind"},
+		{"creator=c&kind=,video", "bad_kind"},
+		{"creator=c&kind=mix,", "bad_kind"},
+		{"creator=c&kind=photo,+,story", "bad_kind"},
+		{"creator=c&kind=video&kind=Photo", "bad_kind"},
+		{"creator=c&kind=photo,movie", "bad_kind"},
+		{"creator=c&kind=unknown", "bad_kind"},
+		{"creator=c&facets=", "bad_facets"},
+		{"creator=c&facets=+1", "bad_facets"},
+		{"creator=c&facets=01", "bad_facets"},
+		{"creator=c&facets=1&facets=1", "bad_facets"},
+		{"creator=c&kind=story&facets=0&facets=1", "bad_facets"},
+		{"creator=c&kind=other&facets=0", "bad_cursor"},
+	} {
+		checkError(t, h, "", tc.query+"&after=broken", tc.want)
+	}
+	checkPage(t, h, "", "creator=c&facets=1", map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0})
+}
+
+func TestFilterLabelsCacheAndCursor(t *testing.T) {
+	db := archive.New()
+	for _, w := range []archive.Work{
+		{ID: "a", Kind: "movie"},
+		{ID: "b", Kind: "video", Source: "import", ImportType: 11},
+		{ID: "c", Kind: " REMIX "},
+		{ID: "d", AlbumSize: 2, FootageMS: 1},
+		{ID: "e", Kind: "photo", Source: "import", ImportType: 99},
+		{ID: "f"},
+		{ID: "g", Kind: "image"},
+	} {
+		w.Creator, w.Created, w.State, w.Scope = "c", 42, "published", "all"
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 1, "mix": 2, "other": 1}
+	query := "creator=c&limit=2&kind=" + url.QueryEscape("\u3000photo , mix") + "&kind=photo"
+	p := checkPage(t, h, "", query+"&facets=1", counts, "b", "c")
+	if p.Next == "" || p.Items[0].Kind != "photo" || p.Items[1].Kind != "mix" {
+		t.Fatal(p)
+	}
+	checkPage(t, h, "", query+"&facets=0", nil, "b", "c")
+	checkPage(t, h, "", "creator=c&limit=2&kind=other,story&facets=1", counts, "e", "f")
+	after := "&after=" + url.QueryEscape(p.Next)
+	for _, srv := range []http.Handler{h, works.New(db)} {
+		tail := checkPage(t, srv, "", "creator=c&kind=mix&kind=photo,mix"+after, nil, "d", "g")
+		if tail.Next != "" {
+			t.Fatal(tail)
+		}
+		checkPage(t, srv, "", "creator=c&limit=1&kind=mix,photo&facets=1"+after, counts, "d")
+	}
+	checkError(t, h, "", "creator=c"+after, "bad_cursor")
+	checkError(t, h, "", "creator=c&kind=photo"+after, "bad_cursor")
+	checkError(t, h, "c", query+after, "bad_cursor")
+	checkError(t, h, "", "creator=x&kind=photo,mix"+after, "bad_cursor")
+
+	const all = "&kind=video,other,story,mix,photo"
+	first := checkPage(t, h, "", "creator=c&limit=2&facets=1", counts, "a", "b")
+	v1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"c","u":"","r":7,"k":{"Created":42,"ID":"b"}}`))
+	if first.Next != v1 {
+		t.Fatalf("unexpected unfiltered cursor %q", first.Next)
+	}
+	checkPage(t, h, "", "creator=c&facets=1&after="+v1, counts, "c", "d", "e", "f", "g")
+	checkError(t, h, "", "creator=c"+all+"&after="+v1, "bad_cursor")
+	filtered := checkPage(t, h, "", "creator=c&limit=2"+all, nil, "a", "b")
+	checkError(t, h, "", "creator=c&after="+url.QueryEscape(filtered.Next), "bad_cursor")
+}
+
+func TestConcurrentFilterCache(t *testing.T) {
+	const creator = "小林+&猫"
+	db := archive.New()
+	db.Put(archive.Work{Creator: creator, ID: "a,图", Kind: "album", State: "published", Scope: "all"})
+	db.Put(archive.Work{Creator: creator, ID: "b|图", Kind: "photo", State: "draft", Scope: "self"})
+	h := works.New(db)
+	query := "creator=" + url.QueryEscape(creator) + "&kind=photo"
+	for _, tc := range []struct {
+		name, viewer string
+		ids          []string
+	}{
+		{"visitor", "", []string{"a,图"}},
+		{"author", creator, []string{"a,图", "b|图"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			counts := map[string]int{"photo": len(tc.ids), "video": 0, "story": 0, "mix": 0, "other": 0}
+			for range 4 {
+				checkPage(t, h, tc.viewer, query+"&facets=1", counts, tc.ids...)
+				checkPage(t, h, tc.viewer, query, nil, tc.ids...)
+			}
+		})
+	}
+}
+
+func TestSparseFilteredPages(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 64; i++ {
+		w := archive.Work{Creator: "c", ID: fmt.Sprint(i), Created: int64(i), Kind: "story", State: "published", Scope: "all"}
+		switch i {
+		case 57, 33, 11:
+			w.Kind = "movie"
+		case 47, 2:
+			w.Kind, w.Scope = "video", "self"
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	const query = "creator=c&kind=video"
+	p := checkPage(t, h, "", query+"&limit=2", nil, "57", "33")
+	counts := map[string]int{"photo": 0, "video": 3, "story": 59, "mix": 0, "other": 0}
+	tail := checkPage(t, h, "", query+"&limit=1&facets=1&after="+url.QueryEscape(p.Next), counts, "11")
+	if tail.Next != "" {
+		t.Fatal(tail)
+	}
+	checkPage(t, h, "", "creator=c&kind=other&facets=1", counts)
+}
+
+func TestFilterSnapshotVisibility(t *testing.T) {
+	db := archive.New()
+	put := func(id, kind, scope, title string, deleted bool) {
+		db.Put(archive.Work{Creator: "c", ID: id, Created: 9, State: "published", Scope: scope, Kind: kind, Title: title, Deleted: deleted})
+	}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		put(id, "video", "all", "old", false)
+	}
+	put("e", "video", "self", "private", false)
+	db.Put(archive.Work{Creator: "x", ID: "a", State: "published", Scope: "all", Kind: "video"})
+	h := works.New(db)
+	const query = "creator=c&kind=video&limit=1&facets=1"
+	initial := map[string]int{"photo": 0, "video": 4, "story": 0, "mix": 0, "other": 0}
+	p := checkPage(t, h, "", query, initial, "a")
+	next := query + "&after=" + url.QueryEscape(p.Next)
+	checkPage(t, h, "", next, initial, "b")
+
+	put("a", "video", "all", "removed", true)
+	put("b", "video", "self", "private", false)
+	put("c", "photo", "all", "edited", false)
+	put("e", "video", "all", "public", false)
+	put("f", "video", "all", "new", false)
+	updated := map[string]int{"photo": 0, "video": 2, "story": 0, "mix": 0, "other": 0}
+	tail := checkPage(t, h, "", next, updated, "c")
+	if tail.Items[0].Kind != "video" || tail.Items[0].Title != "old" || tail.Next == "" {
+		t.Fatal(tail)
+	}
+	fresh := map[string]int{"photo": 1, "video": 3, "story": 0, "mix": 0, "other": 0}
+	checkPage(t, h, "", query, fresh, "d")
+	put("d", "video", "all", "removed", true)
+	updated["video"] = 1
+	last := checkPage(t, works.New(db), "", query+"&after="+url.QueryEscape(tail.Next), updated)
+	if last.Next != "" {
+		t.Fatal(last)
+	}
+}

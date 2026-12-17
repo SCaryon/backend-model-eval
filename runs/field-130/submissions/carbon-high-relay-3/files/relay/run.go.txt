@@ -1,0 +1,381 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantPhase uint8
+
+const (
+	phaseIdle merchantPhase = iota
+	phaseReady
+	phaseInFlight
+	phaseBackoff
+)
+
+type merchantState struct {
+	queue     []Job
+	nextReady time.Time
+	readySeq  uint64
+	failures  int
+	phase     merchantPhase
+}
+
+type workItem struct {
+	merchant *merchantState
+	job      Job
+}
+
+type workDone struct {
+	merchant   *merchantState
+	result     Result
+	finishedAt time.Time
+}
+
+func retryDelay(failures int, retryAfter time.Duration) time.Duration {
+	delay := max(minRetryDelay, retryAfter)
+	var adaptive time.Duration
+	switch {
+	case failures <= 1:
+		adaptive = 40 * time.Millisecond
+	case failures == 2:
+		adaptive = 80 * time.Millisecond
+	case failures == 3:
+		adaptive = 160 * time.Millisecond
+	default:
+		adaptive = 220 * time.Millisecond
+	}
+	return max(delay, adaptive)
+}
+
+func readyBefore(a, b *merchantState) bool {
+	ta, tb := 0, 0
+	if a.failures >= 2 {
+		ta = 1
+	}
+	if b.failures >= 2 {
+		tb = 1
+	}
+	if ta != tb {
+		return ta < tb
+	}
+	return a.readySeq < b.readySeq
+}
+
+type readyQueue []*merchantState
+
+func (h *readyQueue) push(m *merchantState) {
+	*h = append(*h, m)
+	s := *h
+	for i := len(s) - 1; i > 0; {
+		p := (i - 1) / 2
+		if !readyBefore(s[i], s[p]) {
+			break
+		}
+		s[i], s[p] = s[p], s[i]
+		i = p
+	}
+}
+
+func (h *readyQueue) pop() *merchantState {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s[n] = nil
+	*h = s[:n]
+	s = *h
+	for i := 0; ; {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		best := left
+		if right := left + 1; right < n && readyBefore(s[right], s[left]) {
+			best = right
+		}
+		if !readyBefore(s[best], s[i]) {
+			break
+		}
+		s[i], s[best] = s[best], s[i]
+		i = best
+	}
+	return top
+}
+
+func backoffBefore(a, b *merchantState) bool {
+	if !a.nextReady.Equal(b.nextReady) {
+		return a.nextReady.Before(b.nextReady)
+	}
+	return a.readySeq < b.readySeq
+}
+
+type backoffQueue []*merchantState
+
+func (h *backoffQueue) push(m *merchantState) {
+	*h = append(*h, m)
+	s := *h
+	for i := len(s) - 1; i > 0; {
+		p := (i - 1) / 2
+		if !backoffBefore(s[i], s[p]) {
+			break
+		}
+		s[i], s[p] = s[p], s[i]
+		i = p
+	}
+}
+
+func (h *backoffQueue) pop() *merchantState {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s[n] = nil
+	*h = s[:n]
+	s = *h
+	for i := 0; ; {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		best := left
+		if right := left + 1; right < n && backoffBefore(s[right], s[left]) {
+			best = right
+		}
+		if !backoffBefore(s[best], s[i]) {
+			break
+		}
+		s[i], s[best] = s[best], s[i]
+		i = best
+	}
+	return top
+}
+
+// Run delivers notifications per merchant in first-appearance order with
+// bounded global concurrency and non-blocking per-merchant retry backoff.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		seen           = make(map[jobKey]struct{})
+		merchants      = make(map[string]*merchantState)
+		ready          readyQueue
+		backoffs       backoffQueue
+		seq            uint64
+		pendingJobs    int
+		inFlight       int
+		workersSpawned int
+		inputClosed    bool
+		inCh           = input
+
+		workCh = make(chan workItem, maxGlobalInFlight)
+		doneCh = make(chan workDone, maxGlobalInFlight)
+		wg     sync.WaitGroup
+
+		timer         *time.Timer
+		timerCh       <-chan time.Time
+		armedDeadline time.Time
+	)
+
+	shutdown := func(err error) (Report, error) {
+		cancel()
+		if timer != nil {
+			timer.Stop()
+		}
+		close(workCh)
+		wg.Wait()
+		return report, err
+	}
+
+	syncBackoff := func() {
+		for len(backoffs) > 0 {
+			next := backoffs[0].nextReady
+			d := time.Until(next)
+			if d > 0 {
+				if timerCh == nil || !armedDeadline.Equal(next) {
+					if timer == nil {
+						timer = time.NewTimer(d)
+					} else {
+						timer.Reset(d)
+					}
+					timerCh = timer.C
+					armedDeadline = next
+				}
+				return
+			}
+			m := backoffs.pop()
+			m.phase = phaseReady
+			seq++
+			m.readySeq = seq
+			ready.push(m)
+		}
+		if timer != nil && timerCh != nil {
+			timer.Stop()
+		}
+		timerCh = nil
+		armedDeadline = time.Time{}
+	}
+
+	dispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		for inFlight < maxGlobalInFlight && len(ready) > 0 {
+			m := ready.pop()
+			m.phase = phaseInFlight
+			inFlight++
+			if workersSpawned < inFlight {
+				workersSpawned++
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for item := range workCh {
+						if runCtx.Err() != nil {
+							continue
+						}
+						res := post(runCtx, item.job)
+						doneCh <- workDone{
+							merchant:   item.merchant,
+							result:     res,
+							finishedAt: time.Now(),
+						}
+					}
+				}()
+			}
+			workCh <- workItem{
+				merchant: m,
+				job:      m.queue[0],
+			}
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return shutdown(err)
+		}
+		if inputClosed && pendingJobs == 0 {
+			return shutdown(nil)
+		}
+
+		select {
+		case <-ctx.Done():
+			return shutdown(ctx.Err())
+
+		case job, ok := <-inCh:
+			if err := ctx.Err(); err != nil {
+				return shutdown(err)
+			}
+			if !ok {
+				inputClosed = true
+				inCh = nil
+				if pendingJobs == 0 {
+					return shutdown(nil)
+				}
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			pendingJobs++
+
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{}
+				merchants[job.Merchant] = m
+			}
+			m.queue = append(m.queue, job)
+			if m.phase == phaseIdle {
+				m.phase = phaseReady
+				seq++
+				m.readySeq = seq
+				ready.push(m)
+				dispatch()
+			}
+
+		case done := <-doneCh:
+			if err := ctx.Err(); err != nil {
+				return shutdown(err)
+			}
+			inFlight--
+			m := done.merchant
+			switch done.result.Status {
+			case 200, 204:
+				report.Delivered++
+				m.queue[0] = Job{}
+				m.queue = m.queue[1:]
+				if len(m.queue) == 0 {
+					m.queue = nil
+				}
+				pendingJobs--
+				m.failures = 0
+				if len(m.queue) > 0 {
+					m.phase = phaseReady
+					seq++
+					m.readySeq = seq
+					ready.push(m)
+				} else {
+					m.phase = phaseIdle
+				}
+			case 422:
+				report.Rejected++
+				m.queue[0] = Job{}
+				m.queue = m.queue[1:]
+				if len(m.queue) == 0 {
+					m.queue = nil
+				}
+				pendingJobs--
+				m.failures = 0
+				if len(m.queue) > 0 {
+					m.phase = phaseReady
+					seq++
+					m.readySeq = seq
+					ready.push(m)
+				} else {
+					m.phase = phaseIdle
+				}
+			default:
+				m.failures++
+				delay := retryDelay(m.failures, done.result.RetryAfter)
+				m.nextReady = done.finishedAt.Add(delay)
+				m.phase = phaseBackoff
+				seq++
+				m.readySeq = seq
+				backoffs.push(m)
+			}
+			if inputClosed && pendingJobs == 0 {
+				return shutdown(nil)
+			}
+			syncBackoff()
+			dispatch()
+
+		case <-timerCh:
+			timerCh = nil
+			armedDeadline = time.Time{}
+			if err := ctx.Err(); err != nil {
+				return shutdown(err)
+			}
+			syncBackoff()
+			dispatch()
+		}
+	}
+}

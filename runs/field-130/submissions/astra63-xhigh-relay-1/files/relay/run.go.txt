@@ -1,0 +1,105 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Run delivers distinct jobs in order per merchant and drains them on input close.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	seen := make(map[key]bool)
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+
+	// A nonempty queue has one worker. Its head stays in place across retries.
+	var mu sync.Mutex // protects queues and report
+	queues := make(map[string][]Job)
+	var report Report
+	drain := func(job Job) {
+		defer workers.Done()
+		for {
+			status := deliver(ctx, job, post, slots)
+			if ctx.Err() != nil {
+				return
+			}
+
+			mu.Lock()
+			switch status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			remaining := queues[job.Merchant][1:]
+			if len(remaining) == 0 {
+				delete(queues, job.Merchant)
+				mu.Unlock()
+				return
+			}
+			queues[job.Merchant] = remaining
+			job = remaining[0]
+			mu.Unlock()
+		}
+	}
+
+read:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break read
+		case job, ok := <-input:
+			if !ok {
+				break read
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+
+			mu.Lock()
+			queue := append(queues[job.Merchant], job)
+			queues[job.Merchant] = queue
+			mu.Unlock()
+			if len(queue) == 1 {
+				workers.Add(1)
+				go drain(job)
+			}
+		}
+	}
+	workers.Wait()
+	return report, ctx.Err()
+}
+
+// deliver holds a global slot only while calling Post. Backoff grows for
+// consecutive failures of this job, but stays short enough to notice recovery.
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	backoff := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		// The slot and cancellation may have become ready together.
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, 160*time.Millisecond)
+	}
+}

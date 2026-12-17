@@ -1,0 +1,149 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func filterRequest(t *testing.T, h http.Handler, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/works?"+query, nil))
+	return rec
+}
+
+func filterPage(t *testing.T, h http.Handler, query string) works.Page {
+	t.Helper()
+	rec := filterRequest(t, h, query)
+	var page works.Page
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil {
+		t.Fatalf("query %q: %d %s", query, rec.Code, rec.Body)
+	}
+	return page
+}
+
+func expectError(t *testing.T, h http.Handler, query, code string) {
+	t.Helper()
+	rec := filterRequest(t, h, query)
+	var fields map[string]string
+	if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &fields) != nil || !maps.Equal(fields, map[string]string{"error": code}) {
+		t.Errorf("query %q: got %d %s, want 400 %s", query, rec.Code, rec.Body, code)
+	}
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	expectError(t, h, "limit=0&kind=&facets=&after=broken", "bad_creator")
+	expectError(t, h, "creator=c&limit=0&kind=&facets=&after=broken", "bad_limit")
+	for _, kind := range []string{"", "PHOTO", "Album", "unknown", ",video", "video,", "mix,,other", "story&kind=+"} {
+		expectError(t, h, "creator=c&kind="+kind+"&facets=x&after=broken", "bad_kind")
+	}
+	for _, facets := range []string{"", "00", "+1", "true", "1&facets=1"} {
+		expectError(t, h, "creator=c&kind=mix&facets="+facets+"&after=broken", "bad_facets")
+	}
+	expectError(t, h, "creator=c&kind=mix&facets=0&after=broken", "bad_cursor")
+}
+
+func TestAllKindsCursorAndLegacyCursor(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b"} {
+		db.Put(archive.Work{Creator: "c", ID: id, Created: 2, Kind: "image", State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	const base = "creator=c&limit=1"
+	const all = "&kind=story,mix,photo,video,other"
+	legacy := filterPage(t, h, base+"&facets=1")
+	raw, err := base64.RawURLEncoding.DecodeString(legacy.Next)
+	var token struct {
+		Version  int         `json:"v"`
+		Creator  string      `json:"c"`
+		Viewer   string      `json:"u"`
+		Snapshot uint64      `json:"r"`
+		Last     archive.Key `json:"k"`
+	}
+	if err != nil || json.Unmarshal(raw, &token) != nil || token.Version != 1 || token.Creator != "c" || token.Viewer != "" || token.Snapshot != 2 || token.Last != (archive.Key{Created: 2, ID: "a"}) {
+		t.Fatalf("invalid v1 cursor %q", raw)
+	}
+	filtered := filterPage(t, h, base+all)
+	if filtered.Next == "" {
+		t.Fatal("missing filtered cursor")
+	}
+	expectError(t, h, base+all+"&after="+legacy.Next, "bad_cursor")
+	expectError(t, h, base+"&after="+filtered.Next, "bad_cursor")
+	expectError(t, h, base+"&kind=photo&after="+filtered.Next, "bad_cursor")
+	none := filterPage(t, h, base+"&kind=other&facets=1")
+	if len(none.Items) != 0 || none.Next != "" || none.Facets["photo"] != 2 {
+		t.Fatal(none)
+	}
+}
+
+func TestFilteredSnapshotFacets(t *testing.T) {
+	db := archive.New()
+	put := func(row archive.Work) archive.Work {
+		row.Creator = "c"
+		row.State = "published"
+		row.Scope = "all"
+		db.Put(row)
+		return row
+	}
+	put(archive.Work{ID: "first", Created: 100, Kind: "album"})
+	revoked := put(archive.Work{ID: "middle", Created: 50, Kind: "movie"})
+	last := put(archive.Work{ID: "last", Created: -1, Title: "old", Kind: "photo", Source: "import", ImportType: 20})
+	for i := 0; i < 20; i++ {
+		put(archive.Work{ID: fmt.Sprint(i), Created: int64(i), Kind: "text"})
+	}
+	hidden := archive.Work{Creator: "c", ID: "hidden", Created: -2, Kind: "photo", State: "draft", Scope: "all"}
+	db.Put(hidden)
+	h := works.New(db)
+	base := "creator=c&kind=photo,video&limit=1"
+	first := filterPage(t, h, base+"&facets=1")
+	want := map[string]int{"photo": 1, "video": 2, "story": 20, "mix": 0, "other": 0}
+	if len(first.Items) != 1 || first.Items[0].ID != "first" || first.Next == "" || !maps.Equal(first.Facets, want) {
+		t.Fatal(first)
+	}
+	oldRequest(t, h, "", base+"&facets=0", 200)
+	// Reuse the same tail query after writes to exercise revision-aware caching.
+	tailQuery := "creator=c&kind=video&kind=" + url.QueryEscape("　photo, video ") + "&limit=2&facets=1&after=" + first.Next
+	before := filterPage(t, h, tailQuery)
+	if len(before.Items) != 2 || before.Items[0].ID != "middle" || before.Items[1].ID != "last" || before.Next != "" || !maps.Equal(before.Facets, want) {
+		t.Fatal(before)
+	}
+	revoked.Scope = "self"
+	db.Put(revoked)
+	last.ImportType = 40
+	last.Title = "edited"
+	db.Put(last)
+	hidden.State = "published"
+	db.Put(hidden)
+	put(archive.Work{ID: "new", Created: -3, Kind: "image"})
+	want["video"]--
+	fresh := works.New(db)
+	t.Run("replay", func(t *testing.T) {
+		for i := 0; i < 8; i++ {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				handler := h
+				if i%2 == 0 {
+					handler = fresh
+				}
+				tail := filterPage(t, handler, tailQuery)
+				if len(tail.Items) != 1 || tail.Items[0].ID != "last" || tail.Items[0].Title != "old" || tail.Items[0].Kind != "video" || tail.Next != "" || !maps.Equal(tail.Facets, want) {
+					t.Fatal(tail)
+				}
+			})
+		}
+	})
+	updated := filterPage(t, h, "creator=c&kind=mix&facets=1")
+	if len(updated.Items) != 1 || updated.Items[0].Title != "edited" || !maps.Equal(updated.Facets, map[string]int{"photo": 3, "video": 0, "story": 20, "mix": 1, "other": 0}) {
+		t.Fatal(updated)
+	}
+}

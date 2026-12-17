@@ -1,0 +1,168 @@
+package works_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func countedRequest(t *testing.T, h http.Handler, viewer, query string, counts map[string]int) oldPage {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	h.ServeHTTP(rec, req)
+	var result struct {
+		oldPage
+		Facets map[string]int
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Items == nil || !maps.Equal(result.Facets, counts) {
+		t.Fatalf("%s: status %d body %s, want counts %v", query, rec.Code, rec.Body, counts)
+	}
+	return result.oldPage
+}
+
+func checkBadQuery(t *testing.T, h http.Handler, viewer, query, code string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	h.ServeHTTP(rec, req)
+	var fields map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &fields) != nil || !maps.Equal(fields, map[string]string{"error": code}) {
+		t.Fatalf("%s: status %d body %s, want %s", query, rec.Code, rec.Body, code)
+	}
+}
+
+func TestFilterValidation(t *testing.T) {
+	h := works.New(archive.New())
+	for _, tc := range []struct{ query, code string }{
+		{"kind=&facets=&limit=&after=!", "bad_creator"},
+		{"creator=a&kind=&facets=&limit=&after=!", "bad_limit"},
+		{"creator=a&kind=&facets=&after=!", "bad_kind"},
+		{"creator=a&kind=photo,&facets=1", "bad_kind"},
+		{"creator=a&kind=photo,%20,story", "bad_kind"},
+		{"creator=a&kind=photo&kind=", "bad_kind"},
+		{"creator=a&kind=video&kind=album", "bad_kind"},
+		{"creator=a&kind=Photo", "bad_kind"},
+		{"creator=a&facets=1&facets=1&after=!", "bad_facets"},
+		{"creator=a&facets=0&facets=1", "bad_facets"},
+		{"creator=a&facets=", "bad_facets"},
+		{"creator=a&facets=%201", "bad_facets"},
+		{"creator=a&facets=true", "bad_facets"},
+		{"creator=a&facets=1&kind=other&after=!", "bad_cursor"},
+	} {
+		checkBadQuery(t, h, "", tc.query, tc.code)
+	}
+}
+
+func TestSparseFilterPagination(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 30; i++ {
+		row := archive.Work{Creator: "a", ID: fmt.Sprint(i), Created: int64(i), Kind: "movie", State: "published", Scope: "all"}
+		switch i {
+		case 24:
+			row.Source, row.ImportType = "import", 10
+		case 12:
+			row.Kind = "text"
+		case 1:
+			row.Kind, row.AlbumSize = "", 4
+		}
+		db.Put(row)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 27, "story": 1, "mix": 0, "other": 0}
+	query := "creator=a&limit=1&kind=photo,story"
+	page := countedRequest(t, h, "", query+"&facets=1", counts)
+	if len(page.Items) != 1 || page.Items[0].ID != "24" || page.Next == "" {
+		t.Fatal(page)
+	}
+	if p := oldRequest(t, h, "", query+"&facets=0", 200); !reflect.DeepEqual(p, page) {
+		t.Fatal(p)
+	}
+	if p := countedRequest(t, h, "", "creator=a&limit=1&kind=mix&facets=1", counts); len(p.Items) != 0 || p.Next != "" {
+		t.Fatal(p)
+	}
+	after := "&after=" + url.QueryEscape(page.Next)
+	tail := "creator=a&limit=2&kind=story&kind=" + url.QueryEscape("　photo , story") + after
+	for i, srv := range []http.Handler{h, works.New(db), h, h} {
+		t.Run(fmt.Sprintf("resume_%d", i), func(t *testing.T) {
+			t.Parallel()
+			var p oldPage
+			if i%2 == 0 {
+				p = countedRequest(t, srv, "", tail+"&facets=1", counts)
+			} else {
+				p = oldRequest(t, srv, "", tail, 200)
+			}
+			if len(p.Items) != 2 || p.Items[0].ID != "12" || p.Items[1].ID != "1" || p.Next != "" {
+				t.Fatal(p)
+			}
+		})
+	}
+	for _, q := range []string{"creator=a", "creator=a&kind=photo", "creator=b&kind=photo,story"} {
+		checkBadQuery(t, h, "", q+after, "bad_cursor")
+	}
+	checkBadQuery(t, h, "a", query+after, "bad_cursor")
+
+	all := "&kind=other,mix,story,video,photo"
+	first := "creator=a&limit=1"
+	legacy := oldRequest(t, h, "", first, 200)
+	explicit := oldRequest(t, h, "", first+all, 200)
+	checkBadQuery(t, h, "", first+all+"&after="+url.QueryEscape(legacy.Next), "bad_cursor")
+	checkBadQuery(t, h, "", first+"&after="+url.QueryEscape(explicit.Next), "bad_cursor")
+}
+
+func TestFacetsOnUpdatedSnapshot(t *testing.T) {
+	db := archive.New()
+	row := archive.Work{Creator: "a", ID: "a", Title: "original", Kind: "photo", Created: 1, Scope: "all", State: "published"}
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		row.ID = id
+		if id == "e" {
+			row.Scope = "self"
+		}
+		db.Put(row)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 4, "video": 0, "story": 0, "mix": 0, "other": 0}
+	query := "creator=a&kind=photo&limit=1"
+	page := oldRequest(t, h, "", query, 200)
+	tail := query + "&facets=1&after=" + url.QueryEscape(page.Next)
+	if p := countedRequest(t, h, "", tail, counts); len(p.Items) != 1 || p.Items[0].ID != "b" || p.Next == "" {
+		t.Fatal(p)
+	}
+	// Revoke rows on both sides of the cursor. Publish a previously private
+	// row and insert a new one. Only b should remain in the old snapshot.
+	row.ID = "a"
+	db.Put(row) // now private
+	row.ID, row.Scope, row.Title, row.Kind = "b", "all", "edited", "video"
+	db.Put(row)
+	row.ID, row.Deleted = "c", true
+	db.Put(row)
+	row.ID, row.Deleted, row.State = "d", false, "draft"
+	db.Put(row)
+	row.ID, row.State = "e", "published"
+	db.Put(row)
+	row.ID = "f"
+	db.Put(row)
+	counts["photo"] = 1
+	p := countedRequest(t, h, "", tail, counts)
+	if len(p.Items) != 1 || p.Items[0].ID != "b" || p.Items[0].Title != "original" || p.Items[0].Kind != "photo" || p.Next != "" {
+		t.Fatal(p)
+	}
+	counts["photo"], counts["video"] = 0, 3
+	if p := countedRequest(t, h, "", query+"&facets=1", counts); len(p.Items) != 0 || p.Next != "" {
+		t.Fatal(p)
+	}
+	counts["photo"], counts["video"] = 1, 4
+	if p := countedRequest(t, h, "a", query+"&facets=1", counts); len(p.Items) != 1 || p.Items[0].ID != "a" {
+		t.Fatal(p)
+	}
+}

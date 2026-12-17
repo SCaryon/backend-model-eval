@@ -1,0 +1,376 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryBackoff   = 40 * time.Millisecond
+	healthyBurstLimit = 8
+)
+
+var backoffSteps = [...]time.Duration{
+	40 * time.Millisecond,
+	55 * time.Millisecond,
+	85 * time.Millisecond,
+	150 * time.Millisecond,
+	230 * time.Millisecond,
+	260 * time.Millisecond,
+}
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantStatus uint8
+
+const (
+	stateIdle merchantStatus = iota
+	stateReadyHealthy
+	stateReadyRetry
+	stateInFlight
+	stateWaiting
+)
+
+type merchantState struct {
+	queue               []Job
+	head                int
+	state               merchantStatus
+	consecutiveFailures int
+	readyAt             time.Time
+}
+
+func (m *merchantState) pending() int {
+	return len(m.queue) - m.head
+}
+
+func (m *merchantState) front() Job {
+	return m.queue[m.head]
+}
+
+func (m *merchantState) push(j Job) {
+	m.queue = append(m.queue, j)
+}
+
+func (m *merchantState) pop() {
+	m.queue[m.head] = Job{}
+	m.head++
+	if m.head == len(m.queue) {
+		m.queue = m.queue[:0]
+		m.head = 0
+	} else if m.head >= 32 && m.head*2 >= len(m.queue) {
+		n := copy(m.queue, m.queue[m.head:])
+		clear(m.queue[n:])
+		m.queue = m.queue[:n]
+		m.head = 0
+	}
+}
+
+type merchantQueue struct {
+	buf  []*merchantState
+	head int
+}
+
+func (q *merchantQueue) len() int {
+	return len(q.buf) - q.head
+}
+
+func (q *merchantQueue) push(m *merchantState) {
+	q.buf = append(q.buf, m)
+}
+
+func (q *merchantQueue) pop() *merchantState {
+	m := q.buf[q.head]
+	q.buf[q.head] = nil
+	q.head++
+	if q.head == len(q.buf) {
+		q.buf = q.buf[:0]
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.buf) {
+		n := copy(q.buf, q.buf[q.head:])
+		clear(q.buf[n:])
+		q.buf = q.buf[:n]
+		q.head = 0
+	}
+	return m
+}
+
+type workItem struct {
+	merchant *merchantState
+	job      Job
+	wasRetry bool
+}
+
+type postOutcome struct {
+	merchant  *merchantState
+	result    Result
+	endTime   time.Time
+	wasRetry  bool
+	cancelled bool
+}
+
+func retryDelay(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	idx := consecutiveFailures - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(backoffSteps) {
+		idx = len(backoffSteps) - 1
+	}
+	delay := max(backoffSteps[idx], minRetryBackoff)
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	return delay
+}
+
+// Run delivers unique (Merchant, ID) notifications concurrently across merchants
+// while preserving per-merchant FIFO completion order and isolating slow or failing endpoints.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	if ctx.Err() != nil {
+		return report, ctx.Err()
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	seen := make(map[jobKey]struct{})
+	merchants := make(map[string]*merchantState)
+
+	var healthyReady merchantQueue
+	var retryReady merchantQueue
+	var waiting []*merchantState
+
+	workCh := make(chan workItem, maxGlobalInFlight)
+	resultsCh := make(chan postOutcome, maxGlobalInFlight)
+
+	var wg sync.WaitGroup
+	spawnedWorkers := 0
+	inFlightTotal := 0
+	inFlightRetry := 0
+	healthyStreak := 0
+	pendingJobs := 0
+	inputClosed := false
+	inputCh := input
+
+	startWorker := func() {
+		spawnedWorkers++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				if runCtx.Err() != nil {
+					resultsCh <- postOutcome{
+						merchant:  item.merchant,
+						wasRetry:  item.wasRetry,
+						cancelled: true,
+					}
+					continue
+				}
+				res := post(runCtx, item.job)
+				end := time.Now()
+				resultsCh <- postOutcome{
+					merchant: item.merchant,
+					result:   res,
+					endTime:  end,
+					wasRetry: item.wasRetry,
+				}
+			}
+		}()
+	}
+
+	shutdown := func() {
+		for inFlightTotal > 0 {
+			<-resultsCh
+			inFlightTotal--
+		}
+		close(workCh)
+		wg.Wait()
+	}
+
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	timerArmed := false
+
+	for {
+		if ctx.Err() != nil {
+			cancel()
+			shutdown()
+			return report, ctx.Err()
+		}
+
+		if len(waiting) > 0 {
+			now := time.Now()
+			n := 0
+			for _, m := range waiting {
+				if !now.Before(m.readyAt) {
+					if m.consecutiveFailures > 0 {
+						m.state = stateReadyRetry
+						retryReady.push(m)
+					} else {
+						m.state = stateReadyHealthy
+						healthyReady.push(m)
+					}
+				} else {
+					waiting[n] = m
+					n++
+				}
+			}
+			clear(waiting[n:])
+			waiting = waiting[:n]
+		}
+
+		for inFlightTotal < maxGlobalInFlight && (healthyReady.len() > 0 || retryReady.len() > 0) {
+			var m *merchantState
+			if healthyReady.len() > 0 && retryReady.len() > 0 {
+				if inFlightRetry == 0 && healthyStreak >= healthyBurstLimit {
+					healthyStreak = 0
+					m = retryReady.pop()
+				} else {
+					healthyStreak++
+					m = healthyReady.pop()
+				}
+			} else if healthyReady.len() > 0 {
+				healthyStreak++
+				m = healthyReady.pop()
+			} else {
+				healthyStreak = 0
+				m = retryReady.pop()
+			}
+
+			if !m.readyAt.IsZero() && time.Now().Before(m.readyAt) {
+				m.state = stateWaiting
+				waiting = append(waiting, m)
+				continue
+			}
+
+			wasRetry := m.consecutiveFailures > 0
+			m.state = stateInFlight
+			inFlightTotal++
+			if wasRetry {
+				inFlightRetry++
+			}
+			if inFlightTotal > spawnedWorkers && spawnedWorkers < maxGlobalInFlight {
+				startWorker()
+			}
+			workCh <- workItem{
+				merchant: m,
+				job:      m.front(),
+				wasRetry: wasRetry,
+			}
+		}
+
+		if inputClosed && pendingJobs == 0 && inFlightTotal == 0 {
+			shutdown()
+			return report, nil
+		}
+
+		var timerC <-chan time.Time
+		if len(waiting) > 0 {
+			earliest := waiting[0].readyAt
+			for _, m := range waiting[1:] {
+				if m.readyAt.Before(earliest) {
+					earliest = m.readyAt
+				}
+			}
+			waitDur := time.Until(earliest)
+			if waitDur <= 0 {
+				continue
+			}
+			timer.Reset(waitDur)
+			timerArmed = true
+			timerC = timer.C
+		} else if timerArmed {
+			timer.Stop()
+			timerArmed = false
+		}
+
+		select {
+		case <-ctx.Done():
+			cancel()
+			shutdown()
+			return report, ctx.Err()
+
+		case job, ok := <-inputCh:
+			if ctx.Err() != nil {
+				cancel()
+				shutdown()
+				return report, ctx.Err()
+			}
+			if !ok {
+				inputClosed = true
+				inputCh = nil
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			pendingJobs++
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{}
+				merchants[job.Merchant] = m
+			}
+			m.push(job)
+			if m.state == stateIdle {
+				m.state = stateReadyHealthy
+				healthyReady.push(m)
+			}
+
+		case outcome := <-resultsCh:
+			inFlightTotal--
+			if outcome.wasRetry {
+				inFlightRetry--
+			}
+			if ctx.Err() != nil || outcome.cancelled {
+				cancel()
+				shutdown()
+				return report, ctx.Err()
+			}
+			m := outcome.merchant
+			switch outcome.result.Status {
+			case 200, 204:
+				report.Delivered++
+				pendingJobs--
+				m.pop()
+				m.consecutiveFailures = 0
+				m.readyAt = time.Time{}
+				if m.pending() > 0 {
+					m.state = stateReadyHealthy
+					healthyReady.push(m)
+				} else {
+					m.state = stateIdle
+				}
+			case 422:
+				report.Rejected++
+				pendingJobs--
+				m.pop()
+				m.consecutiveFailures = 0
+				m.readyAt = time.Time{}
+				if m.pending() > 0 {
+					m.state = stateReadyHealthy
+					healthyReady.push(m)
+				} else {
+					m.state = stateIdle
+				}
+			default:
+				m.consecutiveFailures++
+				delay := retryDelay(m.consecutiveFailures, outcome.result.RetryAfter)
+				m.readyAt = outcome.endTime.Add(delay)
+				m.state = stateWaiting
+				waiting = append(waiting, m)
+			}
+
+		case <-timerC:
+			timerArmed = false
+		}
+	}
+}

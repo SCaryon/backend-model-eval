@@ -1,0 +1,215 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func requestWorks(h http.Handler, viewer, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func expectError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	rec := requestWorks(h, viewer, query)
+	var body map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body) != 1 || body["error"] != want {
+		t.Fatalf("%s: want 400 %s, got %d %s", query, want, rec.Code, rec.Body)
+	}
+}
+
+func facetPage(t *testing.T, h http.Handler, viewer, query string, want map[string]int) works.Page {
+	t.Helper()
+	rec := requestWorks(h, viewer, query+"&facets=1")
+	var page works.Page
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" ||
+		json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil || !maps.Equal(page.Facets, want) {
+		t.Fatalf("%s: want facets %v, got %d %s", query, want, rec.Code, rec.Body)
+	}
+	return page
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	expectError(t, h, "", "limit=0&kind=&facets=2&after=!", "bad_creator")
+	expectError(t, h, "", "creator=a&limit=0&kind=&facets=2&after=!", "bad_limit")
+	for _, value := range []string{"", " ", "Photo", "album", "movie", "unknown", ",mix", "video,", "photo,,mix", "story, \t,other"} {
+		expectError(t, h, "", "creator=a&kind=photo&kind="+url.QueryEscape(value)+"&facets=2&after=!", "bad_kind")
+	}
+	for _, value := range []string{"", "01", "true", "2", "+1", "0&facets=0", "1&facets=0"} {
+		expectError(t, h, "", "creator=a&kind=other&facets="+value+"&after=!", "bad_facets")
+	}
+	expectError(t, h, "", "creator=a&kind=photo&facets=1&after=!", "bad_cursor")
+}
+
+func TestDisplayKindsAndCache(t *testing.T) {
+	db := archive.New()
+	for i, w := range []archive.Work{
+		{Kind: " IMAGE "},
+		{Kind: "photo", Source: "import", ImportType: 20},
+		{},
+		{AlbumSize: 2, FootageMS: 1},
+		{Kind: "photo", Source: "import", ImportType: 99},
+		{Kind: "unrecognized", AlbumSize: 3},
+	} {
+		w.Creator, w.ID = "a", fmt.Sprint(i)
+		w.State, w.Scope = "published", "all"
+		db.Put(w)
+	}
+	db.Put(archive.Work{Creator: "b", ID: "0", State: "published", Scope: "all", Kind: "story"})
+	h := works.New(db)
+	counts := map[string]int{"photo": 1, "video": 1, "story": 1, "mix": 1, "other": 2}
+	for kind, ids := range map[string][]string{
+		"photo": {"0"}, "video": {"1"}, "story": {"2"}, "mix": {"3"}, "other": {"4", "5"},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			q := "creator=a&kind=" + kind
+			p := facetPage(t, h, "", q, counts)
+			if len(p.Items) != len(ids) || p.Next != "" {
+				t.Fatal(p)
+			}
+			for i, card := range p.Items {
+				if card.Kind != kind || card.ID != ids[i] {
+					t.Fatal(card)
+				}
+			}
+			plain := oldRequest(t, h, "", q+"&facets=0", 200)
+			if len(plain.Items) != len(p.Items) || plain.Items[0].ID != p.Items[0].ID {
+				t.Fatal(plain)
+			}
+		})
+	}
+}
+
+func TestExplicitAllKindsAndLegacyCursor(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"p", "q"} {
+		db.Put(archive.Work{Creator: "cat", ID: id, Created: 22, State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	const plain = "creator=cat&limit=1"
+	const all = plain + "&kind=other,photo,mix,video,story"
+	counts := map[string]int{"photo": 0, "video": 0, "story": 2, "mix": 0, "other": 0}
+	legacy := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"cat","u":"","r":2,"k":{"Created":22,"ID":"p"}}`))
+	if p := facetPage(t, h, "", plain, counts); p.Next != legacy {
+		t.Fatalf("changed v1 cursor: %s", p.Next)
+	}
+	if p := facetPage(t, h, "", plain+"&after="+legacy, counts); len(p.Items) != 1 || p.Items[0].ID != "q" || p.Next != "" {
+		t.Fatal(p)
+	}
+	filtered := facetPage(t, h, "", all, counts)
+	if filtered.Next == "" {
+		t.Fatal(filtered)
+	}
+	expectError(t, h, "", all+"&after="+legacy, "bad_cursor")
+	expectError(t, h, "", plain+"&after="+url.QueryEscape(filtered.Next), "bad_cursor")
+}
+
+func TestSparseFilteredPages(t *testing.T) {
+	db := archive.New()
+	for i := 0; i < 50; i++ {
+		w := archive.Work{Creator: "a", ID: fmt.Sprintf("作/%02d", i), State: "published", Scope: "all", Kind: "text"}
+		switch i {
+		case 7, 37:
+			w.Kind = "album"
+		case 26, 38:
+			w.Kind = "movie"
+		case 49:
+			w.Kind, w.Scope = "video", "self"
+		}
+		db.Put(w)
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 2, "story": 45, "mix": 0, "other": 0}
+	first := facetPage(t, h, "u", "creator=a&limit=1&kind="+url.QueryEscape("\u3000video , photo ")+"&kind=video", counts)
+	if len(first.Items) != 1 || first.Items[0].ID != "作/07" || first.Next == "" {
+		t.Fatal(first)
+	}
+	after := "&after=" + url.QueryEscape(first.Next)
+	for _, q := range []string{"creator=a", "creator=a&kind=photo", "creator=b&kind=photo,video"} {
+		expectError(t, h, "u", q+after, "bad_cursor")
+	}
+	q := "creator=a&kind=photo&kind=video&limit=2"
+	expectError(t, h, "other", q+after, "bad_cursor")
+	for _, service := range []http.Handler{works.New(db), h, h} {
+		page := oldRequest(t, service, "u", q+after, 200)
+		if len(page.Items) != 2 || page.Items[0].ID != "作/26" || page.Items[1].ID != "作/37" || page.Next == "" {
+			t.Fatal(page)
+		}
+		last := facetPage(t, service, "u", "creator=a&kind=photo,video&limit=1&after="+url.QueryEscape(page.Next), counts)
+		if len(last.Items) != 1 || last.Items[0].ID != "作/38" || last.Next != "" {
+			t.Fatal(last)
+		}
+	}
+	empty := facetPage(t, h, "u", "creator=a&kind=mix", counts)
+	if len(empty.Items) != 0 || empty.Next != "" {
+		t.Fatal(empty)
+	}
+}
+
+func TestFacetsFollowSnapshotAndRevocations(t *testing.T) {
+	db := archive.New()
+	h := works.New(db)
+	const query = "creator=a&kind=photo&limit=1"
+	zero := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0}
+	if p := facetPage(t, h, "", query, zero); len(p.Items) != 0 || p.Next != "" {
+		t.Fatal(p)
+	}
+
+	put := func(id string, created int64, kind, title, state, scope string, deleted bool) {
+		db.Put(archive.Work{Creator: "a", ID: id, Created: created, Kind: kind, Title: title,
+			State: state, Scope: scope, Deleted: deleted})
+	}
+	put("first", 6, "photo", "", "published", "all", false)
+	put("withdrawn", 5, "photo", "", "published", "all", false)
+	put("removed", 4, "photo", "", "published", "all", false)
+	put("edited", 3, "photo", "old", "published", "all", false)
+	put("hidden", 2, "photo", "", "published", "self", false)
+	put("video", 1, "movie", "", "published", "all", false)
+	counts := map[string]int{"photo": 4, "video": 1, "story": 0, "mix": 0, "other": 0}
+	first := facetPage(t, h, "", query, counts)
+	if len(first.Items) != 1 || first.Items[0].ID != "first" || first.Next == "" {
+		t.Fatal(first)
+	}
+	tail := query + "&after=" + url.QueryEscape(first.Next)
+	if p := facetPage(t, h, "", tail, counts); len(p.Items) != 1 || p.Items[0].ID != "withdrawn" {
+		t.Fatal(p)
+	}
+
+	put("first", 6, "photo", "", "published", "self", false)
+	put("withdrawn", 5, "photo", "", "draft", "all", false)
+	put("removed", 4, "photo", "", "published", "all", true)
+	put("edited", 3, "video", "new", "published", "all", false)
+	put("hidden", 2, "photo", "", "published", "all", false)
+	put("inserted", 0, "photo", "", "published", "all", false)
+
+	counts["photo"] = 1
+	old := facetPage(t, h, "", tail, counts)
+	if len(old.Items) != 1 || old.Items[0].ID != "edited" || old.Items[0].Kind != "photo" || old.Items[0].Title != "old" || old.Next != "" {
+		t.Fatal(old)
+	}
+	counts["photo"], counts["video"] = 2, 2
+	fresh := facetPage(t, h, "", "creator=a&kind=video", counts)
+	if len(fresh.Items) != 2 || fresh.Items[0].ID != "edited" || fresh.Items[0].Title != "new" || fresh.Items[0].Kind != "video" {
+		t.Fatal(fresh)
+	}
+	counts["photo"] = 4
+	owner := facetPage(t, h, "a", query, counts)
+	if len(owner.Items) != 1 || owner.Items[0].ID != "first" {
+		t.Fatal(owner)
+	}
+}

@@ -1,0 +1,93 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	var mu sync.Mutex
+	var workers sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	queues := make(map[string]chan Job)
+	seen := make(map[[2]string]bool)
+
+	consume := func(queue <-chan Job) {
+		defer workers.Done()
+		for job := range queue {
+			delay := 40 * time.Millisecond
+			for ctx.Err() == nil {
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() != nil {
+					<-slots
+					return
+				}
+				result := post(ctx, job)
+				<-slots
+				if ctx.Err() != nil {
+					return
+				}
+				switch result.Status {
+				case 200, 204, 422:
+					mu.Lock()
+					if result.Status == 422 {
+						report.Rejected++
+					} else {
+						report.Delivered++
+					}
+					mu.Unlock()
+				default:
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(max(delay, result.RetryAfter)):
+					}
+					delay = min(2*delay, 320*time.Millisecond)
+					continue
+				}
+				break
+			}
+		}
+	}
+
+reading:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break reading
+		case job, ok := <-input:
+			if !ok {
+				break reading
+			}
+			key := [2]string{job.Merchant, job.ID}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			queue := queues[job.Merchant]
+			if queue == nil {
+				// A full supported batch can arrive while this merchant is retrying.
+				queue = make(chan Job, 200)
+				queues[job.Merchant] = queue
+				workers.Add(1)
+				go consume(queue)
+			}
+			select {
+			case queue <- job:
+			case <-ctx.Done():
+				break reading
+			}
+		}
+	}
+	for _, queue := range queues {
+		close(queue)
+	}
+	workers.Wait()
+	return report, ctx.Err()
+}

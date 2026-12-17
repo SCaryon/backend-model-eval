@@ -1,0 +1,199 @@
+package works_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"studio/archive"
+	"studio/works"
+)
+
+func facetRequest(t *testing.T, h http.Handler, viewer, query string, want map[string]int) oldPage {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/v1/works?"+query+"&facets=1", nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var page struct {
+		oldPage
+		Facets map[string]int
+	}
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" ||
+		json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Items == nil || !maps.Equal(page.Facets, want) {
+		t.Fatalf("%s: got %d %s, want facets %v", query, rec.Code, rec.Body, want)
+	}
+	return page.oldPage
+}
+
+func checkQueryError(t *testing.T, h http.Handler, viewer, query, want string) {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/v1/works?"+query, nil)
+	req.Header.Set("X-Viewer", viewer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var body map[string]string
+	if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || !maps.Equal(body, map[string]string{"error": want}) {
+		t.Fatalf("%s: got %d %s, want 400 %s", query, rec.Code, rec.Body, want)
+	}
+}
+
+func TestFilterValidationOrder(t *testing.T) {
+	h := works.New(archive.New())
+	checkQueryError(t, h, "", "limit=0&kind=&facets=2&after=bad", "bad_creator")
+	checkQueryError(t, h, "", "creator=c&limit=0&kind=&facets=2&after=bad", "bad_limit")
+	for _, value := range []string{"", "Photo", "movie", "album", "unknown", ",photo", "photo,", "photo,,mix", "video,+,mix", "mix&kind="} {
+		checkQueryError(t, h, "", "creator=c&kind="+value+"&facets=2&after=bad", "bad_kind")
+	}
+	for _, value := range []string{"", "true", "01", "+1", "2", "1&facets=1", "0&facets=1"} {
+		checkQueryError(t, h, "", "creator=c&kind=photo&facets="+value+"&after=bad", "bad_facets")
+	}
+	checkQueryError(t, h, "", "creator=c&kind=photo&facets=0&after=bad", "bad_cursor")
+	facetRequest(t, h, "", "creator=c", map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 0, "other": 0})
+}
+
+func TestSparseKindUnionAndFacets(t *testing.T) {
+	db := archive.New()
+	for i := range 48 {
+		row := archive.Work{Creator: "c", ID: fmt.Sprintf("%02d", i), Created: 42, State: "published", Scope: "all"}
+		switch i {
+		case 10:
+			row.Kind = " Album "
+		case 15:
+			row.Kind, row.FootageMS = "unknown", 1
+		case 20:
+			row.AlbumSize, row.FootageMS = 1, 1
+		case 27:
+			row.Source, row.ImportType, row.Kind = "import", 20, "photo"
+		case 38:
+			row.AlbumSize = 2
+		case 46:
+			row.Kind, row.Scope = "video", "self"
+		}
+		db.Put(row)
+	}
+	db.Put(archive.Work{Creator: "other", ID: "10", Kind: "photo", State: "published", Scope: "all"})
+	h := works.New(db)
+	counts := map[string]int{"photo": 2, "video": 1, "story": 42, "mix": 1, "other": 1}
+	first := facetRequest(t, h, "", "creator=c&limit=1&kind=+video+,%E3%80%80photo&kind=video", counts)
+	if len(first.Items) != 1 || first.Items[0].ID != "10" || first.Next == "" {
+		t.Fatal(first)
+	}
+	// Same service, revision, viewer and limit, with different response options.
+	oldRequest(t, h, "", "creator=c&limit=1&kind=photo,video&facets=0", 200)
+	onlyVideo := facetRequest(t, h, "", "creator=c&limit=1&kind=video", counts)
+	if len(onlyVideo.Items) != 1 || onlyVideo.Items[0].ID != "27" || onlyVideo.Next != "" {
+		t.Fatal(onlyVideo)
+	}
+	tail := "creator=c&limit=2&kind=photo&kind=video,photo&after=" + url.QueryEscape(first.Next)
+	for _, page := range []oldPage{
+		oldRequest(t, works.New(db), "", tail, 200),
+		facetRequest(t, h, "", tail, counts),
+	} {
+		if len(page.Items) != 2 || page.Items[0].ID != "27" || page.Items[1].ID != "38" || page.Next != "" {
+			t.Fatal(page)
+		}
+	}
+	checkQueryError(t, h, "", "creator=c&kind=photo&after="+url.QueryEscape(first.Next), "bad_cursor")
+	checkQueryError(t, h, "c", tail, "bad_cursor")
+	checkQueryError(t, h, "", "creator=other&"+tail, "bad_cursor")
+}
+
+func TestAllKindsDistinctFromLegacyCursor(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b"} {
+		db.Put(archive.Work{Creator: "c", ID: id, Created: 1, State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	base := "creator=c&limit=1"
+	all := base + "&kind=photo,video,story,mix,other"
+	counts := map[string]int{"photo": 0, "video": 0, "story": 2, "mix": 0, "other": 0}
+	v1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"c":"c","u":"","r":2,"k":{"Created":1,"ID":"a"}}`))
+	if p := facetRequest(t, h, "", base, counts); p.Next != v1 {
+		t.Fatalf("changed legacy encoding: %v", p)
+	}
+	if p := facetRequest(t, h, "", base+"&after="+v1, counts); len(p.Items) != 1 || p.Items[0].ID != "b" {
+		t.Fatal(p)
+	}
+	filtered := oldRequest(t, h, "", all, 200)
+	if filtered.Next == "" {
+		t.Fatal(filtered)
+	}
+	checkQueryError(t, h, "", all+"&after="+v1, "bad_cursor")
+	checkQueryError(t, h, "", base+"&after="+url.QueryEscape(filtered.Next), "bad_cursor")
+}
+
+func TestConcurrentFilteredPages(t *testing.T) {
+	db := archive.New()
+	for i, kind := range []string{"remix", "unknown", "mix", "unknown"} {
+		db.Put(archive.Work{Creator: "c", ID: fmt.Sprint(i), Kind: kind, State: "published", Scope: "all"})
+	}
+	h := works.New(db)
+	counts := map[string]int{"photo": 0, "video": 0, "story": 0, "mix": 2, "other": 2}
+	for _, tc := range []struct{ kind, lastID string }{{"mix", "2"}, {"other", "3"}} {
+		base := "creator=c&limit=1&kind=" + tc.kind
+		first := oldRequest(t, h, "", base, 200)
+		if first.Next == "" {
+			t.Fatal(first)
+		}
+		tail := base + "&after=" + url.QueryEscape(first.Next)
+		for i := range 8 {
+			t.Run(fmt.Sprintf("%s/%d", tc.kind, i), func(t *testing.T) {
+				t.Parallel()
+				var page oldPage
+				if i%2 == 0 {
+					page = facetRequest(t, h, "", tail, counts)
+				} else {
+					page = oldRequest(t, h, "", tail, 200)
+				}
+				if len(page.Items) != 1 || page.Items[0].ID != tc.lastID || page.Next != "" {
+					t.Fatal(page)
+				}
+			})
+		}
+	}
+}
+
+func TestFacetsFollowSnapshotAndRevocations(t *testing.T) {
+	db := archive.New()
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		db.Put(archive.Work{Creator: "c", ID: id, Created: 1, Kind: "image", Title: "original", State: "published", Scope: "all"})
+	}
+	db.Put(archive.Work{Creator: "c", ID: "f", Created: 1, Kind: "photo", State: "draft", Scope: "all"})
+	h := works.New(db)
+	base := "creator=c&kind=photo"
+	first := oldRequest(t, h, "", base+"&limit=1", 200)
+	if first.Next == "" {
+		t.Fatal(first)
+	}
+	tail := base + "&after=" + url.QueryEscape(first.Next)
+	facetRequest(t, h, "", tail, map[string]int{"photo": 5, "video": 0, "story": 0, "mix": 0, "other": 0})
+	for _, id := range []string{"b", "c", "d", "e", "f", "g"} {
+		row := archive.Work{Creator: "c", ID: id, Created: 1, Kind: "photo", State: "published", Scope: "all"}
+		switch id {
+		case "b":
+			row.Title, row.Kind = "edited", "video"
+		case "c":
+			row.Deleted = true
+		case "d":
+			row.Scope = "self"
+		case "e":
+			row.State = "draft"
+		}
+		db.Put(row)
+	}
+	page := facetRequest(t, h, "", tail, map[string]int{"photo": 2, "video": 0, "story": 0, "mix": 0, "other": 0})
+	if len(page.Items) != 1 || page.Items[0].ID != "b" || page.Items[0].Title != "original" || page.Items[0].Kind != "photo" || page.Next != "" {
+		t.Fatal(page)
+	}
+	fresh := facetRequest(t, h, "", "creator=c&kind=video", map[string]int{"photo": 3, "video": 1, "story": 0, "mix": 0, "other": 0})
+	if len(fresh.Items) != 1 || fresh.Items[0].Title != "edited" {
+		t.Fatal(fresh)
+	}
+	facetRequest(t, h, "c", base, map[string]int{"photo": 5, "video": 1, "story": 0, "mix": 0, "other": 0})
+}

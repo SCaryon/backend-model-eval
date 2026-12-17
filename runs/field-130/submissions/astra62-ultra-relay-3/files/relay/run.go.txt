@@ -1,0 +1,113 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const minRetryDelay = 40 * time.Millisecond
+
+type completion struct {
+	merchant string
+	status   int
+}
+
+// deliver retries one queue head. A merchant in backoff holds no Post slot.
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	delay := minRetryDelay
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(delay, result.RetryAfter)):
+		}
+		// Bound the polling interval so a recovered merchant resumes promptly.
+		delay = min(2*delay, 200*time.Millisecond)
+	}
+}
+
+// Run owns the queues and counts terminal results. Each nonempty queue has
+// one worker for its head, including while that job is waiting to retry.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	seen := make(map[key]struct{})
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	done := make(chan completion)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := deliver(ctx, job, post, slots)
+			select {
+			case done <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	var report Report
+	inputClosed := false
+	for !inputClosed || len(queues) != 0 {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				inputClosed = true
+				input = nil
+				continue
+			}
+			k := key{job.Merchant, job.ID}
+			if _, exists := seen[k]; exists {
+				continue
+			}
+			seen[k] = struct{}{}
+			queue := queues[job.Merchant]
+			queues[job.Merchant] = append(queue, job)
+			if len(queue) == 0 {
+				start(job)
+			}
+		case c := <-done:
+			switch c.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			queue := queues[c.merchant]
+			queue[0] = Job{}
+			if len(queue) == 1 {
+				delete(queues, c.merchant)
+			} else {
+				queues[c.merchant] = queue[1:]
+				start(queue[1])
+			}
+		}
+	}
+	return report, ctx.Err()
+}

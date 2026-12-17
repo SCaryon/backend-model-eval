@@ -1,0 +1,125 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxConcurrentPosts = 4
+	minBackoff         = 40 * time.Millisecond
+	maxBackoff         = 160 * time.Millisecond
+)
+
+// Run delivers unique notifications in order per merchant and drains them on input close.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	merchants := make(map[string]*merchantQueue)
+	slots := make(chan struct{}, maxConcurrentPosts)
+	var workers sync.WaitGroup
+
+receive:
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break receive
+		case job, ok := <-input:
+			if !ok {
+				break receive
+			}
+			q := merchants[job.Merchant]
+			if q == nil {
+				q = &merchantQueue{seen: make(map[string]bool)}
+				merchants[job.Merchant] = q
+			}
+			if !q.enqueue(job) {
+				continue
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				q.drain(ctx, job, post, slots)
+			}()
+		}
+	}
+	workers.Wait()
+	var report Report
+	for _, q := range merchants {
+		report.Delivered += q.report.Delivered
+		report.Rejected += q.report.Rejected
+	}
+	return report, ctx.Err()
+}
+
+type merchantQueue struct {
+	mu     sync.Mutex
+	seen   map[string]bool
+	jobs   []Job
+	report Report
+}
+
+// The head stays queued during Post and backoff. Only an empty-to-nonempty
+// transition starts a worker, so enqueuing never has to wait for a Post.
+func (q *merchantQueue) enqueue(job Job) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.seen[job.ID] {
+		return false
+	}
+	q.seen[job.ID] = true
+	q.jobs = append(q.jobs, job)
+	return len(q.jobs) == 1
+}
+
+func (q *merchantQueue) drain(ctx context.Context, job Job, post Post, slots chan struct{}) {
+	for {
+		status := postUntilTerminal(ctx, job, post, slots)
+		if status == 0 {
+			return
+		}
+
+		q.mu.Lock()
+		if status == 422 {
+			q.report.Rejected++
+		} else {
+			q.report.Delivered++
+		}
+		if len(q.jobs) == 1 {
+			q.jobs = nil
+			q.mu.Unlock()
+			return
+		}
+		q.jobs[0] = Job{}
+		q.jobs = q.jobs[1:]
+		job = q.jobs[0]
+		q.mu.Unlock()
+	}
+}
+
+func postUntilTerminal(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	backoff := minBackoff
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(backoff, result.RetryAfter)):
+		}
+		backoff = min(2*backoff, maxBackoff)
+	}
+}

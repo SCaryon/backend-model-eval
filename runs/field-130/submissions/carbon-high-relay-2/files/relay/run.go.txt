@@ -1,0 +1,323 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	maxGlobalInFlight = 4
+	minRetryDelay     = 40 * time.Millisecond
+	maxHealthyStreak  = 12
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+type merchantState struct {
+	queue    []Job
+	inFlight bool
+	waiting  bool
+	ready    bool
+	failures int
+	retryAt  time.Time
+}
+
+type workReq struct {
+	merchant *merchantState
+	job      Job
+	retryAt  time.Time
+}
+
+type workRes struct {
+	merchant   *merchantState
+	result     Result
+	returnedAt time.Time
+}
+
+func backoffDuration(failures int) time.Duration {
+	switch failures {
+	case 1:
+		return minRetryDelay
+	case 2:
+		return 90 * time.Millisecond
+	case 3:
+		return 170 * time.Millisecond
+	default:
+		return 210 * time.Millisecond
+	}
+}
+
+// Run consumes notifications from input and delivers them via post with
+// per-merchant ordering, failure isolation, and bounded concurrency.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+
+	var (
+		report         Report
+		seen           = make(map[jobKey]struct{})
+		merchants      = make(map[string]*merchantState)
+		healthyQueue   []*merchantState
+		retryQueue     []*merchantState
+		waiting        []*merchantState
+		healthyStreak  int
+		inFlight       int
+		workersSpawned int
+		pendingJobs    int
+		inputClosed    bool
+		inCh           = input
+
+		workCh = make(chan workReq, maxGlobalInFlight)
+		doneCh = make(chan workRes, maxGlobalInFlight)
+		wg     sync.WaitGroup
+
+		timer         *time.Timer
+		timerCh       <-chan time.Time
+		timerDeadline time.Time
+	)
+
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		close(workCh)
+		wg.Wait()
+	}()
+
+	worker := func() {
+		defer wg.Done()
+	workerLoop:
+		for req := range workCh {
+			if !req.retryAt.IsZero() {
+				for rem := time.Until(req.retryAt); rem > 0; rem = time.Until(req.retryAt) {
+					t := time.NewTimer(rem)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						doneCh <- workRes{merchant: req.merchant, returnedAt: time.Now()}
+						continue workerLoop
+					case <-t.C:
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				doneCh <- workRes{merchant: req.merchant, returnedAt: time.Now()}
+				continue
+			}
+			res := post(ctx, req.job)
+			doneCh <- workRes{
+				merchant:   req.merchant,
+				result:     res,
+				returnedAt: time.Now(),
+			}
+		}
+	}
+
+	enqueueReady := func(m *merchantState) {
+		m.ready = true
+		if m.failures == 0 {
+			healthyQueue = append(healthyQueue, m)
+		} else {
+			retryQueue = append(retryQueue, m)
+		}
+	}
+
+	popHealthy := func() *merchantState {
+		m := healthyQueue[0]
+		copy(healthyQueue, healthyQueue[1:])
+		healthyQueue[len(healthyQueue)-1] = nil
+		healthyQueue = healthyQueue[:len(healthyQueue)-1]
+		m.ready = false
+		return m
+	}
+
+	popRetry := func() *merchantState {
+		bestIdx := 0
+		bestFailures := retryQueue[0].failures
+		for i := 1; i < len(retryQueue); i++ {
+			if retryQueue[i].failures < bestFailures {
+				bestFailures = retryQueue[i].failures
+				bestIdx = i
+			}
+		}
+		m := retryQueue[bestIdx]
+		copy(retryQueue[bestIdx:], retryQueue[bestIdx+1:])
+		retryQueue[len(retryQueue)-1] = nil
+		retryQueue = retryQueue[:len(retryQueue)-1]
+		m.ready = false
+		return m
+	}
+
+	popNextReady := func() *merchantState {
+		if len(healthyQueue) > 0 {
+			if len(retryQueue) == 0 {
+				healthyStreak = 0
+				return popHealthy()
+			}
+			if healthyStreak < maxHealthyStreak {
+				healthyStreak++
+				return popHealthy()
+			}
+		}
+		if len(retryQueue) > 0 {
+			healthyStreak = 0
+			return popRetry()
+		}
+		return nil
+	}
+
+	popHeadJob := func(m *merchantState) {
+		m.queue[0] = Job{}
+		if len(m.queue) == 1 {
+			m.queue = m.queue[:0]
+		} else {
+			m.queue = m.queue[1:]
+		}
+		pendingJobs--
+		m.failures = 0
+		m.retryAt = time.Time{}
+		if len(m.queue) > 0 {
+			enqueueReady(m)
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
+
+		if len(waiting) > 0 {
+			now := time.Now()
+			n := 0
+			for _, m := range waiting {
+				if !now.Before(m.retryAt) {
+					m.waiting = false
+					enqueueReady(m)
+				} else {
+					waiting[n] = m
+					n++
+				}
+			}
+			for i := n; i < len(waiting); i++ {
+				waiting[i] = nil
+			}
+			waiting = waiting[:n]
+		}
+
+		for inFlight < maxGlobalInFlight {
+			m := popNextReady()
+			if m == nil {
+				break
+			}
+			m.inFlight = true
+			inFlight++
+			if workersSpawned < inFlight {
+				workersSpawned++
+				wg.Add(1)
+				go worker()
+			}
+			workCh <- workReq{
+				merchant: m,
+				job:      m.queue[0],
+				retryAt:  m.retryAt,
+			}
+		}
+
+		if inputClosed && pendingJobs == 0 {
+			return report, nil
+		}
+
+		if len(waiting) == 0 {
+			if timer != nil && timerCh != nil {
+				timer.Stop()
+			}
+			timerCh = nil
+			timerDeadline = time.Time{}
+		} else {
+			earliest := waiting[0].retryAt
+			for i := 1; i < len(waiting); i++ {
+				if waiting[i].retryAt.Before(earliest) {
+					earliest = waiting[i].retryAt
+				}
+			}
+			d := time.Until(earliest)
+			if d <= 0 {
+				continue
+			}
+			if timer == nil {
+				timer = time.NewTimer(d)
+				timerCh = timer.C
+				timerDeadline = earliest
+			} else if timerCh == nil || !earliest.Equal(timerDeadline) {
+				timer.Reset(d)
+				timerCh = timer.C
+				timerDeadline = earliest
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return Report{}, ctx.Err()
+
+		case res := <-doneCh:
+			if err := ctx.Err(); err != nil {
+				return Report{}, err
+			}
+			inFlight--
+			m := res.merchant
+			m.inFlight = false
+
+			switch res.result.Status {
+			case 200, 204:
+				report.Delivered++
+				popHeadJob(m)
+			case 422:
+				report.Rejected++
+				popHeadJob(m)
+			default:
+				if err := ctx.Err(); err != nil {
+					return Report{}, err
+				}
+				m.failures++
+				delay := max(backoffDuration(m.failures), res.result.RetryAfter)
+				m.retryAt = res.returnedAt.Add(delay)
+				m.waiting = true
+				waiting = append(waiting, m)
+			}
+
+		case <-timerCh:
+			timerCh = nil
+			timerDeadline = time.Time{}
+
+		case job, ok := <-inCh:
+			if err := ctx.Err(); err != nil {
+				return Report{}, err
+			}
+			if !ok {
+				inputClosed = true
+				inCh = nil
+				continue
+			}
+			key := jobKey{merchant: job.Merchant, id: job.ID}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			m := merchants[job.Merchant]
+			if m == nil {
+				m = &merchantState{}
+				merchants[job.Merchant] = m
+			}
+			m.queue = append(m.queue, job)
+			pendingJobs++
+			if !m.inFlight && !m.waiting && !m.ready {
+				enqueueReady(m)
+			}
+		}
+	}
+}

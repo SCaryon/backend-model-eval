@@ -1,0 +1,112 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Run delivers each merchant's notifications in order until the input drains
+// or the caller cancels the context.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	type key struct{ merchant, id string }
+	type completion struct {
+		merchant string
+		status   int
+	}
+
+	var report Report
+	seen := make(map[key]bool)
+	queues := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	completed := make(chan completion)
+
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := deliver(ctx, job, post, slots)
+			if status == 0 {
+				return // Cancelled before a terminal response.
+			}
+			select {
+			case completed <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	// Only this loop touches the queues. Each nonempty queue has one
+	// active head, which stays in place through all of its retries.
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				break
+			}
+			k := key{job.Merchant, job.ID}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			q := append(queues[job.Merchant], job)
+			queues[job.Merchant] = q
+			if len(q) == 1 {
+				start(job)
+			}
+		case result := <-completed:
+			switch result.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			q := queues[result.merchant][1:]
+			if len(q) == 0 {
+				delete(queues, result.merchant)
+			} else {
+				queues[result.merchant] = q
+				start(q[0])
+			}
+		}
+		if input == nil && len(queues) == 0 {
+			break
+		}
+	}
+	return report, ctx.Err()
+}
+
+// deliver holds a global slot only during Post. Repeated failures back off
+// exponentially, with a bounded interval so recovered merchants resume quickly.
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	delay := 40 * time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case slots <- struct{}{}:
+		}
+		// Cancellation and a free slot can become ready together.
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 200, 204, 422:
+			return result.Status
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(max(delay, result.RetryAfter)):
+		}
+		delay = min(2*delay, 320*time.Millisecond)
+	}
+}

@@ -1,0 +1,112 @@
+package relay
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type jobKey struct {
+	merchant string
+	id       string
+}
+
+// Run delivers each merchant's jobs in arrival order.
+func Run(ctx context.Context, input <-chan Job, post Post) (Report, error) {
+	var report Report
+	seen := make(map[jobKey]struct{})
+	// An entry exists while the merchant has a job in progress. Its slice
+	// holds only the later jobs, which the receiver can keep accepting.
+	pending := make(map[string][]Job)
+	slots := make(chan struct{}, 4)
+	type completion struct {
+		merchant string
+		status   int
+	}
+	done := make(chan completion)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+
+	start := func(job Job) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			status := deliver(ctx, job, post, slots)
+			select {
+			case done <- completion{job.Merchant, status}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	closed := false
+	for ctx.Err() == nil && (!closed || len(pending) > 0) {
+		select {
+		case <-ctx.Done():
+			return report, ctx.Err()
+		case job, ok := <-input:
+			if !ok {
+				input = nil
+				closed = true
+				continue
+			}
+			key := jobKey{job.Merchant, job.ID}
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			if queue, active := pending[job.Merchant]; active {
+				pending[job.Merchant] = append(queue, job)
+			} else {
+				pending[job.Merchant] = nil
+				start(job)
+			}
+		case result := <-done:
+			switch result.status {
+			case 200, 204:
+				report.Delivered++
+			case 422:
+				report.Rejected++
+			}
+			queue := pending[result.merchant]
+			if len(queue) == 0 {
+				delete(pending, result.merchant)
+			} else {
+				pending[result.merchant] = queue[1:]
+				start(queue[0])
+			}
+		}
+	}
+	return report, ctx.Err()
+}
+
+func deliver(ctx context.Context, job Job, post Post, slots chan struct{}) int {
+	delay := 40 * time.Millisecond
+	for ctx.Err() == nil {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return 0
+		}
+		if ctx.Err() != nil {
+			<-slots
+			return 0
+		}
+		result := post(ctx, job)
+		<-slots
+		switch result.Status {
+		case 429, 503:
+			select {
+			case <-ctx.Done():
+				return 0
+			case <-time.After(max(delay, result.RetryAfter)):
+			}
+			// Limit polling during outages while checking often enough
+			// to resume delivery promptly once the merchant recovers.
+			delay = min(2*delay, 160*time.Millisecond)
+		default:
+			return result.Status
+		}
+	}
+	return 0
+}
