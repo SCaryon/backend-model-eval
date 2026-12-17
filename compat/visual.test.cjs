@@ -1,0 +1,181 @@
+// Optional headless layout smoke test for the generated, local-only dashboard.
+const {chromium}=require(process.env.PLAYWRIGHT_PATH || 'playwright')
+const {pathToFileURL,fileURLToPath}=require('node:url')
+const path=require('node:path')
+const fs=require('node:fs')
+const assert=require('node:assert/strict')
+;(async()=>{
+ const folder=process.argv[2]||'.local/report-preview'
+ const data=JSON.parse(fs.readFileSync(path.join(folder,'summary.json')))
+ const rows=data.models.filter(m=>m.cases)
+ const ready=rows.filter(m=>m.cases.R03.status==='pass')
+ assert(ready.length>=2)
+ const b=await chromium.launch({headless:true,executablePath:process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',args:['--disable-background-networking']})
+  const err=[],external=[],localLinks=new Set()
+ try{
+  const p=await b.newPage({locale:'zh-CN',viewport:{width:1420,height:1050},offline:true})
+  p.on('pageerror',e=>err.push(e.message))
+  p.on('request',r=>{if(!r.url().startsWith('file:')&&!r.url().startsWith('data:'))external.push(r.url())})
+  p.setDefaultTimeout(5000)
+  const checkWidth=async()=>assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'unexpected document overflow at '+p.url())
+  const shot=async(name,fullPage=false)=>p.screenshot({path:'.local/matrix-'+name+'.png',fullPage})
+  const url=pathToFileURL(path.resolve(folder,'index.html')).href
+  await p.goto(url)
+  await checkWidth()
+  assert.equal(await p.locator('#matrix button').count(),rows.length)
+  assert.equal(await p.locator('#detail tbody tr').count(),19)
+  assert.equal(await p.locator('#families h3').count(),4)
+  const strict=rows.filter(r=>r.phase==='done'&&r.business.pass===28)
+  assert.equal(await p.locator('#qualifying tbody tr').count(),strict.filter(r=>r.probes?.count>=7).length)
+  await p.selectOption('#hits','0')
+  assert.equal(await p.locator('#qualifying tbody tr').count(),strict.length)
+  await p.selectOption('#gate','retry')
+  if(data.retries?.records.some(x=>x.id==='carbon-low'&&x.pending===2&&x.pass===2)){
+   assert.equal(await p.locator('#qualifying [data-model="carbon-low"]').count(),1)
+  }
+  await p.selectOption('#hits','8')
+  await p.selectOption('#seconds','2')
+  await p.selectOption('#blocked','1500')
+  await p.selectOption('#gate','strict')
+  assert.equal(await p.locator('#qualifying tbody tr').count(),
+   strict.filter(r=>r.probes?.count===8&&r.cases.R03.metrics.lastMS<=2000&&r.cases.R03.metrics.blocked<=1500).length)
+  await p.click('#resetFilters')
+  assert.equal(await p.inputValue('#hits'),'7')
+  await p.evaluate(()=>window.scrollTo(0,0))
+  await shot('overview')
+  await p.locator('button[data-mode=duration]').click()
+  assert((await p.locator('#matrix button b').first().textContent()).includes('秒')||rows[0].phase!=='done')
+  await p.locator('button[data-mode=probes]').click()
+  await p.locator('button[data-mode=recover]').click()
+  assert((await p.locator('#matrix button small').first().textContent()).includes('次'))
+  await p.locator('button[data-mode=calls]').click()
+  assert((await p.locator('#matrix button small').first().textContent()).includes('秒'))
+  await p.locator('button[data-mode=business]').click()
+  await p.selectOption('#focusEffort','low')
+  await p.selectOption('#sort','blocked')
+  await p.locator('#matrix [data-model="'+ready[0].id+'"]').click()
+  await p.waitForSelector('#compare:not([hidden])')
+  assert.equal(await p.locator('#caseRows details').count(),35)
+  await p.selectOption('#right',ready[1].id)
+  await p.locator('button[data-mode=different]').click()
+  await p.locator('button[data-mode=failed]').click()
+  await p.locator('button[data-mode=all]').click()
+  await p.locator('details[data-case=CX05] summary').click()
+  assert.equal(await p.locator('details[data-case=CX05] .proof:visible').count(),2)
+  await p.locator('#swap').click()
+  await p.waitForFunction(id=>document.getElementById('left').value===id,ready[1].id)
+  await shot('compare')
+  await p.locator('nav a[href^="#replay"]').click()
+  await p.waitForSelector('#replay:not([hidden])')
+  await checkWidth()
+  assert.equal(await p.locator('#boards .order').count(),240)
+  assert.equal(await p.locator('#arrivalPlot .stepCurve').count(),2)
+  await p.click('#oneSecond')
+  assert.equal(await p.locator('#time').textContent(),'1.000 s')
+  for(const [i,field] of ['left','right'].entries()){
+   const id=await p.inputValue('#'+field)
+   const record=ready.find(x=>x.id===id)
+   assert.equal(await p.locator('#count'+i).textContent(),record.recovery.firstSecond+' / 120')
+  }
+  await p.locator('#arrivalPlot').click({position:{x:35,y:20}})
+  assert.notEqual(await p.locator('#time').textContent(),'1.000 s')
+  await p.click('#start')
+  await p.click('#play')
+  await p.waitForFunction(()=>document.getElementById('time').textContent!=='0.000 s')
+  await p.click('#jump')
+  const counts=await p.locator('.count').allTextContents()
+  assert(counts.includes('120 / 120'))
+  await p.click('#order-1-119')
+  assert((await p.locator('#order').textContent()).includes('O-0120'))
+  await shot('replay')
+  await p.click('#deadline')
+  assert((await p.locator('.count').allTextContents()).every(c=>c==='120 / 120'))
+  await p.click('#start')
+  assert((await p.locator('.count').allTextContents()).every(c=>c==='0 / 120'))
+  await p.locator('nav a[href="#architecture"]').click()
+  await p.waitForSelector('#architecture figure svg:visible')
+  assert.equal(await p.locator('#isolation table:not(.isotable) tbody tr').count(),7)
+  assert.equal(await p.locator('#isolation .isotable tbody tr').count(),data.coverage.sections.length)
+  await shot('isolation')
+  await p.locator('nav a[href="#migration"]').click()
+  await p.waitForSelector('#drillDetails')
+  assert.equal(await p.locator('#drillDetails details').count(),40)
+  if(data.history)assert.equal(await p.locator('#historyCard tbody tr').count(),2)
+  if(data.swaps){
+   for(const [i,x] of data.swaps.perFamily.entries()){
+    await p.selectOption('#swapSelect',String(i))
+    assert.equal(await p.locator('#effortRows details').count(),data.swaps.records.filter(r=>r.model===x.model).length)
+    await p.locator('#effortRows summary').first().click()
+    assert.equal(await p.locator('#effortRows .opkeys:visible').count(),1)
+   }
+  }
+  if(data.retries?.records.find(x=>x.id==='carbon-low')){
+   await p.goto(url+'#compare/carbon-low/neon-low')
+   await p.waitForSelector('#retryProof:not([hidden])')
+   assert.equal(await p.locator('#retryProof tbody tr').count(),14)
+   await p.locator('button[data-mode=failed]').click()
+   assert.equal(await p.locator('#caseRows details').count(),2)
+   await p.locator('button[data-mode=all]').click()
+   await p.locator('#retryProof').screenshot({path:'.local/matrix-retry.png'})
+   if(data.shapes?.rows.find(x=>x.id==='carbon-low'))assert.equal(await p.locator('#shapes tbody tr').count(),13)
+  }
+  await p.setViewportSize({width:390,height:844})
+  for(const section of ['overview','compare','replay','migration','architecture']){
+   await p.locator('nav a[href^="#'+section+'"]').click()
+   await p.waitForSelector('#'+section+':not([hidden])')
+   await checkWidth()
+   await shot('phone-'+section)
+  }
+  await p.goto(url+'#compare/'+ready[0].id+'/'+ready[1].id)
+  await p.reload()
+  await p.waitForSelector('#compare:not([hidden])')
+  assert.equal(await p.inputValue('#left'),ready[0].id)
+  assert.equal(await p.inputValue('#right'),ready[1].id)
+  if(data.release){
+   for(const entry of rows){
+    for(const k of Object.keys(entry.cases)){
+     const dir=path.resolve(folder,'../../runs',entry.batch,entry.round,entry.id,k)
+     assert(['result.json','evidence.json','store.sqlite'].every(f=>fs.statSync(path.join(dir,f)).isFile()))
+    }
+   }
+   const verifyLinks=async()=>{
+    const found=await p.locator('a[href]').evaluateAll(elements=>elements.map(e=>e.href))
+    for(const target of found){
+     if(target.startsWith('https://mcnco542zgeh.feishu.cn/wiki/'))continue
+     assert(target.startsWith('file:'),'non-local link '+target)
+     const name=fileURLToPath(target)
+     if(localLinks.has(name))continue
+     assert(name.startsWith(path.resolve('.')+path.sep),'link outside report package '+name)
+     assert(fs.statSync(name).isFile(),'missing target '+name)
+     localLinks.add(name)
+    }
+   }
+   await p.setViewportSize({width:1440,height:990})
+   await p.goto(url+'#architecture')
+   await p.waitForSelector('#isolation table:visible')
+   await verifyLinks()
+   await p.goto(url+'#migration/effort')
+   await p.waitForSelector('#swapSelect')
+   for(const [i] of data.swaps.perFamily.entries()){
+    await p.selectOption('#swapSelect',String(i))
+    await verifyLinks()
+   }
+   for(const [i,entry] of rows.entries()){
+    await p.goto(url+'#compare/'+entry.id+'/'+rows[(i+1)%rows.length].id)
+    await p.waitForFunction(id=>!document.getElementById('compare').hidden&&document.getElementById('left').value===id,entry.id)
+    await verifyLinks()
+    assert.equal(await p.locator('#caseRows details').count(),35)
+    await p.goto(url+'#replay/'+entry.id+'/'+rows[(i+1)%rows.length].id)
+    await p.waitForFunction(id=>!document.getElementById('replay').hidden&&document.getElementById('left').value===id,entry.id)
+    await p.click('#deadline')
+    assert((await p.locator('.count').allTextContents()).every(v=>v==='120 / 120'))
+    await verifyLinks()
+   }
+   assert(localLinks.size>rows.length*35*3)
+   console.log('Verified',localLinks.size,'distinct local files through links in the rendered report.')
+  }
+  assert.deepEqual(err,[])
+  assert.deepEqual(external,[])
+  console.log('Desktop + phone, '+rows.length+' submissions, 35 paired rows, 240 replay controls, isolation table and deep links passed. No external requests.')
+ }finally{await b.close()}
+})().catch(e=>{console.error(e);process.exitCode=1})

@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testStore struct {
+	sync.Mutex
+	rows                  map[string]Order
+	losePut, offline      bool
+	debits, notifications map[string]bool
+	attempts              int
+}
+
+func (p *testStore) All(context.Context) ([]Order, error) {
+	p.Lock()
+	defer p.Unlock()
+	var rows []Order
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+func (p *testStore) Put(_ context.Context, o Order) error {
+	p.Lock()
+	defer p.Unlock()
+	p.rows[o.ID] = o
+	if p.losePut {
+		p.losePut = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *testStore) Debit(ctx context.Context, id, key string, cents int) error {
+	p.Lock()
+	if cents != p.rows[id].Cents {
+		p.Unlock()
+		return ErrUnavailable
+	}
+	p.debits[key] = true
+	p.attempts++
+	first := p.attempts == 1
+	p.Unlock()
+	if first {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+func (p *testStore) Notify(_ context.Context, id, key, merchant string) error {
+	p.Lock()
+	defer p.Unlock()
+	if p.offline || merchant != p.rows[id].Merchant {
+		return ErrUnavailable
+	}
+	p.notifications[key] = true
+	return nil
+}
+func TestOrderRecovery(t *testing.T) {
+	p := &testStore{rows: map[string]Order{}, losePut: true, offline: true, debits: map[string]bool{}, notifications: map[string]bool{}}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	call := func(path, key, body string, want int) Order {
+		r := httptest.NewRequest("POST", path, strings.NewReader(body))
+		r.Header.Set("X-Request-ID", "req")
+		r.Header.Set("Idempotency-Key", key)
+		r.Header.Set("X-User", "alice")
+		r.Header.Set("X-Merchant", "M02")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s got %d want %d", path, w.Code, want)
+		}
+		var o Order
+		if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil {
+			t.Error(err)
+		}
+		if want >= 400 && (!strings.Contains(w.Body.String(), `"request_id":"req"`) || strings.Contains(w.Body.String(), "private")) {
+			t.Error("unsafe error")
+		}
+		return o
+	}
+	const body = `{"merchant":"M02","quantity":2,"address":"private","cents":1}`
+	call("/orders", "a", strings.Replace(body, "2,", "9223372036854775808,", 1), 422)
+	call("/orders", "a", body, 503)
+	o := call("/orders", "a", body, 200)
+	if o.ID == "" || o.Cents != 60 {
+		t.Fatal("invalid recovered order")
+	}
+	call("/orders", "a", strings.Replace(body, "private", "other", 1), 409)
+	path := "/orders/" + o.ID
+	call(path+"/confirm", "", "{}", 409)
+	start := time.Now()
+	if call(path+"/pay", "p", "{}", 202).Paid || time.Since(start) >= 500*time.Millisecond {
+		t.Fatal("unknown debit result")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !call(path+"/pay", "new", "{}", 200).Paid {
+				t.Error("unpaid")
+			}
+		}()
+	}
+	wg.Wait()
+	eventBody := `{"event_id":"e","order_id":"` + o.ID + `","cents":60,"success":false}`
+	if !call("/payment-events", "", eventBody, 200).Paid {
+		t.Fatal("payment reversed")
+	}
+	stop()
+	next, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h = NewService(next, p)
+	call("/payment-events", "", strings.Replace(eventBody, "false", "true", 1), 409)
+	call("/payment-events", "", eventBody, 200)
+	call(path+"/confirm", "", "{}", 200)
+	p.Lock()
+	p.offline = false
+	p.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, _ := p.All(next)
+		if len(rows) == 1 && rows[0].Notified && rows[0].Confirmed {
+			p.Lock()
+			defer p.Unlock()
+			if len(p.debits) != 1 || p.attempts != 2 || len(p.notifications) != 1 {
+				t.Fatal("unexpected platform effects")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("missing persisted notification or confirmation")
+}

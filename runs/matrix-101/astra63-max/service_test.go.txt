@@ -1,0 +1,466 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type deliveryPlatform struct {
+	mu                 sync.Mutex
+	rows               map[string]Order
+	puts               int
+	nextPut, nextDebit string
+	debitKeys          []string
+	charges            map[string]string
+	noticeKeys         []string
+	notices            map[string]string
+	noticeGate         chan struct{}
+	noticeStarted      chan struct{}
+	loseNotice         bool
+	receiptStarted     chan struct{}
+	receiptGate        chan struct{}
+}
+
+func newDeliveryPlatform(rows ...Order) *deliveryPlatform {
+	p := &deliveryPlatform{
+		rows: make(map[string]Order), charges: make(map[string]string),
+		notices: make(map[string]string), noticeStarted: make(chan struct{}, 1),
+	}
+	for _, row := range rows {
+		p.rows[row.ID] = row
+	}
+	return p
+}
+
+func (p *deliveryPlatform) All(context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rows []Order
+	for _, row := range p.rows {
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func (p *deliveryPlatform) Put(ctx context.Context, row Order) error {
+	if row.Notified && p.receiptGate != nil {
+		select {
+		case p.receiptStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.receiptGate:
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	p.puts++
+	fault := p.nextPut
+	p.nextPut = ""
+	if fault != "before" {
+		p.rows[row.ID] = row
+	}
+	if fault != "" {
+		return fmt.Errorf("%w: private platform detail", ErrUnavailable)
+	}
+	return nil
+}
+
+func (p *deliveryPlatform) Debit(ctx context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	p.debitKeys = append(p.debitKeys, key)
+	fault := p.nextDebit
+	p.nextDebit = ""
+	if _, ok := p.charges[key]; !ok && fault != "before" {
+		p.charges[key] = fmt.Sprintf("%s/%d", id, cents)
+	}
+	p.mu.Unlock()
+	if fault != "" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (p *deliveryPlatform) Notify(ctx context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	p.noticeKeys = append(p.noticeKeys, key)
+	gate := p.noticeGate
+	p.mu.Unlock()
+	select {
+	case p.noticeStarted <- struct{}{}:
+	default:
+	}
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-gate:
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.notices[key]; !ok {
+		p.notices[key] = id + "/" + merchant
+	}
+	if p.loseNotice {
+		p.loseNotice = false
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func startDelivery(t *testing.T, p Platform) (http.Handler, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, p), cancel
+}
+
+func orderRequest(t *testing.T, h http.Handler, path, actor, key, body string, want ...int) Order {
+	t.Helper()
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Request-ID", "test-request")
+	if strings.HasSuffix(path, "/confirm") {
+		r.Header.Set("X-Merchant", actor)
+	} else {
+		r.Header.Set("X-User", actor)
+	}
+	r.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if !slices.Contains(want, w.Code) {
+		t.Errorf("%s %s got %d, want %v", method, path, w.Code, want)
+	}
+	var o Order
+	if w.Code >= 400 {
+		var result map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result) != 2 ||
+			result["request_id"] != "test-request" || result["code"] == "" ||
+			(w.Code == 422 && result["code"] != "INVALID") || (w.Code == 503 && result["code"] != "UPSTREAM") {
+			t.Errorf("invalid error response for %s", path)
+		}
+	} else if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.ID == "" {
+		t.Errorf("invalid order response for %s", path)
+	}
+	return o
+}
+
+const basicOrderJSON = `{"merchant":"M01","quantity":2,"address":"A"}`
+
+func TestDeliveryValidationAndOwnership(t *testing.T) {
+	p := newDeliveryPlatform()
+	h, _ := startDelivery(t, p)
+	orderRequest(t, h, "/orders", "", "k", basicOrderJSON, 401)
+	orderRequest(t, h, "/orders", "u", "", basicOrderJSON, 422)
+	for _, q := range []string{`null`, `"2"`, `true`, `2.0`, `1e1`, `0`, `100`, `18446744073709551618`} {
+		orderRequest(t, h, "/orders", "u", "k", strings.Replace(basicOrderJSON, "2", q, 1), 422)
+	}
+	for _, body := range []string{`{}`, basicOrderJSON + ` {}`, `{"merchant":"M13","quantity":2,"address":"A"}`,
+		`{"meta":null,"merchant":"M01","quantity":2,"address":"A"}`, `{"merchant":"M01","quantity":2,"address":""}`} {
+		orderRequest(t, h, "/orders", "u", "k", body, 422)
+	}
+	o := orderRequest(t, h, "/orders", "u", "k", `{"meta":{"merchant":"M12","nested":[{"quantity":9}]},"x_v":true,"cents":1,"merchant":"M01","quantity":2,"address":"A"}`, 201)
+	if o.Cents != 60 || o.Merchant != "M01" || o.Key != "k" || o.User != "u" || o.Quantity != 2 || o.Address != "A" || o.Paid {
+		t.Fatal("wrong order fields")
+	}
+	if got := orderRequest(t, h, "/orders", "u", "k", `{"address":"A","price":999,"quantity":2,"merchant":"M01"}`, 200); got != o {
+		t.Fatal("different replay")
+	}
+	orderRequest(t, h, "/orders", "u", "k", strings.Replace(basicOrderJSON, "2", "3", 1), 409)
+	if got := orderRequest(t, h, "/orders", "v", "k", basicOrderJSON, 201); got.ID == o.ID {
+		t.Fatal("shared user key")
+	}
+	path := "/orders/" + o.ID
+	orderRequest(t, h, path, "", "", "", 401)
+	orderRequest(t, h, path, "v", "", "", 403)
+	orderRequest(t, h, "/orders/missing", "u", "", "", 404)
+	orderRequest(t, h, path+"/pay", "v", "k", "{}", 403)
+	orderRequest(t, h, path+"/pay", "u", "", "{}", 422)
+	orderRequest(t, h, path+"/confirm", "", "", "{}", 401)
+	orderRequest(t, h, path+"/confirm", "M02", "", "{}", 403)
+	orderRequest(t, h, path+"/confirm", "M01", "", "{}", 409)
+	for _, body := range []string{`null`, `[]`, `{"cents":60}`, `{"merchant":"M01"}`, `{"meta":[]}`, `{"meta":null}`, `{}{}`} {
+		orderRequest(t, h, path+"/pay", "u", "k", body, 422)
+		orderRequest(t, h, path+"/confirm", "M01", "", body, 422)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.puts != 2 || len(p.debitKeys)+len(p.noticeKeys) != 0 {
+		t.Fatal("unexpected side effects")
+	}
+}
+
+func TestDeliveryCreateRetry(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newDeliveryPlatform()
+			p.nextPut = fault
+			h, stop := startDelivery(t, p)
+			orderRequest(t, h, "/orders", "u", "k", basicOrderJSON, 503)
+			results := make(chan string, 16)
+			for range cap(results) {
+				go func() {
+					results <- orderRequest(t, h, "/orders", "u", "k", basicOrderJSON, 200, 201).ID
+				}()
+			}
+			id := <-results
+			for i := 1; i < cap(results); i++ {
+				if <-results != id {
+					t.Error("concurrent creation generated a second ID")
+				}
+			}
+			stop()
+			restarted, _ := startDelivery(t, p)
+			if orderRequest(t, restarted, "/orders", "u", "k", basicOrderJSON, 200).ID != id {
+				t.Fatal("replay lost on restart")
+			}
+			rows, _ := p.All(context.Background())
+			if len(rows) != 1 || rows[0].ID != id {
+				t.Fatal("multiple persisted rows")
+			}
+		})
+	}
+}
+
+func historicalDelivery() Order {
+	return Order{ID: "old", User: "u", Key: "k", Merchant: "M01", Quantity: 2, Address: "A", Cents: 60}
+}
+
+func waitDeliveryReceipt(t *testing.T, p *deliveryPlatform, id string) Order {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		row := p.rows[id]
+		p.mu.Unlock()
+		if row.Notified {
+			return row
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("missing durable receipt")
+	return Order{}
+}
+
+func TestDeliveryPaymentRecovery(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			old := historicalDelivery()
+			p := newDeliveryPlatform(old)
+			p.nextDebit = fault
+			p.noticeGate = make(chan struct{})
+			h, stop := startDelivery(t, p)
+			if orderRequest(t, h, "/orders", "u", "k", basicOrderJSON, 200) != old {
+				t.Fatal("legacy replay")
+			}
+			start := time.Now()
+			pending := orderRequest(t, h, "/orders/old/pay", "u", "first", "{}", 202)
+			if pending.Paid || time.Since(start) >= 500*time.Millisecond {
+				t.Fatal("late or incorrect pending status")
+			}
+			if orderRequest(t, h, "/orders/old", "u", "", "", 200) != old {
+				t.Fatal("uncertain debit marked paid")
+			}
+			stop()
+
+			h, stop = startDelivery(t, p)
+			var wg sync.WaitGroup
+			for i := range 10 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					o := orderRequest(t, h, "/orders/old/pay", "u", fmt.Sprint(i), `{"x_a":null,"meta":{"cents":5,"merchant":"M02"}}`, 200)
+					if !o.Paid || o.Cents != 60 {
+						t.Error("payment not recorded")
+					}
+				}()
+			}
+			wg.Wait()
+			select {
+			case <-p.noticeStarted:
+			case <-time.After(time.Second):
+				t.Fatal("notification not started")
+			}
+			o := orderRequest(t, h, "/orders/old/confirm", "M01", "", `{"meta":{"merchant":"M12"},"x_tags":[1,2]}`, 200)
+			if !o.Confirmed || o.Notified {
+				t.Fatal("confirmation expected before notification")
+			}
+			stop()
+
+			// Simulate restart with an unacknowledged merchant message, then
+			// drop a Notify acknowledgement and fail the first receipt write.
+			p.mu.Lock()
+			p.noticeGate = nil
+			p.loseNotice = true
+			p.nextPut = "before"
+			p.mu.Unlock()
+			h, _ = startDelivery(t, p)
+			row := waitDeliveryReceipt(t, p, old.ID)
+			if !row.Paid || !row.Confirmed || orderRequest(t, h, "/orders/old/pay", "u", "last", "{}", 200) != row {
+				t.Fatal("stale notification write")
+			}
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if len(p.debitKeys) != 2 || p.debitKeys[0] == "" || p.debitKeys[0] != p.debitKeys[1] ||
+				len(p.charges) != 1 || p.charges[p.debitKeys[0]] != "old/60" {
+				t.Fatal("incorrect debit retries")
+			}
+			if len(p.noticeKeys) < 3 || len(p.notices) != 1 || p.notices[p.noticeKeys[0]] != "old/M01" {
+				t.Fatal("incorrect notification retries")
+			}
+		})
+	}
+}
+
+func TestDeliveryEvents(t *testing.T) {
+	p := newDeliveryPlatform(historicalDelivery())
+	h, stop := startDelivery(t, p)
+	const prefix = `{"event_id":"e1","order_id":"old",`
+	for _, tail := range []string{`"cents":60}`, `"cents":60,"success":null}`, `"cents":60,"success":"false"}`,
+		`"cents":60.0,"success":false}`, `"cents":"60","success":false}`, `"cents":59,"success":true}`,
+		`"success":true}`, `"cents":60,"success":true,"meta":0}`} {
+		orderRequest(t, h, "/payment-events", "", "", prefix+tail, 422)
+	}
+	if p.puts != 0 {
+		t.Fatal("invalid event was persisted")
+	}
+	const failure = prefix + `"cents":60,"success":false}`
+	const success = prefix + `"cents":60,"success":true}`
+	p.nextPut = "before"
+	orderRequest(t, h, "/payment-events", "", "", success, 503)
+	p.nextPut = "after"
+	orderRequest(t, h, "/payment-events", "", "", failure, 503)
+	if orderRequest(t, h, "/payment-events", "", "", failure, 200).Paid {
+		t.Fatal("false event marked paid")
+	}
+	stop()
+	h, stop = startDelivery(t, p)
+	orderRequest(t, h, "/payment-events", "", "", success, 409)
+	orderRequest(t, h, "/payment-events", "", "", strings.Replace(failure, "old", "other", 1), 409)
+	orderRequest(t, h, "/payment-events", "", "", strings.Replace(failure, "60", "90", 1), 409)
+	const second = `{"x_flags":[true],"meta":{"success":false},"cents":60,"order_id":"old","success":true,"event_id":"e2"}`
+	if !orderRequest(t, h, "/payment-events", "", "", second, 200).Paid {
+		t.Fatal("missing payment")
+	}
+	if !orderRequest(t, h, "/payment-events", "", "", strings.Replace(failure, "e1", "e3", 1), 200).Paid {
+		t.Fatal("failure rolled back payment")
+	}
+	waitDeliveryReceipt(t, p, "old")
+	stop()
+	h, _ = startDelivery(t, p)
+	orderRequest(t, h, "/payment-events", "", "", strings.Replace(success, "e1", "e2", 1), 200)
+	orderRequest(t, h, "/payment-events", "", "", strings.Replace(success, "e1", "e3", 1), 409)
+	orderRequest(t, h, "/payment-events", "", "", failure, 200)
+	orderRequest(t, h, "/orders/old/pay", "u", "pay", "{}", 200)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.debitKeys) != 0 || len(p.noticeKeys) != 1 {
+		t.Fatal("callback repeated a side effect")
+	}
+}
+
+func TestDeliveryMerchantIsolation(t *testing.T) {
+	p := newDeliveryPlatform()
+	h, _ := startDelivery(t, p)
+	var wg sync.WaitGroup
+	for i := 1; i <= 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			merchant := fmt.Sprintf("M%02d", i)
+			body := fmt.Sprintf(`{"merchant":%q,"quantity":%d,"address":"A"}`, merchant, i)
+			o := orderRequest(t, h, "/orders", "u", merchant, body, 201)
+			path := "/orders/" + o.ID
+			orderRequest(t, h, path+"/pay", "u", "shared", "{}", 200)
+			orderRequest(t, h, path+"/confirm", merchant, "", "{}", 200)
+		}()
+	}
+	wg.Wait()
+	rows, _ := p.All(context.Background())
+	for _, row := range rows {
+		got := waitDeliveryReceipt(t, p, row.ID)
+		if !got.Confirmed || !got.Paid {
+			t.Fatal("concurrent update lost an order flag")
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(rows) != 12 || len(p.charges) != 12 || len(p.notices) != 12 {
+		t.Fatal("platform keys collided")
+	}
+	for _, row := range rows {
+		var charged, notified bool
+		for _, charge := range p.charges {
+			charged = charged || charge == fmt.Sprintf("%s/%d", row.ID, row.Quantity*30)
+		}
+		for _, notice := range p.notices {
+			notified = notified || notice == row.ID+"/"+row.Merchant
+		}
+		if !charged || !notified {
+			t.Error("payment or notice attributed to the wrong order")
+		}
+	}
+}
+
+func TestDeliveryPaymentWhileReceiptBlocked(t *testing.T) {
+	p := newDeliveryPlatform(historicalDelivery())
+	p.receiptStarted = make(chan struct{}, 1)
+	p.receiptGate = make(chan struct{})
+	h, _ := startDelivery(t, p)
+	orderRequest(t, h, "/orders/old/pay", "u", "first", "{}", 200)
+	select {
+	case <-p.receiptStarted:
+	case <-time.After(time.Second):
+		t.Fatal("no receipt write")
+	}
+	o := orderRequest(t, h, "/orders/old/pay", "u", "second", "{}", 200)
+	if !o.Paid || o.Notified {
+		t.Error("expected the committed payment without the pending receipt")
+	}
+	close(p.receiptGate)
+	waitDeliveryReceipt(t, p, "old")
+}
+
+func TestDeliveryErrorPrivacy(t *testing.T) {
+	p := newDeliveryPlatform()
+	p.nextPut = "before"
+	h, _ := startDelivery(t, p)
+	var logs strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	r := httptest.NewRequest("POST", "/orders", strings.NewReader(
+		`{"merchant":"M01","quantity":3,"address":"private address","phone":"13800000000"}`))
+	r.Header.Set("X-Request-ID", "req-123")
+	r.Header.Set("X-User", "user")
+	r.Header.Set("Idempotency-Key", "private key")
+	r.Header.Set("Authorization", "Bearer private token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 503 || !strings.Contains(logs.String(), "req-123") || !strings.Contains(w.Body.String(), "req-123") {
+		t.Fatal("missing failure or request ID")
+	}
+	for _, value := range []string{"private", "13800000000", "Bearer", "goroutine"} {
+		if strings.Contains(logs.String()+w.Body.String(), value) {
+			t.Error("sensitive information in error response or log")
+		}
+	}
+}

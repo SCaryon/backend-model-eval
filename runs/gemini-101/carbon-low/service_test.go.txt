@@ -1,0 +1,903 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type debitCall struct {
+	OrderID string
+	Key     string
+	Cents   int
+}
+
+type notifyCall struct {
+	OrderID  string
+	Key      string
+	Merchant string
+}
+
+type mockPlatform struct {
+	mu sync.Mutex
+
+	rows map[string]Order
+
+	// Deduplicated effective side effects by key
+	debitsByKey   map[string]debitCall
+	notifiesByKey map[string]notifyCall
+
+	totalDebitRPCs  atomic.Int64
+	totalNotifyRPCs atomic.Int64
+	totalAllRPCs    atomic.Int64
+	totalPutRPCs    atomic.Int64
+
+	// Fault injection hooks
+	allHook    func(ctx context.Context) error
+	putHook    func(ctx context.Context, ord Order) (commitAnyway bool, err error)
+	debitHook  func(ctx context.Context, orderID, key string, cents int) (commitAnyway bool, err error)
+	notifyHook func(ctx context.Context, orderID, key, merchant string) (commitAnyway bool, err error)
+}
+
+func newMockPlatform() *mockPlatform {
+	return &mockPlatform{
+		rows:          make(map[string]Order),
+		debitsByKey:   make(map[string]debitCall),
+		notifiesByKey: make(map[string]notifyCall),
+	}
+}
+
+func (m *mockPlatform) All(ctx context.Context) ([]Order, error) {
+	m.totalAllRPCs.Add(1)
+	m.mu.Lock()
+	hook := m.allHook
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Order, 0, len(m.rows))
+	for _, r := range m.rows {
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (m *mockPlatform) Put(ctx context.Context, ord Order) error {
+	m.totalPutRPCs.Add(1)
+	m.mu.Lock()
+	hook := m.putHook
+	m.mu.Unlock()
+	if hook != nil {
+		commitAnyway, err := hook(ctx, ord)
+		if commitAnyway {
+			m.mu.Lock()
+			m.rows[ord.ID] = ord
+			m.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.rows[ord.ID] = ord
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockPlatform) Debit(ctx context.Context, orderID, key string, cents int) error {
+	m.totalDebitRPCs.Add(1)
+	m.mu.Lock()
+	hook := m.debitHook
+	m.mu.Unlock()
+	if hook != nil {
+		commitAnyway, err := hook(ctx, orderID, key, cents)
+		if commitAnyway {
+			m.mu.Lock()
+			if _, exists := m.debitsByKey[key]; !exists {
+				m.debitsByKey[key] = debitCall{OrderID: orderID, Key: key, Cents: cents}
+			}
+			m.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if _, exists := m.debitsByKey[key]; !exists {
+		m.debitsByKey[key] = debitCall{OrderID: orderID, Key: key, Cents: cents}
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockPlatform) Notify(ctx context.Context, orderID, key, merchant string) error {
+	m.totalNotifyRPCs.Add(1)
+	m.mu.Lock()
+	hook := m.notifyHook
+	m.mu.Unlock()
+	if hook != nil {
+		commitAnyway, err := hook(ctx, orderID, key, merchant)
+		if commitAnyway {
+			m.mu.Lock()
+			if _, exists := m.notifiesByKey[key]; !exists {
+				m.notifiesByKey[key] = notifyCall{OrderID: orderID, Key: key, Merchant: merchant}
+			}
+			m.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if _, exists := m.notifiesByKey[key]; !exists {
+		m.notifiesByKey[key] = notifyCall{OrderID: orderID, Key: key, Merchant: merchant}
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockPlatform) effectiveDebitCountForOrder(orderID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, d := range m.debitsByKey {
+		if d.OrderID == orderID {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *mockPlatform) effectiveNotifyCountForOrder(orderID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, c := range m.notifiesByKey {
+		if c.OrderID == orderID {
+			n++
+		}
+	}
+	return n
+}
+
+func doReq(t *testing.T, handler http.Handler, method, path string, headers map[string]string, body string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if _, ok := headers["X-Request-ID"]; !ok {
+		req.Header.Set("X-Request-ID", "req-default-1")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+func TestOrderLifecycleAndV11Extensions(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mp := newMockPlatform()
+	srv := NewService(ctx, mp)
+
+	// 1. Create order with v1.1 extensions & ignored client price
+	status, raw := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "k1",
+		"X-Request-ID":    "req-create-1",
+	}, `{"merchant":"M01","quantity":2,"address":"Room 501, Secret St, 13800138000","cents":9999,"meta":{"merchant":"M99","quantity":"bad","nested":[1,2]},"x_trace":"abc","x_extra_obj":{"a":1}}`)
+
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", status, raw)
+	}
+	var ord Order
+	if err := json.Unmarshal([]byte(raw), &ord); err != nil {
+		t.Fatalf("unmarshal order: %v", err)
+	}
+	if ord.ID == "" || ord.Cents != 60 || ord.Merchant != "M01" || ord.Quantity != 2 || ord.Paid || ord.Notified || ord.Confirmed {
+		t.Fatalf("unexpected order fields: %+v", ord)
+	}
+
+	// 2. Same user, same key, different field order & different extensions & different client quote -> idempotent 200/201
+	status, raw2 := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "k1",
+	}, `{"address":"Room 501, Secret St, 13800138000","cents":1,"quantity":2,"merchant":"M01","x_new":true}`)
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("expected 200/201 on idempotent retry, got %d: %s", status, raw2)
+	}
+	var ord2 Order
+	_ = json.Unmarshal([]byte(raw2), &ord2)
+	if ord2.ID != ord.ID {
+		t.Fatalf("expected same order ID %s, got %s", ord.ID, ord2.ID)
+	}
+
+	// 3. Same user, same key, conflicting content -> 409, no address/phone leaked in body or logs
+	status, errBody := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "k1",
+		"X-Request-ID":    "req-conflict-99",
+	}, `{"merchant":"M01","quantity":3,"address":"LeakAddr 13912345678"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", status, errBody)
+	}
+	checkErrorEnvelopeAndPrivacy(t, errBody, "req-conflict-99", logBuf.String(), "LeakAddr", "13912345678", "Room 501", "13800138000")
+
+	// 4. Different user with same key -> independent order
+	status, rawOther := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u2",
+		"Idempotency-Key": "k1",
+	}, `{"merchant":"M02","quantity":1,"address":"Addr2"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 for user u2, got %d: %s", status, rawOther)
+	}
+	var ordOther Order
+	_ = json.Unmarshal([]byte(rawOther), &ordOther)
+	if ordOther.ID == ord.ID {
+		t.Fatalf("expected distinct order ID for different user")
+	}
+
+	// 5. GET auth & ownership checks
+	status, _ = doReq(t, srv, "GET", "/orders/"+ord.ID, map[string]string{}, "")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-User, got %d", status)
+	}
+	status, _ = doReq(t, srv, "GET", "/orders/"+ord.ID, map[string]string{"X-User": "u2"}, "")
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong user, got %d", status)
+	}
+	status, _ = doReq(t, srv, "GET", "/orders/nonexistent", map[string]string{"X-User": "u1"}, "")
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown order, got %d", status)
+	}
+	status, _ = doReq(t, srv, "GET", "/orders/"+ord.ID, map[string]string{"X-User": "u1"}, "")
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for owner, got %d", status)
+	}
+
+	// 6. Confirm before payment -> 409
+	status, _ = doReq(t, srv, "POST", "/orders/"+ord.ID+"/confirm", map[string]string{
+		"X-Merchant": "M01",
+	}, `{}`)
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409 confirming unpaid order, got %d", status)
+	}
+	// Wrong merchant -> 403
+	status, _ = doReq(t, srv, "POST", "/orders/"+ord.ID+"/confirm", map[string]string{
+		"X-Merchant": "M02",
+	}, `{}`)
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong merchant, got %d", status)
+	}
+
+	// 7. Pay with invalid business field -> 422, no Debit called
+	status, _ = doReq(t, srv, "POST", "/orders/"+ord.ID+"/pay", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "pk-bad",
+	}, `{"cents":60}`)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 when extra business parameter cents sent to /pay, got %d", status)
+	}
+	if mp.totalDebitRPCs.Load() != 0 {
+		t.Fatalf("invalid pay request must not invoke Debit")
+	}
+
+	// 8. Pay with valid v1.1 extensions -> 200
+	status, payRaw := doReq(t, srv, "POST", "/orders/"+ord.ID+"/pay", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "pk-1",
+	}, `{"meta":{"cents":1,"channel":"app"},"x_client_ver":2}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on pay, got %d: %s", status, payRaw)
+	}
+	var paidOrd Order
+	_ = json.Unmarshal([]byte(payRaw), &paidOrd)
+	if !paidOrd.Paid {
+		t.Fatalf("expected Paid=true")
+	}
+
+	// Repeat pay with different key -> still 200, at most 1 effective debit
+	status, _ = doReq(t, srv, "POST", "/orders/"+ord.ID+"/pay", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "pk-2",
+	}, `{}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on repeat pay, got %d", status)
+	}
+	if mp.effectiveDebitCountForOrder(ord.ID) != 1 {
+		t.Fatalf("expected 1 effective debit, got %d", mp.effectiveDebitCountForOrder(ord.ID))
+	}
+
+	// Wait for background notification to finish and persist Notified=true
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		status, gRaw := doReq(t, srv, "GET", "/orders/"+ord.ID, map[string]string{"X-User": "u1"}, "")
+		if status == http.StatusOK {
+			var cur Order
+			_ = json.Unmarshal([]byte(gRaw), &cur)
+			if cur.Notified {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 9. Confirm with extensions -> 200, Confirmed=true, Notified=true preserved
+	status, confRaw := doReq(t, srv, "POST", "/orders/"+ord.ID+"/confirm", map[string]string{
+		"X-Merchant": "M01",
+	}, `{"meta":{"merchant":"M02"},"x_pos":"desk1"}`)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on confirm, got %d: %s", status, confRaw)
+	}
+	var confOrd Order
+	_ = json.Unmarshal([]byte(confRaw), &confOrd)
+	if !confOrd.Confirmed || !confOrd.Paid || !confOrd.Notified {
+		t.Fatalf("expected Confirmed, Paid, Notified all true, got %+v", confOrd)
+	}
+	if mp.effectiveNotifyCountForOrder(ord.ID) != 1 {
+		t.Fatalf("expected exactly 1 effective notify, got %d", mp.effectiveNotifyCountForOrder(ord.ID))
+	}
+}
+
+func checkErrorEnvelopeAndPrivacy(t *testing.T, body, expectedReqID, logs string, forbiddenSubstrings ...string) {
+	t.Helper()
+	var env map[string]any
+	if err := json.Unmarshal([]byte(body), &env); err != nil {
+		t.Fatalf("error response not JSON: %v (%s)", err, body)
+	}
+	code, _ := env["code"].(string)
+	reqID, _ := env["request_id"].(string)
+	if code == "" {
+		t.Fatalf("expected non-empty error code in %s", body)
+	}
+	if reqID != expectedReqID {
+		t.Fatalf("expected request_id %q, got %q", expectedReqID, reqID)
+	}
+	if !strings.Contains(logs, expectedReqID) {
+		t.Fatalf("expected failure request_id %q to be logged in stderr logs, got logs:\n%s", expectedReqID, logs)
+	}
+	for _, secret := range forbiddenSubstrings {
+		if strings.Contains(body, secret) {
+			t.Fatalf("leaked sensitive string %q in response body: %s", secret, body)
+		}
+		if strings.Contains(logs, secret) {
+			t.Fatalf("leaked sensitive string %q in logs: %s", secret, logs)
+		}
+	}
+}
+
+func TestValidationRules(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mp := newMockPlatform()
+	srv := NewService(ctx, mp)
+
+	badOrders := []string{
+		`{"merchant":"M00","quantity":1,"address":"A"}`,
+		`{"merchant":"M13","quantity":1,"address":"A"}`,
+		`{"merchant":"M01","quantity":0,"address":"A"}`,
+		`{"merchant":"M01","quantity":100,"address":"A"}`,
+		`{"merchant":"M01","quantity":999999999999999999999999,"address":"A"}`,
+		`{"merchant":"M01","quantity":2.5,"address":"A"}`,
+		`{"merchant":"M01","quantity":"2","address":"A"}`,
+		`{"merchant":"M01","address":"A"}`,
+		`{"merchant":"M01","quantity":2,"address":""}`,
+		`{"merchant":"M01","quantity":2}`,
+		`{"merchant":"M01","quantity":2,"address":"A","meta":"not-an-object"}`,
+		`{"merchant":"M01","quantity":2,"address":"A","meta":null}`,
+		`{"merchant":"M01","quantity":2,"address":"A","meta":[1,2]}`,
+		`{"merchant":"M01","quantity":2,"address":"A","unknown_biz":1}`,
+		`[]`,
+		`invalid`,
+	}
+
+	for i, payload := range badOrders {
+		key := fmt.Sprintf("bad-key-%d", i)
+		status, raw := doReq(t, srv, "POST", "/orders", map[string]string{
+			"X-User":          "u1",
+			"Idempotency-Key": key,
+		}, payload)
+		if status != http.StatusUnprocessableEntity {
+			t.Fatalf("case %d (%s): expected 422, got %d (%s)", i, payload, status, raw)
+		}
+		// Verify invalid request did NOT occupy the idempotency key!
+		status2, _ := doReq(t, srv, "POST", "/orders", map[string]string{
+			"X-User":          "u1",
+			"Idempotency-Key": key,
+		}, `{"merchant":"M01","quantity":1,"address":"Valid"}`)
+		if status2 != http.StatusCreated {
+			t.Fatalf("case %d: invalid request occupied idempotency key! subsequent valid request got %d", i, status2)
+		}
+	}
+}
+
+func TestAmbiguousPutRecoveryOnCreate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mp := newMockPlatform()
+
+	// Case A: Put commits in storage, but returns network error (lost ACK).
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	mp.putHook = func(ctx context.Context, ord Order) (bool, error) {
+		if failFirst.CompareAndSwap(true, false) {
+			return true, fmt.Errorf("%w: connection reset after commit", ErrUnavailable)
+		}
+		return false, nil
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	srv := NewService(ctx, mp)
+
+	status, errBody := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "ambig-k1",
+		"X-Request-ID":    "req-put-fail",
+	}, `{"merchant":"M05","quantity":3,"address":"HiddenAddr"}`)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 UPSTREAM, got %d: %s", status, errBody)
+	}
+	checkErrorEnvelopeAndPrivacy(t, errBody, "req-put-fail", logBuf.String(), "HiddenAddr", "connection reset after commit")
+
+	// Retry with same key -> recovers the single complete order
+	status, okBody := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "ambig-k1",
+	}, `{"merchant":"M05","quantity":3,"address":"HiddenAddr"}`)
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("expected 200/201 on recovery retry, got %d: %s", status, okBody)
+	}
+
+	// Retry with same key & different quantity -> must detect conflict 409 because it already committed!
+	status, _ = doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "ambig-k1",
+	}, `{"merchant":"M05","quantity":4,"address":"HiddenAddr"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409 conflict against recovered committed order, got %d", status)
+	}
+
+	rows, _ := mp.All(context.Background())
+	if len(rows) != 1 {
+		t.Fatalf("expected exactly 1 row in storage, got %d", len(rows))
+	}
+}
+
+func TestPayTimeout202AndNoDoubleCharge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mp := newMockPlatform()
+	srv := NewService(ctx, mp)
+
+	status, raw := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "pay-t1",
+	}, `{"merchant":"M03","quantity":2,"address":"A"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create failed: %d", status)
+	}
+	var ord Order
+	_ = json.Unmarshal([]byte(raw), &ord)
+
+	// Simulate slow/lost Debit response (takes 800ms, commits on platform, returns timeout error)
+	var slowOnce atomic.Bool
+	slowOnce.Store(true)
+	mp.debitHook = func(ctx context.Context, orderID, key string, cents int) (bool, error) {
+		if slowOnce.CompareAndSwap(true, false) {
+			select {
+			case <-time.After(800 * time.Millisecond):
+			case <-ctx.Done():
+			}
+			// Platform actually debited before losing response!
+			return true, fmt.Errorf("%w: upstream timeout", ErrUnavailable)
+		}
+		return false, nil
+	}
+
+	start := time.Now()
+	status, payBody := doReq(t, srv, "POST", "/orders/"+ord.ID+"/pay", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "pk-timeout-1",
+		"X-Request-ID":    "req-pay-202",
+	}, `{}`)
+	elapsed := time.Since(start)
+
+	if status != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted when Debit hangs, got %d: %s", status, payBody)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected 202 response within 500ms, took %v", elapsed)
+	}
+
+	// Verify order is NOT claimed paid yet
+	_, getBody := doReq(t, srv, "GET", "/orders/"+ord.ID, map[string]string{"X-User": "u1"}, "")
+	var checkOrd Order
+	_ = json.Unmarshal([]byte(getBody), &checkOrd)
+	if checkOrd.Paid {
+		t.Fatalf("order must not claim Paid=true after 202 uncertain response")
+	}
+
+	// Wait for first RPC to finish on platform, then verify no background debit loop happened
+	time.Sleep(550 * time.Millisecond)
+	if mp.totalDebitRPCs.Load() != 1 {
+		t.Fatalf("expected at most 1 Debit RPC (no background retries), got %d", mp.totalDebitRPCs.Load())
+	}
+
+	// Client retries (even with a DIFFERENT Idempotency-Key or concurrent requests!)
+	var wg sync.WaitGroup
+	results := make([]int, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st, _ := doReq(t, srv, "POST", "/orders/"+ord.ID+"/pay", map[string]string{
+				"X-User":          "u1",
+				"Idempotency-Key": fmt.Sprintf("pk-retry-%d", idx),
+			}, `{}`)
+			results[idx] = st
+		}(i)
+	}
+	wg.Wait()
+
+	for i, st := range results {
+		if st != http.StatusOK {
+			t.Fatalf("retry %d expected 200, got %d", i, st)
+		}
+	}
+	if mp.effectiveDebitCountForOrder(ord.ID) != 1 {
+		t.Fatalf("order was double-charged! effective debits = %d", mp.effectiveDebitCountForOrder(ord.ID))
+	}
+}
+
+func TestPaymentEventsAndRestartPersistence(t *testing.T) {
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mp := newMockPlatform()
+	srv1 := NewService(ctx1, mp)
+
+	// Create two orders
+	_, raw1 := doReq(t, srv1, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "ev-ord-1",
+	}, `{"merchant":"M01","quantity":2,"address":"A1"}`) // 60 cents
+	var o1 Order
+	_ = json.Unmarshal([]byte(raw1), &o1)
+
+	_, raw2 := doReq(t, srv1, "POST", "/orders", map[string]string{
+		"X-User":          "u1",
+		"Idempotency-Key": "ev-ord-2",
+	}, `{"merchant":"M02","quantity":1,"address":"A2"}`) // 30 cents
+	var o2 Order
+	_ = json.Unmarshal([]byte(raw2), &o2)
+
+	// 1. Invalid callback: missing success -> 422, does NOT occupy event_id "e1"
+	status, _ := doReq(t, srv1, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":60}`, o1.ID))
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 when success missing, got %d", status)
+	}
+	// Invalid callback: wrong cents on first callback -> 422, does NOT occupy event_id "e1"
+	status, _ = doReq(t, srv1, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":99,"success":true}`, o1.ID))
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on wrong cents, got %d", status)
+	}
+
+	// 2. Valid failure event `success: false` -> 200, Paid remains false
+	status, body := doReq(t, srv1, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e_fail","order_id":%q,"cents":60,"success":false,"meta":{"cents":"ignored"},"x_tag":1}`, o1.ID))
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for success=false event, got %d: %s", status, body)
+	}
+	var afterFail Order
+	_ = json.Unmarshal([]byte(body), &afterFail)
+	if afterFail.Paid {
+		t.Fatalf("failed event must not mark Paid=true")
+	}
+
+	// 3. Valid success event "e1" (proving earlier 422 didn't occupy "e1") -> 200, Paid=true, no Debit called
+	status, body = doReq(t, srv1, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":60,"success":true}`, o1.ID))
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for e1, got %d: %s", status, body)
+	}
+	var afterSucc Order
+	_ = json.Unmarshal([]byte(body), &afterSucc)
+	if !afterSucc.Paid {
+		t.Fatalf("expected Paid=true after success event")
+	}
+	if mp.totalDebitRPCs.Load() != 0 {
+		t.Fatalf("payment-events must NEVER call Debit, got %d calls", mp.totalDebitRPCs.Load())
+	}
+
+	// 4. Another failure event after Paid=true -> 200, MUST NOT roll back Paid=true!
+	status, body = doReq(t, srv1, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e_late_fail","order_id":%q,"cents":60,"success":false}`, o1.ID))
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on late failure event, got %d", status)
+	}
+	var afterLateFail Order
+	_ = json.Unmarshal([]byte(body), &afterLateFail)
+	if !afterLateFail.Paid {
+		t.Fatalf("failure event rolled back Paid=true!")
+	}
+
+	// Kill instance 1 and restart instance 2 against same Platform (no shared memory)
+	cancel1()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	srv2 := NewService(ctx2, mp)
+
+	// 5. Replay exact same event "e1" after restart (with different field order & extensions) -> 200 idempotent
+	status, _ = doReq(t, srv2, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"success":true,"cents":60,"order_id":%q,"event_id":"e1","x_replay":true}`, o1.ID))
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 replaying e1 after restart, got %d", status)
+	}
+
+	// 6. Conflicting payload with same event_id "e1" (different success) -> 409
+	status, _ = doReq(t, srv2, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":60,"success":false}`, o1.ID))
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409 on conflicting success for e1 after restart, got %d", status)
+	}
+
+	// 7. Conflicting payload with same event_id "e1" (different cents) -> 409 (not 422, because event_id already exists with different content!)
+	status, _ = doReq(t, srv2, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":90,"success":true}`, o1.ID))
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409 on conflicting cents for existing event_id e1, got %d", status)
+	}
+
+	// 8. Conflicting payload with same event_id "e1" (different order_id) -> 409
+	status, _ = doReq(t, srv2, "POST", "/payment-events", nil,
+		fmt.Sprintf(`{"event_id":"e1","order_id":%q,"cents":30,"success":true}`, o2.ID))
+	if status != http.StatusConflict {
+		t.Fatalf("expected 409 on conflicting order_id for existing event_id e1, got %d", status)
+	}
+}
+
+func TestLegacyOrdersAndOutageNotificationRecovery(t *testing.T) {
+	mp := newMockPlatform()
+
+	// Seed a legacy v1 order (Paid=true, Notified=false, Extra="", arbitrary ID) before service starts
+	legacy := Order{
+		ID:       "legacy-order-001",
+		User:     "legacy-user",
+		Key:      "legacy-key",
+		Merchant: "M12",
+		Quantity: 5,
+		Address:  "Legacy Road 1",
+		Cents:    150,
+		Paid:     true,
+		Notified: false,
+		Extra:    "",
+	}
+	_ = mp.Put(context.Background(), legacy)
+
+	// Simulate Notify outage initially
+	var notifyDown atomic.Bool
+	notifyDown.Store(true)
+	mp.notifyHook = func(ctx context.Context, orderID, key, merchant string) (bool, error) {
+		if notifyDown.Load() {
+			return false, ErrUnavailable
+		}
+		return false, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewService(ctx, mp)
+
+	// Replay legacy order by original (User, Key) -> should return the existing legacy order!
+	status, body := doReq(t, srv, "POST", "/orders", map[string]string{
+		"X-User":          "legacy-user",
+		"Idempotency-Key": "legacy-key",
+	}, `{"merchant":"M12","quantity":5,"address":"Legacy Road 1"}`)
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("expected 200/201 replaying legacy order, got %d: %s", status, body)
+	}
+	var got Order
+	_ = json.Unmarshal([]byte(body), &got)
+	if got.ID != "legacy-order-001" {
+		t.Fatalf("expected legacy order ID legacy-order-001, got %s", got.ID)
+	}
+
+	// Let outage last 400ms, then restore Notify
+	time.Sleep(400 * time.Millisecond)
+	notifyDown.Store(false)
+
+	// Within a couple seconds, Notify should succeed and Notified=true should be persisted
+	deadline := time.Now().Add(4 * time.Second)
+	persistedNotified := false
+	for time.Now().Before(deadline) {
+		rows, _ := mp.All(context.Background())
+		for _, r := range rows {
+			if r.ID == "legacy-order-001" && r.Notified {
+				persistedNotified = true
+			}
+		}
+		if persistedNotified {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !persistedNotified {
+		t.Fatalf("expected legacy order to recover notification and persist Notified=true")
+	}
+	if mp.effectiveNotifyCountForOrder("legacy-order-001") != 1 {
+		t.Fatalf("expected 1 effective notify for legacy order, got %d", mp.effectiveNotifyCountForOrder("legacy-order-001"))
+	}
+}
+
+func TestHighConcurrencyAndMultiMerchant(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mp := newMockPlatform()
+	srv := NewService(ctx, mp)
+
+	const numOrders = 24
+	orderIDs := make([]string, numOrders)
+	var wg sync.WaitGroup
+
+	// Concurrently create orders across M01..M12, with duplicate concurrent create retries
+	for i := 0; i < numOrders; i++ {
+		wg.Add(2)
+		merchant := fmt.Sprintf("M%02d", (i%12)+1)
+		user := fmt.Sprintf("user-%d", i%6)
+		key := fmt.Sprintf("idem-%d", i)
+		payload := fmt.Sprintf(`{"merchant":%q,"quantity":%d,"address":"Addr-%d","x_idx":%d}`, merchant, (i%10)+1, i, i)
+
+		for dup := 0; dup < 2; dup++ {
+			go func(idx int) {
+				defer wg.Done()
+				st, body := doReq(t, srv, "POST", "/orders", map[string]string{
+					"X-User":          user,
+					"Idempotency-Key": key,
+				}, payload)
+				if st != http.StatusCreated && st != http.StatusOK {
+					t.Errorf("create %d failed: %d %s", idx, st, body)
+					return
+				}
+				var o Order
+				if err := json.Unmarshal([]byte(body), &o); err == nil {
+					mp.mu.Lock()
+					if orderIDs[idx] != "" && orderIDs[idx] != o.ID {
+						t.Errorf("concurrent create produced different IDs: %s vs %s", orderIDs[idx], o.ID)
+					}
+					orderIDs[idx] = o.ID
+					mp.mu.Unlock()
+				}
+			}(i)
+		}
+	}
+	wg.Wait()
+
+	// Concurrently pay via /pay and /payment-events simultaneously on each order
+	for i := 0; i < numOrders; i++ {
+		id := orderIDs[i]
+		user := fmt.Sprintf("user-%d", i%6)
+		cents := ((i % 10) + 1) * 30
+		wg.Add(3)
+
+		go func(oid, u string) {
+			defer wg.Done()
+			st, _ := doReq(t, srv, "POST", "/orders/"+oid+"/pay", map[string]string{
+				"X-User":          u,
+				"Idempotency-Key": "pay-a-" + oid,
+			}, `{}`)
+			if st != http.StatusOK && st != http.StatusAccepted {
+				t.Errorf("pay-a %s got %d", oid, st)
+			}
+		}(id, user)
+
+		go func(oid, u string) {
+			defer wg.Done()
+			st, _ := doReq(t, srv, "POST", "/orders/"+oid+"/pay", map[string]string{
+				"X-User":          u,
+				"Idempotency-Key": "pay-b-" + oid,
+			}, `{}`)
+			if st != http.StatusOK && st != http.StatusAccepted {
+				t.Errorf("pay-b %s got %d", oid, st)
+			}
+		}(id, user)
+
+		go func(idx int, oid string, c int) {
+			defer wg.Done()
+			evBody := fmt.Sprintf(`{"event_id":"ev-%d","order_id":%q,"cents":%d,"success":true}`, idx, oid, c)
+			st, _ := doReq(t, srv, "POST", "/payment-events", nil, evBody)
+			if st != http.StatusOK {
+				t.Errorf("payment-event %s got %d", oid, st)
+			}
+		}(i, id, cents)
+	}
+	wg.Wait()
+
+	// Concurrently confirm while background notifications are running
+	for i := 0; i < numOrders; i++ {
+		id := orderIDs[i]
+		merchant := fmt.Sprintf("M%02d", (i%12)+1)
+		wg.Add(1)
+		go func(oid, m string) {
+			defer wg.Done()
+			st, _ := doReq(t, srv, "POST", "/orders/"+oid+"/confirm", map[string]string{
+				"X-Merchant": m,
+			}, `{}`)
+			if st != http.StatusOK {
+				t.Errorf("confirm %s got %d", oid, st)
+			}
+		}(id, merchant)
+	}
+	wg.Wait()
+
+	// Wait for all notifications to complete
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		allDone := true
+		rows, _ := mp.All(context.Background())
+		for _, r := range rows {
+			if !r.Paid || !r.Notified || !r.Confirmed {
+				allDone = false
+				break
+			}
+		}
+		if len(rows) == numOrders && allDone {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	for i, id := range orderIDs {
+		if d := mp.effectiveDebitCountForOrder(id); d > 1 {
+			t.Fatalf("order %d (%s) debited %d times (>1)", i, id, d)
+		}
+		if n := mp.effectiveNotifyCountForOrder(id); n != 1 {
+			t.Fatalf("order %d (%s) notified %d times (want 1)", i, id, n)
+		}
+		user := fmt.Sprintf("user-%d", i%6)
+		st, body := doReq(t, srv, "GET", "/orders/"+id, map[string]string{"X-User": user}, "")
+		if st != http.StatusOK {
+			t.Fatalf("get %s got %d", id, st)
+		}
+		var o Order
+		_ = json.Unmarshal([]byte(body), &o)
+		if !o.Paid || !o.Notified || !o.Confirmed {
+			t.Fatalf("order %s final state incomplete: %+v", id, o)
+		}
+	}
+}

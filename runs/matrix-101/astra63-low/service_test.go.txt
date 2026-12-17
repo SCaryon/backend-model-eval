@@ -1,0 +1,98 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type regressionPlatform struct {
+	sync.Mutex
+	row      Order
+	loseAck  bool
+	attempts int
+}
+
+func (p *regressionPlatform) All(context.Context) ([]Order, error) {
+	p.Lock()
+	defer p.Unlock()
+	if p.row.ID == "" {
+		return nil, nil
+	}
+	return []Order{p.row}, nil
+}
+func (p *regressionPlatform) Put(_ context.Context, o Order) error {
+	p.Lock()
+	defer p.Unlock()
+	p.row = o
+	if p.loseAck {
+		p.loseAck = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *regressionPlatform) Debit(context.Context, string, string, int) error {
+	panic("unexpected debit")
+}
+func (p *regressionPlatform) Notify(context.Context, string, string, string) error {
+	p.Lock()
+	defer p.Unlock()
+	p.attempts++
+	if p.attempts == 1 {
+		return ErrUnavailable
+	}
+	return nil
+}
+func TestOrderRecoveryAndEvents(t *testing.T) {
+	p := &regressionPlatform{loseAck: true}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	post := func(path, body string, status int) Order {
+		t.Helper()
+		r := httptest.NewRequest("POST", path, strings.NewReader(body))
+		r.Header.Set("X-User", "u")
+		r.Header.Set("Idempotency-Key", "k")
+		r.Header.Set("X-Request-ID", "test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("got %d want %d", w.Code, status)
+		}
+		var o Order
+		if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	const body = `{"merchant":"M01","quantity":2,"address":"A","meta":{"quantity":3}}`
+	post("/orders", body, 503)
+	o := post("/orders", body, 200)
+	if o.Cents != 60 || o.ID == "" {
+		t.Fatal("invalid recovered order")
+	}
+	post("/orders/"+o.ID+"/pay", `{"cents":60}`, 422)
+	prefix := `{"event_id":"e","order_id":"` + o.ID + `","cents":60,"success":`
+	post("/payment-events", prefix+"null}", 422)
+	post("/payment-events", prefix+"false}", 200)
+	stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h = NewService(ctx, p)
+	post("/payment-events", prefix+"true}", 409)
+	post("/payment-events", prefix+"false}", 200)
+	post("/payment-events", strings.Replace(prefix, `"e"`, `"e2"`, 1)+"true}", 200)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, _ := p.All(ctx)
+		if rows[0].Paid && rows[0].Notified {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("notification not persisted")
+}

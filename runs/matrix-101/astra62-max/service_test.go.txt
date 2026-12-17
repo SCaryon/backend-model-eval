@@ -1,0 +1,438 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testEffect struct {
+	id, merchant string
+	cents        int
+}
+
+type testOrderPlatform struct {
+	mu          sync.Mutex
+	rows        map[string]Order
+	charges     map[string]testEffect
+	receipts    map[string]testEffect
+	writes      int
+	debitCalls  int
+	notifyCalls int
+
+	putLoss, debitLoss string // "before" or "after" the next commit
+	failedReads        int
+	failedNotifies     int
+	holdNotify         chan struct{}
+}
+
+func testPlatformWith(rows ...Order) *testOrderPlatform {
+	p := &testOrderPlatform{
+		rows: make(map[string]Order), charges: make(map[string]testEffect),
+		receipts: make(map[string]testEffect),
+	}
+	for _, o := range rows {
+		p.rows[o.ID] = o
+	}
+	return p
+}
+
+func (p *testOrderPlatform) All(ctx context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failedReads > 0 {
+		p.failedReads--
+		return nil, ErrUnavailable
+	}
+	rows := make([]Order, 0, len(p.rows))
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, ctx.Err()
+}
+
+func (p *testOrderPlatform) Put(ctx context.Context, o Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.writes++
+	loss := p.putLoss
+	p.putLoss = ""
+	if loss != "before" {
+		p.rows[o.ID] = o
+	}
+	if loss != "" {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (p *testOrderPlatform) Debit(ctx context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	p.debitCalls++
+	loss := p.debitLoss
+	p.debitLoss = ""
+	if _, charged := p.charges[key]; !charged && loss != "before" {
+		p.charges[key] = testEffect{id: id, cents: cents}
+	}
+	p.mu.Unlock()
+	if loss != "" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (p *testOrderPlatform) Notify(ctx context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	p.notifyCalls++
+	if p.failedNotifies > 0 {
+		p.failedNotifies--
+		p.mu.Unlock()
+		return ErrUnavailable
+	}
+	if _, sent := p.receipts[key]; !sent {
+		p.receipts[key] = testEffect{id: id, merchant: merchant}
+	}
+	hold := p.holdNotify
+	p.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// Poll only the fake's durable state. Recovery must make progress without HTTP traffic.
+func (p *testOrderPlatform) await(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p.mu.Lock()
+		done := ready()
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for durable state")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+type orderTestClient struct {
+	handler             http.Handler
+	user, merchant, key string
+}
+
+func startOrderTest(t *testing.T, p Platform) (orderTestClient, context.CancelFunc) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	return orderTestClient{NewService(ctx, p), "alice", "M12", "basket"}, stop
+}
+
+func (c orderTestClient) call(method, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("X-Request-ID", "test-request")
+	r.Header.Set("X-User", c.user)
+	r.Header.Set("X-Merchant", c.merchant)
+	r.Header.Set("Idempotency-Key", c.key)
+	w := httptest.NewRecorder()
+	c.handler.ServeHTTP(w, r)
+	return w
+}
+
+func expectOrderResponse(t *testing.T, w *httptest.ResponseRecorder, want int) Order {
+	t.Helper()
+	if w.Code != want {
+		t.Fatalf("status %d, want %d, body %s", w.Code, want, w.Body)
+	}
+	if want >= 400 {
+		var problem map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &problem) != nil || problem["code"] == "" ||
+			problem["request_id"] != "test-request" {
+			t.Fatalf("invalid error response %s", w.Body)
+		}
+		if want == 422 && problem["code"] != "INVALID" || want == 503 && problem["code"] != "UPSTREAM" {
+			t.Fatalf("wrong error code %q", problem["code"])
+		}
+		return Order{}
+	}
+	var o Order
+	if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.ID == "" {
+		t.Fatalf("invalid order response %s", w.Body)
+	}
+	return o
+}
+
+const testCreateBody = `{"merchant":"M12","quantity":2,"address":"A","price":1}`
+
+func TestOrderCreateRetries(t *testing.T) {
+	for _, loss := range []string{"before", "after"} {
+		t.Run(loss, func(t *testing.T) {
+			p := testPlatformWith()
+			p.putLoss = loss
+			c, stop := startOrderTest(t, p)
+			for _, body := range []string{
+				`{"merchant":"M12","quantity":18446744073709551617,"address":"A"}`,
+				`{"meta":{"merchant":"M12","address":"A"},"quantity":2}`,
+				`{"merchant":"M12","quantity":2.0,"address":"A"}`,
+				`{"merchant":"M12","quantity":2,"address":"A","meta":null}`,
+				`{"merchant":"M0:","quantity":2,"address":"A"}`,
+				`{"merchant":"M+1","quantity":2,"address":"A"}`,
+				testCreateBody + ` {}`,
+			} {
+				expectOrderResponse(t, c.call("POST", "/orders", body), 422)
+			}
+			expectOrderResponse(t, c.call("POST", "/orders", testCreateBody), 503)
+			if loss == "after" {
+				changed := strings.Replace(testCreateBody, `"A"`, `"B"`, 1)
+				expectOrderResponse(t, c.call("POST", "/orders", changed), 409)
+			}
+			stop()
+			c, _ = startOrderTest(t, p)
+			retryStatus := 201
+			if loss == "after" {
+				retryStatus = 200
+			}
+			o := expectOrderResponse(t, c.call("POST", "/orders", testCreateBody), retryStatus)
+			replay := `{"address":"A","x_quote":[9],"meta":{"quantity":99},"cents":9,"merchant":"M12","quantity":2}`
+			if got := expectOrderResponse(t, c.call("POST", "/orders", replay), 200); got != o || got.Cents != 60 {
+				t.Fatalf("changed replay: %+v", got)
+			}
+			expectOrderResponse(t, c.call("POST", "/orders", strings.Replace(testCreateBody, `"A"`, `"B"`, 1)), 409)
+			c.user = "bob"
+			expectOrderResponse(t, c.call("GET", "/orders/"+o.ID, ""), 403)
+			if other := expectOrderResponse(t, c.call("POST", "/orders", testCreateBody), 201); other.ID == o.ID {
+				t.Fatal("reused an order across users")
+			}
+			c.user = ""
+			expectOrderResponse(t, c.call("GET", "/orders/"+o.ID, ""), 401)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if len(p.rows) != 2 || p.debitCalls != 0 || p.notifyCalls != 0 {
+				t.Fatal("unexpected orders or side effects")
+			}
+		})
+	}
+}
+
+func TestLegacyOrdersAndDurableEvents(t *testing.T) {
+	old := Order{ID: "legacy", User: "alice", Key: "basket", Merchant: "M12", Quantity: 2, Cents: 60, Address: "A"}
+	p := testPlatformWith(old)
+	c, stop := startOrderTest(t, p)
+	if got := expectOrderResponse(t, c.call("POST", "/orders", testCreateBody), 200); got != old {
+		t.Fatal("legacy replay changed the order")
+	}
+	expectOrderResponse(t, c.call("GET", "/orders/missing", ""), 404)
+	for _, op := range []string{"pay", "confirm"} {
+		for _, body := range []string{`{"cents":60}`, `{"merchant":"M12"}`, `{"meta":[]}`, `null`, `{} {}`} {
+			expectOrderResponse(t, c.call("POST", "/orders/legacy/"+op, body), 422)
+		}
+	}
+	const extensions = `{"meta":{"merchant":"M12","success":"new","nested":[{}]},"x_ui":null}`
+	expectOrderResponse(t, c.call("POST", "/orders/legacy/confirm", extensions), 409)
+	c.merchant = "M01"
+	expectOrderResponse(t, c.call("POST", "/orders/legacy/confirm", extensions), 403)
+	c.merchant = ""
+	expectOrderResponse(t, c.call("POST", "/orders/legacy/confirm", extensions), 401)
+	const events = "/payment-events"
+	const prefix = `{"order_id":"legacy","event_id":"e1",`
+	for _, end := range []string{
+		`"cents":60}`, `"cents":60,"success":null}`, `"cents":60,"success":"false"}`,
+		`"cents":60.0,"success":false}`, `"success":false}`, `"cents":61,"success":false}`,
+		`"meta":{"success":true,"cents":60}}`,
+	} {
+		expectOrderResponse(t, c.call("POST", events, prefix+end), 422)
+	}
+	failure := prefix + `"cents":60,"success":false}`
+	if got := expectOrderResponse(t, c.call("POST", events, failure), 200); got.Paid {
+		t.Fatal("failure marked order paid")
+	}
+	success := `{"success":true,"meta":{"cents":300},"order_id":"legacy","cents":60,"event_id":"e2"}`
+	p.mu.Lock()
+	p.putLoss = "after"
+	p.mu.Unlock()
+	expectOrderResponse(t, c.call("POST", events, success), 503)
+	stop()
+	c, _ = startOrderTest(t, p)
+	p.await(t, func() bool { return p.rows["legacy"].Notified })
+	for _, body := range []string{success, failure, strings.Replace(failure, "e1", "e3", 1)} {
+		if got := expectOrderResponse(t, c.call("POST", events, body), 200); !got.Paid {
+			t.Fatal("an event reversed payment")
+		}
+	}
+	for _, body := range []string{
+		strings.Replace(failure, "false", "true", 1),
+		strings.Replace(success, `"cents":60`, `"cents":59`, 1),
+		strings.Replace(success, "legacy", "another-order", 1),
+	} {
+		expectOrderResponse(t, c.call("POST", events, body), 409)
+	}
+	got := expectOrderResponse(t, c.call("POST", "/orders/legacy/confirm", extensions), 200)
+	if !got.Confirmed || !got.Notified || !got.Paid {
+		t.Fatal("confirmation lost durable state")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.debitCalls != 0 || len(p.receipts) != 1 {
+		t.Fatal("unexpected callback side effects")
+	}
+}
+
+func TestPaymentLossAndNotificationRecovery(t *testing.T) {
+	for _, loss := range []string{"before", "after"} {
+		t.Run(loss, func(t *testing.T) {
+			old := Order{ID: "old", User: "alice", Key: "k", Merchant: "M12", Address: "A", Quantity: 3, Cents: 90}
+			p := testPlatformWith(old)
+			p.debitLoss = loss
+			p.holdNotify = make(chan struct{})
+			c, stop := startOrderTest(t, p)
+			const pay = "/orders/old/pay"
+			start := time.Now()
+			pending := expectOrderResponse(t, c.call("POST", pay, "{}"), 202)
+			if pending.Paid || time.Since(start) >= 500*time.Millisecond {
+				t.Fatal("unknown debit did not return an unpaid order within 500 ms")
+			}
+			stop()
+			c, stop = startOrderTest(t, p)
+			c.key = "different-payment-key"
+			c.user = "bob"
+			expectOrderResponse(t, c.call("POST", pay, `{"meta":{"user":"alice"}}`), 403)
+			c.user = "alice"
+			paid := expectOrderResponse(t, c.call("POST", pay, `{"x_version":2,"meta":{"cents":1}}`), 200)
+			if !paid.Paid {
+				t.Fatal("successful retry did not mark the order paid")
+			}
+			expectOrderResponse(t, c.call("POST", pay, "{}"), 200)
+			expectOrderResponse(t, c.call("POST", "/orders/old/confirm", "{}"), 200)
+			p.await(t, func() bool { return len(p.receipts) == 1 && !p.rows["old"].Notified })
+			stop()
+			p.mu.Lock()
+			p.holdNotify = nil
+			p.failedReads, p.failedNotifies = 1, 1
+			p.putLoss = "before"
+			p.mu.Unlock()
+			_, _ = startOrderTest(t, p)
+			p.await(t, func() bool { return p.rows["old"].Notified })
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !p.rows["old"].Confirmed || p.debitCalls != 2 || len(p.charges) != 1 ||
+				p.notifyCalls < 3 || len(p.receipts) != 1 {
+				t.Fatal("recovery lost state or duplicated a side effect")
+			}
+			for _, effect := range p.charges {
+				if effect.id != old.ID || effect.cents != old.Cents {
+					t.Fatal("wrong charge")
+				}
+			}
+			for _, effect := range p.receipts {
+				if effect.id != old.ID || effect.merchant != old.Merchant {
+					t.Fatal("wrong notification")
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentOrderRetries(t *testing.T) {
+	p := testPlatformWith()
+	c, _ := startOrderTest(t, p)
+	const count = 24
+	var replies [count]*httptest.ResponseRecorder
+	var ids [2]string
+	for _, action := range []string{"create", "pay"} {
+		var wg sync.WaitGroup
+		for i := range replies {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				client := c
+				client.user = "user-" + strconv.Itoa(i%2)
+				if action == "create" {
+					body := strings.Replace(testCreateBody, "M12", []string{"M01", "M12"}[i%2], 1)
+					replies[i] = client.call("POST", "/orders", body)
+					return
+				}
+				client.key = "payment-" + strconv.Itoa(i/2)
+				replies[i] = client.call("POST", "/orders/"+ids[i%2]+"/pay", "{}")
+			}()
+		}
+		wg.Wait()
+		for i, w := range replies {
+			want := 200
+			if action == "create" && w.Code == 201 {
+				want = 201
+			}
+			o := expectOrderResponse(t, w, want)
+			if id := ids[i%2]; id != "" && id != o.ID {
+				t.Fatal("concurrent replay changed the order ID")
+			}
+			ids[i%2] = o.ID
+		}
+	}
+	p.await(t, func() bool { return p.rows[ids[0]].Notified && p.rows[ids[1]].Notified })
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ids[0] == ids[1] || len(p.rows) != 2 || len(p.charges) != 2 || len(p.receipts) != 2 {
+		t.Fatal("orders did not receive independent side effects")
+	}
+}
+
+type pausedOrderPut struct {
+	Platform
+	id               string
+	started, release chan struct{}
+}
+
+func (p *pausedOrderPut) Put(ctx context.Context, o Order) error {
+	if o.ID == p.id {
+		select {
+		case p.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return p.Platform.Put(ctx, o)
+}
+
+func TestPaymentsDuringNotificationWrite(t *testing.T) {
+	busy := Order{ID: "busy", Key: "first", User: "alice", Merchant: "M01", Quantity: 1, Cents: 30, Address: "A", Paid: true}
+	other := Order{ID: "other", Key: "second", User: "alice", Merchant: "M12", Quantity: 2, Cents: 60, Address: "B"}
+	p := testPlatformWith(busy, other)
+	p.debitLoss = "after"
+	store := &pausedOrderPut{p, busy.ID, make(chan struct{}, 1), make(chan struct{})}
+	c, _ := startOrderTest(t, store)
+	defer close(store.release)
+	select {
+	case <-store.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("notification write did not start")
+	}
+	if got := expectOrderResponse(t, c.call("POST", "/orders/busy/pay", "{}"), 200); !got.Paid {
+		t.Fatal("missing durable payment during notification write")
+	}
+	start := time.Now()
+	reply := c.call("POST", "/orders/other/pay", "{}")
+	elapsed := time.Since(start)
+	if pending := expectOrderResponse(t, reply, 202); pending.Paid || elapsed >= 500*time.Millisecond {
+		t.Fatalf("uncertain debit took %v", elapsed)
+	}
+}

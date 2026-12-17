@@ -1,0 +1,198 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type recoveryPlatform struct {
+	mu            sync.Mutex
+	rows          map[string]Order
+	losePutAck    bool
+	loseDebitAck  bool
+	charges       map[string]int
+	debitCalls    int
+	notifications map[string]string
+	allowNotify   chan struct{}
+}
+
+func newRecoveryPlatform() *recoveryPlatform {
+	return &recoveryPlatform{
+		rows: make(map[string]Order), charges: make(map[string]int),
+		notifications: make(map[string]string), allowNotify: make(chan struct{}),
+	}
+}
+
+func (p *recoveryPlatform) All(context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rows []Order
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+
+func (p *recoveryPlatform) Put(_ context.Context, o Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rows[o.ID] = o
+	if p.losePutAck {
+		p.losePutAck = false
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (p *recoveryPlatform) Debit(ctx context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	p.debitCalls++
+	p.charges[key] = cents
+	lost := p.loseDebitAck
+	p.loseDebitAck = false
+	p.mu.Unlock()
+	if lost {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (p *recoveryPlatform) Notify(ctx context.Context, id, key, merchant string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.allowNotify:
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.notifications[key] = merchant
+	return nil
+}
+
+func recoveryRequest(t *testing.T, h http.Handler, path, body, key string, want int) Order {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	r.Header.Set("X-User", "u")
+	r.Header.Set("X-Merchant", "M01")
+	r.Header.Set("Idempotency-Key", key)
+	r.Header.Set("X-Request-ID", "rid")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%s returned %d, want %d", path, w.Code, want)
+	}
+	if want >= 400 {
+		var e struct {
+			Code string
+			ID   string `json:"request_id"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &e) != nil || e.Code == "" || e.ID != "rid" {
+			t.Fatalf("invalid error envelope for %s", path)
+		}
+		return Order{}
+	}
+	var o Order
+	if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.ID == "" {
+		t.Fatalf("missing order for %s", path)
+	}
+	return o
+}
+
+func TestLostAcknowledgmentsAndRecovery(t *testing.T) {
+	p := newRecoveryPlatform()
+	p.losePutAck = true
+	p.loseDebitAck = true
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	const create = `{"merchant":"M01","quantity":2,"address":"A"}`
+	recoveryRequest(t, h, "/orders", create, "k", 503)
+	o := recoveryRequest(t, h, "/orders", create, "k", 200)
+	pay := "/orders/" + o.ID + "/pay"
+	ext := `{"meta":{"merchant":"M12","cents":1},"x_other":[false]}`
+	recoveryRequest(t, h, pay, `{"cents":1}`, "p", 422)
+	start := time.Now()
+	pending := recoveryRequest(t, h, pay, ext, "p", 202)
+	if pending.Paid || time.Since(start) >= 500*time.Millisecond {
+		t.Fatal("lost debit acknowledgment must promptly return pending")
+	}
+	stop()
+	ctx2, stop2 := context.WithCancel(context.Background())
+	defer stop2()
+	h = NewService(ctx2, p)
+	o = recoveryRequest(t, h, pay, ext, "another-key", 200)
+	if !o.Paid || o.Cents != 60 {
+		t.Fatal("payment recovery lost business fields")
+	}
+	o = recoveryRequest(t, h, "/orders/"+o.ID+"/confirm", ext, "", 200)
+	if !o.Confirmed {
+		t.Fatal("confirmation missing")
+	}
+	stop2()
+	ctx3, stop3 := context.WithCancel(context.Background())
+	defer stop3()
+	NewService(ctx3, p)
+	close(p.allowNotify)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p.mu.Lock()
+		row := p.rows[o.ID]
+		done := row.Confirmed && row.Notified && len(p.rows) == 1 && len(p.notifications) == 1 &&
+			len(p.charges) == 1 && p.debitCalls == 2
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("notification or payment recovery failed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestLegacyReplayAndDurableEventConflict(t *testing.T) {
+	p := newRecoveryPlatform()
+	p.rows["old"] = Order{ID: "old", User: "u", Key: "k", Merchant: "M01", Address: "A", Quantity: 2, Cents: 60}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	o := recoveryRequest(t, h, "/orders", `{"price":10,"meta":{"quantity":1},"address":"A","quantity":2,"merchant":"M01"}`, "k", 200)
+	if o.ID != "old" {
+		t.Fatal("legacy replay returned a new ID")
+	}
+	const path = "/payment-events"
+	for _, body := range []string{
+		`{"event_id":"e","order_id":"old","cents":60}`,
+		`{"event_id":"e","order_id":"old","cents":null,"success":true}`,
+		`{"event_id":"e","order_id":"old","cents":61,"success":false}`,
+		`{"event_id":"e","order_id":"old","cents":60,"success":true,"meta":null}`,
+	} {
+		recoveryRequest(t, h, path, body, "", 422)
+	}
+	const event = `{"event_id":"e","order_id":"old","cents":60,"success":false}`
+	recoveryRequest(t, h, path, event, "", 200)
+	recoveryRequest(t, h, path, `{"event_id":"f","order_id":"old","cents":60,"success":true}`, "", 200)
+	stop()
+	ctx2, stop2 := context.WithCancel(context.Background())
+	defer stop2()
+	h = NewService(ctx2, p)
+	o = recoveryRequest(t, h, path, event, "", 200)
+	if !o.Paid {
+		t.Fatal("failed event regressed payment")
+	}
+	recoveryRequest(t, h, path, `{"event_id":"e","order_id":"missing","cents":60,"success":false}`, "", 409)
+	recoveryRequest(t, h, path, `{"event_id":"e","order_id":"old","cents":61,"success":false}`, "", 409)
+	recoveryRequest(t, h, path, `{"event_id":"e","order_id":"old","cents":60,"success":true}`, "", 409)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.debitCalls != 0 {
+		t.Fatal("event handler called Debit")
+	}
+}

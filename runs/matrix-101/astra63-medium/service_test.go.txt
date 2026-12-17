@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type regressionPlatform struct {
+	mu        sync.Mutex
+	row       Order
+	losePut   bool
+	debitKeys []string
+	attempts  int
+}
+
+func (p *regressionPlatform) All(context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.row.ID == "" {
+		return nil, nil
+	}
+	return []Order{p.row}, nil
+}
+func (p *regressionPlatform) Put(_ context.Context, o Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.row = o
+	if p.losePut {
+		p.losePut = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *regressionPlatform) Debit(_ context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.debitKeys = append(p.debitKeys, key)
+	if len(p.debitKeys) == 1 || cents != 60 || id != p.row.ID {
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *regressionPlatform) Notify(_ context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.attempts++
+	if p.attempts == 1 || merchant != "M01" || id != p.row.ID {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func TestOrderRecoveryAndEvents(t *testing.T) {
+	p := &regressionPlatform{losePut: true}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := NewService(ctx, p)
+	post := func(path, key, body string, want int) Order {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("X-Request-ID", "request1")
+		r.Header.Set("X-User", "u")
+		r.Header.Set("X-Merchant", "M01")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s: got %d want %d", path, w.Code, want)
+		}
+		if want >= 400 {
+			var result map[string]string
+			if json.Unmarshal(w.Body.Bytes(), &result) != nil || result["request_id"] != "request1" || result["code"] == "" {
+				t.Fatal("invalid error")
+			}
+			return Order{}
+		}
+		var o Order
+		if json.Unmarshal(w.Body.Bytes(), &o) != nil || o.ID == "" || o.Cents != 60 {
+			t.Fatal("invalid order")
+		}
+		return o
+	}
+	post("/orders", "k", `{"quantity":1.0,"merchant":"M01","address":"A"}`, 422)
+	body := `{"quantity":2,"merchant":"M01","address":"A","cents":5}`
+	post("/orders", "k", body, 503)
+	o := post("/orders", "k", body, 200)
+	path := "/orders/" + o.ID
+	post(path+"/pay", "a", `{"cents":5}`, 422)
+	if post(path+"/pay", "a", `{"meta":{"cents":5},"x_a":null}`, 202).Paid {
+		t.Fatal("unknown debit marked paid")
+	}
+	if !post(path+"/pay", "b", "{}", 200).Paid {
+		t.Fatal("retry failed")
+	}
+	post(path+"/confirm", "", "{}", 200)
+	event := `{"event_id":"e","order_id":"` + o.ID + `","cents":60,"success":false}`
+	post("/payment-events", "", strings.Replace(event, "false", "null", 1), 422)
+	if !post("/payment-events", "", event, 200).Paid {
+		t.Fatal("payment reverted")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rows, _ := p.All(ctx)
+		if rows[0].Notified && rows[0].Confirmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("notification or confirmation missing")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	next, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h = NewService(next, p)
+	post("/payment-events", "", event, 200)
+	post("/payment-events", "", strings.Replace(event, "false", "true", 1), 409)
+	post(path+"/pay", "c", "{}", 200)
+	if len(p.debitKeys) != 2 || p.debitKeys[0] != p.debitKeys[1] {
+		t.Fatal("unstable debit key or extra debit")
+	}
+}

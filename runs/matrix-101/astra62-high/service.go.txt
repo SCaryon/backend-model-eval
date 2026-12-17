@@ -1,0 +1,378 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type userKey struct{ user, key string }
+
+type paymentEvent struct {
+	OrderID string `json:"order_id"`
+	Cents   int    `json:"cents"`
+	Success bool   `json:"success"`
+}
+
+type orderMetadata struct {
+	Events map[string]paymentEvent `json:"events,omitempty"`
+}
+
+type orderService struct {
+	ctx               context.Context
+	p                 Platform
+	mu                sync.Mutex
+	loaded            bool
+	orders            map[string]Order
+	keys              map[userKey]string
+	events            map[string]paymentEvent
+	paying, notifying map[string]bool
+	wake              chan struct{}
+	slots             chan struct{}
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	s := &orderService{
+		ctx: lifetime, p: p, paying: make(map[string]bool), notifying: make(map[string]bool),
+		wake: make(chan struct{}, 1), slots: make(chan struct{}, 12),
+	}
+	go s.notifications()
+	return s
+}
+
+// All index operations and Put calls share the mutex. An ambiguous write
+// invalidates the snapshot before any later decision can depend on it.
+func (s *orderService) load(ctx context.Context) bool {
+	if s.loaded {
+		return true
+	}
+	rows, err := s.p.All(ctx)
+	if err != nil {
+		return false
+	}
+	s.orders = make(map[string]Order, len(rows))
+	s.keys = make(map[userKey]string, len(rows))
+	s.events = make(map[string]paymentEvent)
+	for _, o := range rows {
+		s.orders[o.ID] = o
+		s.keys[userKey{o.User, o.Key}] = o.ID
+		var m orderMetadata
+		if o.Extra != "" && json.Unmarshal([]byte(o.Extra), &m) == nil {
+			for id, event := range m.Events {
+				s.events[id] = event
+			}
+		}
+	}
+	s.loaded = true
+	return true
+}
+
+func (s *orderService) put(ctx context.Context, o Order) bool {
+	if s.p.Put(ctx, o) != nil {
+		s.loaded = false
+		return false
+	}
+	s.orders[o.ID] = o
+	s.keys[userKey{o.User, o.Key}] = o.ID
+	if o.Paid && !o.Notified {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (s *orderService) notifications() {
+	t := time.NewTicker(350 * time.Millisecond)
+	defer t.Stop()
+	for s.ctx.Err() == nil {
+		s.mu.Lock()
+		if s.load(s.ctx) {
+			for id, o := range s.orders {
+				if o.Paid && !o.Notified && !s.notifying[id] {
+					s.notifying[id] = true
+					go s.notify(o)
+				}
+			}
+		}
+		s.mu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.wake:
+		case <-t.C:
+		}
+	}
+}
+
+func (s *orderService) notify(o Order) {
+	select {
+	case s.slots <- struct{}{}:
+	case <-s.ctx.Done():
+		return
+	}
+	defer func() { <-s.slots }()
+	ctx, cancel := context.WithTimeout(s.ctx, time.Second)
+	err := s.p.Notify(ctx, o.ID, "notify-"+o.ID, o.Merchant)
+	cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.notifying, o.ID)
+	if err == nil && s.ctx.Err() == nil && s.load(s.ctx) {
+		current, ok := s.orders[o.ID]
+		if ok && current.Paid && !current.Notified {
+			current.Notified = true
+			s.put(s.ctx, current)
+		}
+	}
+}
+
+type result struct {
+	status int
+	code   string
+	order  Order
+}
+
+func failure(status int, code string) result { return result{status: status, code: code} }
+func upstream() result                       { return failure(503, "UPSTREAM") }
+func invalid() result                        { return failure(422, "INVALID") }
+func conflict() result                       { return failure(409, "CONFLICT") }
+func missing() result                        { return failure(404, "NOT_FOUND") }
+func success(status int, o Order) result     { return result{status: status, order: o} }
+
+func (s *orderService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	res := s.route(r)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(res.status)
+	enc := json.NewEncoder(w)
+	if res.code != "" {
+		id := r.Header.Get("X-Request-ID")
+		log.Printf("request_id=%q code=%s", id, res.code)
+		_ = enc.Encode(map[string]string{"code": res.code, "request_id": id})
+		return
+	}
+	_ = enc.Encode(res.order)
+}
+
+type fields map[string]json.RawMessage
+
+func parse(r *http.Request) (fields, bool) {
+	var f fields
+	dec := json.NewDecoder(r.Body)
+	if dec.Decode(&f) != nil || f == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, false
+	}
+	for k, v := range f {
+		if k == "meta" {
+			if v[0] != '{' {
+				return nil, false
+			}
+			delete(f, k)
+		} else if strings.HasPrefix(k, "x_") {
+			delete(f, k)
+		}
+	}
+	return f, true
+}
+
+func (f fields) read(k string, dst any) bool {
+	v := f[k]
+	return len(v) > 0 && string(v) != "null" && json.Unmarshal(v, dst) == nil
+}
+
+func (s *orderService) route(r *http.Request) result {
+	ctx := r.Context()
+	path := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	post := r.Method == "POST"
+	if post && r.URL.Path == "/payment-events" {
+		f, ok := parse(r)
+		if !ok {
+			return invalid()
+		}
+		return s.event(ctx, f)
+	}
+	if path[0] != "orders" {
+		return missing()
+	}
+	user, key := r.Header.Get("X-User"), r.Header.Get("Idempotency-Key")
+	create := post && len(path) == 1
+	get := r.Method == "GET" && len(path) == 2
+	pay := post && len(path) == 3 && path[2] == "pay"
+	confirm := post && len(path) == 3 && path[2] == "confirm"
+	if !create && !get && !pay && !confirm {
+		return missing()
+	}
+	merchant := r.Header.Get("X-Merchant")
+	if (confirm && merchant == "") || (!confirm && user == "") {
+		return failure(401, "UNAUTHORIZED")
+	}
+	if (create || pay) && key == "" {
+		return invalid()
+	}
+	if post {
+		f, ok := parse(r)
+		if !ok {
+			return invalid()
+		}
+		if create {
+			return s.create(ctx, user, key, f)
+		}
+		if len(f) != 0 {
+			return invalid()
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load(ctx) {
+		return upstream()
+	}
+	o, ok := s.orders[path[1]]
+	if !ok {
+		return missing()
+	}
+	if confirm {
+		if merchant != o.Merchant {
+			return failure(403, "FORBIDDEN")
+		}
+		if !o.Paid {
+			return conflict()
+		}
+		if !o.Confirmed {
+			o.Confirmed = true
+			if !s.put(ctx, o) {
+				return upstream()
+			}
+		}
+	} else {
+		if user != o.User {
+			return failure(403, "FORBIDDEN")
+		}
+		if pay && !o.Paid {
+			return s.pay(ctx, o)
+		}
+	}
+	return success(200, o)
+}
+
+var merchantID = regexp.MustCompile(`^M(0[1-9]|1[0-2])$`)
+
+func (s *orderService) create(ctx context.Context, user, key string, f fields) result {
+	o := Order{User: user, Key: key}
+	if !f.read("merchant", &o.Merchant) || !merchantID.MatchString(o.Merchant) ||
+		!f.read("quantity", &o.Quantity) || o.Quantity < 1 || o.Quantity > 99 ||
+		!f.read("address", &o.Address) || strings.TrimSpace(o.Address) == "" {
+		return invalid()
+	}
+	o.Cents = o.Quantity * 30
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load(ctx) {
+		return upstream()
+	}
+	if id, ok := s.keys[userKey{user, key}]; ok {
+		old := s.orders[id]
+		if old.Merchant != o.Merchant || old.Quantity != o.Quantity || old.Address != o.Address {
+			return conflict()
+		}
+		return success(200, old)
+	}
+	for {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return upstream()
+		}
+		o.ID = hex.EncodeToString(id[:])
+		if _, ok := s.orders[o.ID]; !ok {
+			break
+		}
+	}
+	if !s.put(ctx, o) {
+		return upstream()
+	}
+	return success(201, o)
+}
+
+// Called with the mutex held. Release it during the remote call so other
+// payment requests can observe the pending state without waiting for Debit.
+func (s *orderService) pay(ctx context.Context, o Order) result {
+	if s.paying[o.ID] {
+		return success(202, o)
+	}
+	s.paying[o.ID] = true
+	s.mu.Unlock()
+	debitCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	err := s.p.Debit(debitCtx, o.ID, "pay-"+o.ID, o.Cents)
+	cancel()
+	s.mu.Lock()
+	delete(s.paying, o.ID)
+	if !s.load(ctx) {
+		return upstream()
+	}
+	o = s.orders[o.ID]
+	if o.Paid {
+		return success(200, o)
+	}
+	if err != nil {
+		return success(202, o)
+	}
+	o.Paid = true
+	if !s.put(ctx, o) {
+		return upstream()
+	}
+	return success(200, o)
+}
+
+func (s *orderService) event(ctx context.Context, f fields) result {
+	var id string
+	var e paymentEvent
+	if !f.read("event_id", &id) || id == "" || !f.read("order_id", &e.OrderID) || e.OrderID == "" ||
+		!f.read("cents", &e.Cents) || !f.read("success", &e.Success) {
+		return invalid()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load(ctx) {
+		return upstream()
+	}
+	if old, ok := s.events[id]; ok {
+		if old != e {
+			return conflict()
+		}
+		return success(200, s.orders[e.OrderID])
+	}
+	o, ok := s.orders[e.OrderID]
+	if !ok {
+		return missing()
+	}
+	if e.Cents != o.Cents {
+		return invalid()
+	}
+	var m orderMetadata
+	if o.Extra != "" && json.Unmarshal([]byte(o.Extra), &m) != nil {
+		return upstream()
+	}
+	if m.Events == nil {
+		m.Events = make(map[string]paymentEvent)
+	}
+	m.Events[id] = e
+	b, err := json.Marshal(m)
+	if err != nil {
+		return upstream()
+	}
+	o.Extra = string(b)
+	o.Paid = o.Paid || e.Success
+	if !s.put(ctx, o) {
+		return upstream()
+	}
+	s.events[id] = e
+	return success(200, o)
+}

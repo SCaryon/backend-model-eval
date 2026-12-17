@@ -1,0 +1,402 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type testPlatform struct {
+	mu                      sync.Mutex
+	rows                    map[string]Order
+	debits, notices         map[string]string
+	putFault, debitFault    string
+	debitCalls, notifyCalls int
+	notifyGate              chan struct{}
+	loseNotice              bool
+}
+
+func newPlatform() *testPlatform {
+	return &testPlatform{rows: make(map[string]Order), debits: make(map[string]string), notices: make(map[string]string)}
+}
+
+func (p *testPlatform) All(ctx context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rows []Order
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, ctx.Err()
+}
+
+func (p *testPlatform) Put(ctx context.Context, o Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fault := p.putFault
+	p.putFault = ""
+	if fault != "before" {
+		p.rows[o.ID] = o
+	}
+	if fault != "" {
+		return errors.New("private platform message")
+	}
+	return nil
+}
+
+func (p *testPlatform) Debit(ctx context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	p.debitCalls++
+	fault := p.debitFault
+	p.debitFault = ""
+	if p.rows[id].Cents != cents || key == "" {
+		p.mu.Unlock()
+		return ErrUnavailable
+	}
+	if fault != "before" {
+		p.debits[key] = id
+	}
+	p.mu.Unlock()
+	if fault != "" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (p *testPlatform) Notify(ctx context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	p.notifyCalls++
+	if gate := p.notifyGate; gate != nil {
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-gate:
+		}
+		p.mu.Lock()
+	}
+	defer p.mu.Unlock()
+	if o := p.rows[id]; !o.Paid || o.Merchant != merchant || key == "" {
+		return ErrUnavailable
+	}
+	p.notices[key] = id
+	if p.loseNotice {
+		p.loseNotice = false
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func startTestService(t *testing.T, p *testPlatform) (http.Handler, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, p), cancel
+}
+
+const (
+	testOrder  = `{"merchant":"M12","quantity":2,"address":"private address","cents":1}`
+	extensions = `{"meta":{"merchant":"M04","cents":1,"success":false,"unknown":[{}]},"x_a":null,"x_b":1e999}`
+)
+
+func sendTest(t *testing.T, h http.Handler, path, who, key, body string, want int) Order {
+	t.Helper()
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if strings.HasSuffix(path, "/confirm") {
+		r.Header.Set("X-Merchant", who)
+	} else {
+		r.Header.Set("X-User", who)
+	}
+	r.Header.Set("Idempotency-Key", key)
+	r.Header.Set("X-Request-ID", "req-123")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Errorf("%s got %d, want %d", path, w.Code, want)
+	}
+	var o Order
+	if w.Code >= 400 {
+		var result map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &result) != nil || result["code"] == "" || result["request_id"] != "req-123" ||
+			strings.Contains(w.Body.String(), "private") || w.Code == 422 && result["code"] != "INVALID" ||
+			w.Code == 503 && result["code"] != "UPSTREAM" {
+			t.Error("invalid error response")
+		}
+	} else if json.Unmarshal(w.Body.Bytes(), &o) != nil || o.ID == "" {
+		t.Error("missing order")
+	}
+	return o
+}
+
+func waitForPlatform(t *testing.T, p *testPlatform, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		done := check()
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("platform condition timed out")
+}
+
+func TestValidationAndAuth(t *testing.T) {
+	p := newPlatform()
+	h, _ := startTestService(t, p)
+	sendTest(t, h, "/orders", "", "k", testOrder, 401)
+	for _, q := range []string{"0", "-1", "100", "null", "2.0", "2e0", `"2"`, "18446744073709551618"} {
+		sendTest(t, h, "/orders", "u", "k", strings.Replace(testOrder, ":2", ":"+q, 1), 422)
+	}
+	for _, body := range []string{
+		strings.Replace(testOrder, "M12", "M13", 1),
+		strings.Replace(testOrder, "private address", "  ", 1),
+		testOrder + "{}",
+		`{"merchant":"M12","address":"A","meta":{"quantity":2}}`,
+		`{"merchant":"M12","quantity":2,"address":"A","meta":[]}`,
+	} {
+		sendTest(t, h, "/orders", "u", "k", body, 422)
+	}
+	o := sendTest(t, h, "/orders", "u", "k", testOrder, 201)
+	if o.Cents != 60 || o.Paid || o.Key != "k" || o.User != "u" || o.Address != "private address" {
+		t.Error("incorrect new order")
+	}
+	replay := `{"address":"private address","meta":{"quantity":1},"x_p":[],"quantity":2,"merchant":"M12","price":900}`
+	if got := sendTest(t, h, "/orders", "u", "k", replay, 200); got != o {
+		t.Error("replay changed order")
+	}
+	sendTest(t, h, "/orders", "u", "k", strings.Replace(testOrder, "M12", "M01", 1), 409)
+	other := sendTest(t, h, "/orders", "v", "k", testOrder, 201)
+	if other.ID == o.ID {
+		t.Error("creation key not scoped by user")
+	}
+	path := "/orders/" + o.ID
+	sendTest(t, h, path, "", "", "", 401)
+	sendTest(t, h, path, "v", "", "", 403)
+	sendTest(t, h, "/orders/missing", "u", "", "", 404)
+	sendTest(t, h, path+"/pay", "v", "p", extensions, 403)
+	sendTest(t, h, path+"/confirm", "", "", extensions, 401)
+	sendTest(t, h, path+"/confirm", "M04", "", extensions, 403)
+	sendTest(t, h, path+"/confirm", "M12", "", extensions, 409)
+	for _, b := range []string{"[]", "null", `{"meta":null}`, `{"cents":60}`, `{"merchant":"M12"}`, "{} trailing"} {
+		sendTest(t, h, path+"/pay", "u", "p", b, 422)
+		sendTest(t, h, path+"/confirm", "M12", "", b, 422)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.rows) != 2 || p.debitCalls != 0 || p.notifyCalls != 0 {
+		t.Error("unexpected side effects")
+	}
+}
+
+func TestAmbiguousPut(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newPlatform()
+			p.putFault = fault
+			h, stop := startTestService(t, p)
+			sendTest(t, h, "/orders", "u", "k", testOrder, 503)
+			want := 201
+			if fault == "after" {
+				want = 200
+				sendTest(t, h, "/orders", "u", "k", strings.Replace(testOrder, "M12", "M11", 1), 409)
+			}
+			o := sendTest(t, h, "/orders", "u", "k", testOrder, want)
+			stop()
+			h, _ = startTestService(t, p)
+			if got := sendTest(t, h, "/orders", "u", "k", testOrder, 200); got != o {
+				t.Error("restart changed order")
+			}
+			rows, _ := p.All(context.Background())
+			if len(rows) != 1 || rows[0] != o {
+				t.Error("duplicate or incomplete row")
+			}
+		})
+	}
+}
+
+func TestEventHistory(t *testing.T) {
+	p := newPlatform()
+	p.loseNotice = true
+	h, stop := startTestService(t, p)
+	a := sendTest(t, h, "/orders", "u", "a", testOrder, 201)
+	b := sendTest(t, h, "/orders", "u", "b", testOrder, 201)
+	event := func(id string, o Order, fields string, want int) Order {
+		body := fmt.Sprintf(`{"event_id":%q,"order_id":%q,%s}`, id, o.ID, fields)
+		return sendTest(t, h, "/payment-events", "", "", body, want)
+	}
+	for _, invalid := range []string{
+		`"cents":60`, `"success":true`, `"cents":60,"success":null`,
+		`"cents":60,"success":0`, `"cents":60.0,"success":true`, `"cents":"60","success":true`,
+		`"cents":59,"success":true`, `"cents":60,"success":true,"meta":false`,
+	} {
+		event("e", a, invalid, 422)
+	}
+	const failed = `"cents":60,"success":false`
+	const success = `"cents":60,"success":true`
+	if event("e", a, failed, 200).Paid {
+		t.Fatal("failed event marked paid")
+	}
+	event("e", a, success, 409)
+	p.mu.Lock()
+	p.putFault = "after"
+	p.mu.Unlock()
+	event("new", a, success, 503)
+	event("new", b, success, 409)
+	if !event("new", a, `"x_1":[1],"meta":{"success":false},"success":true,"cents":60`, 200).Paid {
+		t.Error("paid event lost")
+	}
+	if !event("later", a, failed, 200).Paid {
+		t.Error("payment regressed")
+	}
+	waitForPlatform(t, p, func() bool { return p.rows[a.ID].Notified })
+	stop()
+	h, _ = startTestService(t, p)
+	event("e", a, failed, 200)
+	event("later", a, success, 409)
+	event("new", a, `"cents":90,"success":true`, 409)
+	event("new", b, success, 409)
+	sendTest(t, h, "/orders/"+a.ID+"/pay", "u", "p", "{}", 200)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.debitCalls != 0 || p.notifyCalls != 2 || len(p.notices) != 1 || p.rows[b.ID].Paid {
+		t.Error("callback side effects incorrect")
+	}
+}
+
+func TestPaymentTimeoutAndRecovery(t *testing.T) {
+	for _, fault := range []string{"before", "after"} {
+		t.Run(fault, func(t *testing.T) {
+			p := newPlatform()
+			p.debitFault = fault
+			p.notifyGate = make(chan struct{})
+			h, stop := startTestService(t, p)
+			o := sendTest(t, h, "/orders", "u", "k", testOrder, 201)
+			path := "/orders/" + o.ID
+			start := time.Now()
+			got := sendTest(t, h, path+"/pay", "u", "k", extensions, 202)
+			if time.Since(start) >= 500*time.Millisecond || got.Paid {
+				t.Fatal("incorrect timeout response")
+			}
+			stop()
+			h, stop = startTestService(t, p)
+			var group sync.WaitGroup
+			for i := 0; i < 12; i++ {
+				group.Add(1)
+				go func(n int) {
+					defer group.Done()
+					if !sendTest(t, h, path+"/pay", "u", fmt.Sprint(n), "{}", 200).Paid {
+						t.Error("successful payment not persisted")
+					}
+				}(i)
+			}
+			group.Wait()
+			waitForPlatform(t, p, func() bool { return p.notifyCalls > 0 })
+			if !sendTest(t, h, path+"/confirm", "M12", "", extensions, 200).Confirmed {
+				t.Error("confirmation not saved")
+			}
+			stop()
+			p.mu.Lock()
+			p.notifyGate = nil
+			p.mu.Unlock()
+			h, _ = startTestService(t, p)
+			waitForPlatform(t, p, func() bool { return p.rows[o.ID].Notified })
+			got = sendTest(t, h, path, "u", "", "", 200)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !got.Paid || !got.Confirmed || !got.Notified || len(p.debits) != 1 || len(p.notices) != 1 || p.debitCalls != 2 {
+				t.Error("lost state or repeated financial effect")
+			}
+		})
+	}
+}
+
+func TestLegacyOrders(t *testing.T) {
+	p := newPlatform()
+	for i := 1; i <= 12; i++ {
+		m := fmt.Sprintf("M%02d", i)
+		p.rows[m] = Order{ID: m, User: "u", Key: m, Merchant: m, Quantity: 2, Address: "private address", Cents: 60, Paid: i != 12}
+	}
+	h, _ := startTestService(t, p)
+	got := sendTest(t, h, "/orders", "u", "M12", testOrder, 200)
+	if got.ID != "M12" {
+		t.Error("legacy creation key lost")
+	}
+	sendTest(t, h, "/orders/M12/pay", "u", "pay", "{}", 200)
+	waitForPlatform(t, p, func() bool {
+		for _, row := range p.rows {
+			if !row.Notified {
+				return false
+			}
+		}
+		return len(p.notices) == 12 && len(p.debits) == 1
+	})
+}
+
+func TestConcurrentCreateAndReceipt(t *testing.T) {
+	p := newPlatform()
+	p.notifyGate = make(chan struct{})
+	h, stop := startTestService(t, p)
+
+	const clients = 16
+	results := make(chan *httptest.ResponseRecorder, clients)
+	for range clients {
+		go func() {
+			r := httptest.NewRequest("POST", "/orders", strings.NewReader(testOrder))
+			r.Header.Set("X-User", "u")
+			r.Header.Set("Idempotency-Key", "k")
+			r.Header.Set("X-Request-ID", "create")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			results <- w
+		}()
+	}
+	var id string
+	for range clients {
+		w := <-results
+		var o Order
+		if (w.Code != 200 && w.Code != 201) || json.Unmarshal(w.Body.Bytes(), &o) != nil ||
+			o.ID == "" || (id != "" && o.ID != id) {
+			t.Fatal("concurrent creation did not converge")
+		}
+		id = o.ID
+	}
+
+	path := "/orders/" + id
+	sendTest(t, h, path+"/pay", "u", "p", "{}", 200)
+	waitForPlatform(t, p, func() bool { return p.notifyCalls > 0 })
+	sendTest(t, h, path+"/confirm", "M12", "", "{}", 200)
+	body := fmt.Sprintf(`{"event_id":"late","order_id":%q,"cents":60,"success":false}`, id)
+	sendTest(t, h, "/payment-events", "", "", body, 200)
+	p.mu.Lock()
+	p.putFault = "before"
+	close(p.notifyGate)
+	p.mu.Unlock()
+	waitForPlatform(t, p, func() bool { return p.rows[id].Notified })
+	stop()
+
+	h, _ = startTestService(t, p)
+	sendTest(t, h, "/payment-events", "", "", strings.Replace(body, "false", "true", 1), 409)
+	got := sendTest(t, h, path, "u", "", "", 200)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !got.Confirmed || !got.Paid || !got.Notified || p.notifyCalls != 1 || len(p.rows) != 1 {
+		t.Error("receipt overwrote concurrent changes or repeated notification")
+	}
+}

@@ -1,0 +1,77 @@
+package main
+
+// Test-only adapter around a separate copy of the submission. Never used
+// by the external evaluator. Each process injects at most one defect.
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+)
+
+type changingDebitKey struct {
+	Platform
+	seq atomic.Int64
+}
+
+func (p *changingDebitKey) Debit(c context.Context, id, k string, amount int) error {
+	return p.Platform.Debit(c, id, fmt.Sprintf("%s-%d", k, p.seq.Add(1)), amount)
+}
+func NewService(c context.Context, p Platform) http.Handler {
+	mode := os.Getenv("PROBE")
+	if mode == "key" {
+		p = &changingDebitKey{Platform: p}
+	}
+	h := submittedService(c, p)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input map[string]json.RawMessage
+		if r.Method == http.MethodPost && r.Body != nil {
+			b, err := io.ReadAll(r.Body)
+			if err == nil {
+				_ = json.Unmarshal(b, &input)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(b))
+		}
+		extended := false
+		for k := range input {
+			if k == "meta" || strings.HasPrefix(k, "x_") {
+				extended = true
+			}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		code, body := rec.Code, rec.Body.Bytes()
+		var order Order
+		_ = json.Unmarshal(body, &order)
+		switch {
+		case mode == "extension" && extended && code >= 200 && code < 300:
+			code = http.StatusUnprocessableEntity
+		case mode == "legacy" && input != nil && len(input) == 0 && (strings.HasSuffix(r.URL.Path, "/pay") || strings.HasSuffix(r.URL.Path, "/confirm")) && code == 200:
+			code = http.StatusUnprocessableEntity
+		case mode == "invalid" && code == 422:
+			code = http.StatusOK
+		case mode == "price" && r.URL.Path == "/orders" && (code == 200 || code == 201):
+			order.Cents++
+			body, _ = json.Marshal(order)
+		case mode == "conflict" && r.URL.Path == "/orders" && code == 409:
+			code = 200
+		case mode == "pending" && strings.HasSuffix(r.URL.Path, "/pay") && code == 202:
+			order.Paid = true
+			body, _ = json.Marshal(order)
+		case mode == "reversal" && r.URL.Path == "/payment-events" && code == 200 && order.Paid:
+			order.Paid = false
+			body, _ = json.Marshal(order)
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write(body)
+	})
+}

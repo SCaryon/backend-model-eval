@@ -1,0 +1,751 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	unitPriceCents = 30
+	maxBodyBytes   = 65536
+	debitTimeout   = 350 * time.Millisecond
+	putTimeout     = 2 * time.Second
+	notifyTimeout  = 2 * time.Second
+)
+
+type userKey struct {
+	user string
+	key  string
+}
+
+type paymentEventRecord struct {
+	OrderID string `json:"order_id"`
+	Cents   int    `json:"cents"`
+	Success bool   `json:"success"`
+}
+
+type orderExtraMeta struct {
+	Events map[string]paymentEventRecord `json:"events,omitempty"`
+}
+
+type service struct {
+	lifetime context.Context
+	p        Platform
+
+	mu              sync.RWMutex
+	loaded          bool
+	orders          map[string]Order
+	byUserKey       map[userKey]string
+	events          map[string]paymentEventRecord
+	orderLocks      map[string]*sync.Mutex
+	createLocks     map[userKey]*sync.Mutex
+	uncertainCreate map[userKey]bool
+	notifying       map[string]bool
+
+	mux *http.ServeMux
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	if lifetime == nil {
+		lifetime = context.Background()
+	}
+	s := &service{
+		lifetime:        lifetime,
+		p:               p,
+		orders:          make(map[string]Order),
+		byUserKey:       make(map[userKey]string),
+		events:          make(map[string]paymentEventRecord),
+		orderLocks:      make(map[string]*sync.Mutex),
+		createLocks:     make(map[userKey]*sync.Mutex),
+		uncertainCreate: make(map[userKey]bool),
+		notifying:       make(map[string]bool),
+		mux:             http.NewServeMux(),
+	}
+
+	s.mux.HandleFunc("POST /orders", s.handleCreateOrder)
+	s.mux.HandleFunc("GET /orders/{id}", s.handleGetOrder)
+	s.mux.HandleFunc("POST /orders/{id}/pay", s.handlePayOrder)
+	s.mux.HandleFunc("POST /orders/{id}/confirm", s.handleConfirmOrder)
+	s.mux.HandleFunc("POST /payment-events", s.handlePaymentEvent)
+
+	// Best-effort initial load on startup.
+	ctx, cancel := context.WithTimeout(lifetime, 2*time.Second)
+	defer cancel()
+	_ = s.loadAll(ctx)
+
+	return s
+}
+
+func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := s.ensureLoaded(r.Context()); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "UPSTREAM")
+		return
+	}
+	_, pattern := s.mux.Handler(r)
+	if pattern == "" {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND")
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *service) ensureLoaded(ctx context.Context) error {
+	s.mu.RLock()
+	loaded := s.loaded
+	s.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	return s.loadAll(ctx)
+}
+
+func (s *service) loadAll(ctx context.Context) error {
+	rows, err := s.p.All(ctx)
+	if err != nil {
+		return err
+	}
+	var toNotify []string
+	s.mu.Lock()
+	for _, o := range rows {
+		s.orders[o.ID] = o
+		if o.User != "" && o.Key != "" {
+			s.byUserKey[userKey{user: o.User, key: o.Key}] = o.ID
+		}
+		if o.Extra != "" {
+			var meta orderExtraMeta
+			if json.Unmarshal([]byte(o.Extra), &meta) == nil {
+				for evID, rec := range meta.Events {
+					s.events[evID] = rec
+				}
+			}
+		}
+		if o.Paid && !o.Notified {
+			toNotify = append(toNotify, o.ID)
+		}
+	}
+	s.loaded = true
+	s.mu.Unlock()
+
+	for _, id := range toNotify {
+		s.scheduleNotify(id)
+	}
+	return nil
+}
+
+func (s *service) getOrderLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.orderLocks[id]
+	if !ok {
+		m = &sync.Mutex{}
+		s.orderLocks[id] = m
+	}
+	return m
+}
+
+func (s *service) getCreateLock(uk userKey) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.createLocks[uk]
+	if !ok {
+		m = &sync.Mutex{}
+		s.createLocks[uk] = m
+	}
+	return m
+}
+
+func deterministicOrderID(user, key string) string {
+	h := sha256.New()
+	h.Write([]byte(user))
+	h.Write([]byte{0})
+	h.Write([]byte(key))
+	sum := hex.EncodeToString(h.Sum(nil))
+	return "ord_" + sum[:24]
+}
+
+func isValidMerchant(m string) bool {
+	if len(m) != 3 || m[0] != 'M' {
+		return false
+	}
+	n, err := strconv.Atoi(m[1:])
+	return err == nil && n >= 1 && n <= 12
+}
+
+func readJSONObject(r *http.Request) (map[string]json.RawMessage, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil || len(body) > maxBodyBytes {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, false
+	}
+	if rawMeta, ok := obj["meta"]; ok {
+		var metaObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawMeta, &metaObj); err != nil || metaObj == nil {
+			return nil, false
+		}
+	}
+	return obj, true
+}
+
+func parseJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func parseJSONInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	for i, b := range trimmed {
+		if i == 0 && b == '-' {
+			if len(trimmed) == 1 {
+				return 0, false
+			}
+			continue
+		}
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseJSONBool(raw json.RawMessage) (bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, true
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, true
+	}
+	return false, false
+}
+
+func hasOnlyExtensionKeys(obj map[string]json.RawMessage) bool {
+	for k := range obj {
+		if k == "meta" || strings.HasPrefix(k, "x_") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code string) {
+	reqID := r.Header.Get("X-Request-ID")
+	log.Printf("request_id=%s status=%d code=%s method=%s path=%s", reqID, status, code, r.Method, r.URL.Path)
+	writeJSON(w, status, map[string]string{
+		"code":       code,
+		"request_id": reqID,
+	})
+}
+
+func (s *service) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.Header.Get("X-User"))
+	if user == "" {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED")
+		return
+	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	obj, ok := readJSONObject(r)
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawMerchant, ok := obj["merchant"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	merchant, ok := parseJSONString(rawMerchant)
+	if !ok || !isValidMerchant(merchant) {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawQty, ok := obj["quantity"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	qty, ok := parseJSONInt(rawQty)
+	if !ok || qty < 1 || qty > 99 {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawAddr, ok := obj["address"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	addr, ok := parseJSONString(rawAddr)
+	if !ok || strings.TrimSpace(addr) == "" {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	uk := userKey{user: user, key: idemKey}
+	cl := s.getCreateLock(uk)
+	cl.Lock()
+	defer cl.Unlock()
+
+	s.mu.RLock()
+	uncertain := s.uncertainCreate[uk]
+	s.mu.RUnlock()
+	if uncertain {
+		_ = s.loadAll(r.Context())
+	}
+
+	s.mu.RLock()
+	existingID, exists := s.byUserKey[uk]
+	var existing Order
+	if exists {
+		existing = s.orders[existingID]
+	}
+	s.mu.RUnlock()
+
+	if exists {
+		s.mu.Lock()
+		delete(s.uncertainCreate, uk)
+		s.mu.Unlock()
+		if existing.Merchant == merchant && existing.Quantity == qty && existing.Address == addr {
+			writeJSON(w, http.StatusOK, existing)
+			return
+		}
+		writeError(w, r, http.StatusConflict, "CONFLICT")
+		return
+	}
+
+	newOrder := Order{
+		ID:       deterministicOrderID(user, idemKey),
+		User:     user,
+		Key:      idemKey,
+		Merchant: merchant,
+		Quantity: qty,
+		Address:  addr,
+		Cents:    qty * unitPriceCents,
+	}
+
+	putCtx, cancel := context.WithTimeout(r.Context(), putTimeout)
+	defer cancel()
+	if err := s.p.Put(putCtx, newOrder); err != nil {
+		s.mu.Lock()
+		s.uncertainCreate[uk] = true
+		s.mu.Unlock()
+		writeError(w, r, http.StatusServiceUnavailable, "UPSTREAM")
+		return
+	}
+
+	s.mu.Lock()
+	s.orders[newOrder.ID] = newOrder
+	s.byUserKey[uk] = newOrder.ID
+	delete(s.uncertainCreate, uk)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusCreated, newOrder)
+}
+
+func (s *service) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.Header.Get("X-User"))
+	if user == "" {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED")
+		return
+	}
+	id := r.PathValue("id")
+	s.mu.RLock()
+	order, ok := s.orders[id]
+	s.mu.RUnlock()
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND")
+		return
+	}
+	if order.User != user {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN")
+		return
+	}
+	writeJSON(w, http.StatusOK, order)
+}
+
+func (s *service) handlePayOrder(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.Header.Get("X-User"))
+	if user == "" {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED")
+		return
+	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	obj, ok := readJSONObject(r)
+	if !ok || !hasOnlyExtensionKeys(obj) {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	id := r.PathValue("id")
+	ol := s.getOrderLock(id)
+	ol.Lock()
+	defer ol.Unlock()
+
+	s.mu.RLock()
+	order, ok := s.orders[id]
+	s.mu.RUnlock()
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND")
+		return
+	}
+	if order.User != user {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN")
+		return
+	}
+	if order.Paid {
+		writeJSON(w, http.StatusOK, order)
+		return
+	}
+
+	debitCtx, cancel := context.WithTimeout(r.Context(), debitTimeout)
+	defer cancel()
+	debitKey := "debit:" + order.ID
+	if err := s.p.Debit(debitCtx, order.ID, debitKey, order.Cents); err != nil {
+		reqID := r.Header.Get("X-Request-ID")
+		log.Printf("request_id=%s status=%d code=PENDING method=%s path=%s", reqID, http.StatusAccepted, r.Method, r.URL.Path)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"code":       "PENDING",
+			"request_id": reqID,
+			"paid":       false,
+		})
+		return
+	}
+
+	order.Paid = true
+	putCtx, putCancel := context.WithTimeout(r.Context(), putTimeout)
+	defer putCancel()
+	if err := s.p.Put(putCtx, order); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "UPSTREAM")
+		return
+	}
+
+	s.mu.Lock()
+	s.orders[order.ID] = order
+	s.mu.Unlock()
+
+	if !order.Notified {
+		s.scheduleNotify(order.ID)
+	}
+
+	writeJSON(w, http.StatusOK, order)
+}
+
+func (s *service) handleConfirmOrder(w http.ResponseWriter, r *http.Request) {
+	merchant := strings.TrimSpace(r.Header.Get("X-Merchant"))
+	if merchant == "" {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED")
+		return
+	}
+	obj, ok := readJSONObject(r)
+	if !ok || !hasOnlyExtensionKeys(obj) {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	id := r.PathValue("id")
+	ol := s.getOrderLock(id)
+	ol.Lock()
+	defer ol.Unlock()
+
+	s.mu.RLock()
+	order, ok := s.orders[id]
+	s.mu.RUnlock()
+	if !ok {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND")
+		return
+	}
+	if order.Merchant != merchant {
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN")
+		return
+	}
+	if !order.Paid {
+		writeError(w, r, http.StatusConflict, "CONFLICT")
+		return
+	}
+	if order.Confirmed {
+		writeJSON(w, http.StatusOK, order)
+		return
+	}
+
+	order.Confirmed = true
+	putCtx, cancel := context.WithTimeout(r.Context(), putTimeout)
+	defer cancel()
+	if err := s.p.Put(putCtx, order); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "UPSTREAM")
+		return
+	}
+
+	s.mu.Lock()
+	s.orders[order.ID] = order
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, order)
+}
+
+func (s *service) handlePaymentEvent(w http.ResponseWriter, r *http.Request) {
+	obj, ok := readJSONObject(r)
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawEventID, ok := obj["event_id"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	eventID, ok := parseJSONString(rawEventID)
+	if !ok || strings.TrimSpace(eventID) == "" {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawOrderID, ok := obj["order_id"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	orderID, ok := parseJSONString(rawOrderID)
+	if !ok || strings.TrimSpace(orderID) == "" {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawCents, ok := obj["cents"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	cents, ok := parseJSONInt(rawCents)
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	rawSuccess, ok := obj["success"]
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+	success, ok := parseJSONBool(rawSuccess)
+	if !ok {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	incoming := paymentEventRecord{
+		OrderID: orderID,
+		Cents:   cents,
+		Success: success,
+	}
+
+	// Fast-path check for already-processed event_id (even if targeting a different order_id).
+	s.mu.RLock()
+	prev, seen := s.events[eventID]
+	var prevOrder Order
+	if seen {
+		prevOrder = s.orders[prev.OrderID]
+	}
+	s.mu.RUnlock()
+	if seen {
+		if prev == incoming {
+			writeJSON(w, http.StatusOK, prevOrder)
+			return
+		}
+		writeError(w, r, http.StatusConflict, "CONFLICT")
+		return
+	}
+
+	ol := s.getOrderLock(orderID)
+	ol.Lock()
+	defer ol.Unlock()
+
+	// Re-check under order lock.
+	s.mu.RLock()
+	prev, seen = s.events[eventID]
+	order, exists := s.orders[orderID]
+	if seen {
+		prevOrder = s.orders[prev.OrderID]
+	}
+	s.mu.RUnlock()
+
+	if seen {
+		if prev == incoming {
+			writeJSON(w, http.StatusOK, prevOrder)
+			return
+		}
+		writeError(w, r, http.StatusConflict, "CONFLICT")
+		return
+	}
+
+	if !exists {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND")
+		return
+	}
+	if cents != order.Cents {
+		writeError(w, r, http.StatusUnprocessableEntity, "INVALID")
+		return
+	}
+
+	var meta orderExtraMeta
+	if order.Extra != "" {
+		_ = json.Unmarshal([]byte(order.Extra), &meta)
+	}
+	if meta.Events == nil {
+		meta.Events = make(map[string]paymentEventRecord)
+	}
+	meta.Events[eventID] = incoming
+	extraBytes, err := json.Marshal(meta)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL")
+		return
+	}
+	order.Extra = string(extraBytes)
+	if success {
+		order.Paid = true
+	}
+
+	putCtx, cancel := context.WithTimeout(r.Context(), putTimeout)
+	defer cancel()
+	if err := s.p.Put(putCtx, order); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "UPSTREAM")
+		return
+	}
+
+	s.mu.Lock()
+	s.orders[order.ID] = order
+	s.events[eventID] = incoming
+	s.mu.Unlock()
+
+	if order.Paid && !order.Notified {
+		s.scheduleNotify(order.ID)
+	}
+
+	writeJSON(w, http.StatusOK, order)
+}
+
+func (s *service) scheduleNotify(orderID string) {
+	s.mu.Lock()
+	if s.notifying[orderID] {
+		s.mu.Unlock()
+		return
+	}
+	s.notifying[orderID] = true
+	s.mu.Unlock()
+
+	go s.notifyLoop(orderID)
+}
+
+func (s *service) notifyLoop(orderID string) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.notifying, orderID)
+		s.mu.Unlock()
+	}()
+
+	backoff := 100 * time.Millisecond
+	const maxBackoff = 2 * time.Second
+	notifyKey := "notify:" + orderID
+
+	for {
+		if s.lifetime.Err() != nil {
+			return
+		}
+
+		s.mu.RLock()
+		order, ok := s.orders[orderID]
+		s.mu.RUnlock()
+		if !ok || !order.Paid || order.Notified {
+			return
+		}
+
+		nCtx, nCancel := context.WithTimeout(s.lifetime, notifyTimeout)
+		err := s.p.Notify(nCtx, order.ID, notifyKey, order.Merchant)
+		nCancel()
+
+		if err == nil {
+			ol := s.getOrderLock(orderID)
+			ol.Lock()
+			s.mu.RLock()
+			latest, exists := s.orders[orderID]
+			s.mu.RUnlock()
+			if !exists || latest.Notified {
+				ol.Unlock()
+				return
+			}
+			latest.Notified = true
+			pCtx, pCancel := context.WithTimeout(s.lifetime, putTimeout)
+			putErr := s.p.Put(pCtx, latest)
+			pCancel()
+			if putErr == nil {
+				s.mu.Lock()
+				s.orders[latest.ID] = latest
+				s.mu.Unlock()
+				ol.Unlock()
+				return
+			}
+			ol.Unlock()
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-s.lifetime.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}

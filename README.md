@@ -1,0 +1,118 @@
+# 外卖后端评测 · 第一阶段
+
+## 多档实测 · 2026 年 12 月 17 日
+
+**[打开多档交互报告](reports/effort-101/index.html)**　[七页 PDF](output/pdf/后端模型多档实测.pdf)　[全档位表](reports/effort-101/comparison.csv)　[本机复核与重跑](compat/README.md)
+
+本轮使用同一份 [v1.1 题面](runs/matrix-101/task/TASK.md) 对照四款模型。从 Low、Medium、High 三个共同档开始，另外覆盖 Neon 与两款 Astra 的 XHigh，以及两款 Astra 的 Max 和 Ultra。共 19 个组合，每个组合独立交付一次。Gemini 使用已登录的本机 agy 1.5.32，Gemini.app 保持原样。Astra 使用 Codex CLI。
+
+- [Carbon 对 Neon](reports/effort-101/index.html#compare/carbon-medium/neon-medium)　[GPT-6.2 对 GPT-6.3](reports/effort-101/index.html#compare/astra62-medium/astra63-medium)　[通知恢复回放](reports/effort-101/index.html#replay/astra62-high/astra63-high)
+- [防御、兼容与超时复核](reports/effort-101/index.html#compare/carbon-low/neon-low)　[升级、回滚及同题重写](reports/effort-101/index.html#migration)　[隔离架构](reports/effort-101/index.html#architecture)
+- [飞书方案](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL)　[多档对照](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL#doxcnzhefyel5nKQjVqf4H6uQye)　[防御与兼容](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL#doxcnJl4qMv9JiImAqOeELaabeg)　[支付未决](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL#doxcn6HV8QwKeElgaiy0D8kfYUd)
+
+业务 28 项含基础 16、前后兼容 8、交叉故障 4。防御组已包含在基础里。隔离检查、自带测试缺陷检出、延后重试、类型扩展和两种服务切换都另列。所有交易均为本机模拟，未发起真实扣款。档位间只比较这次交付，不外推长期胜率。
+
+### 本轮怎么选
+
+18 份提交通过全部 28 项。若要求业务全过，且提交自带的测试能稳定发现至少 7 种预置缺陷，最快的是 **GPT-6.3 Astra Medium**，开发用时 94.5 秒，检出 7/8。若要求 8/8，最快的是 **Gemini 4 Neon Medium**，用时 274.2 秒。这是两种可调的选档示例。GPT-6.2 Astra Low 用时最短，50.6 秒，但未附测试。
+
+- **兼容与防御**　19 份提交都通过 8 组兼容检查。Carbon Low 在严格的立即重试判定中得 26/28，两个场景都返回了处理中。另起环境延后再试，均只实扣一次、只通知一次。原始判定和补测结果分别保留。
+- **发布风险**　[同题实现双向替换](reports/effort-101/index.html#migration/effort)仅通过 34/60，14 次重复扣款、12 次重复通知。保持服务镜像不变，在平台端复用首次生效的操作键后，[新的 60 次对照](reports/effort-101/retained-key.csv)全部通过。该策略只覆盖本题每单一次扣款、一次履约的场景。
+- **用例隔离**　[核对范围](reports/effort-101/isolation.csv)包含主验收与隔离检查 665 次，加上补测合计 1,169 个执行编号、1,169 份独立数据库和 1,516 个服务容器。只有同一用例的重启、接替过程有意保留订单及流水。
+
+从项目根目录执行离线检查，无需模型登录或启动 Docker。
+
+```sh
+bash compat/local.sh check
+```
+
+新模型上线后，可通过 `bash compat/local.sh discover` 更新账号可见清单，再用 `plan` 查看支持档位和会话预算。只有明确执行 `live` 才会发起新的双模型多档对照，详见[新模型入口](compat/README.md#新模型出现后)。未设置后台轮询和自动用量消耗。
+
+## 首轮记录 · 2026 年 12 月 16 日
+
+以下为旧版 v1 题面、两份 Medium 提交与较早的离线基线。原先的 16 项验收和 5 种自测缺陷保留当时口径，单独归档。
+
+[飞书方案](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL) · [Codex 路径](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL#doxcnS2R4YjTirtE0NLCOYoAzeh) · [防御性编程规则](https://mcnco542zgeh.feishu.cn/wiki/MPWywT0bfiwjO6ktqMecfW7cnFL#doxcnkAKn7WYELQH88RL2DkZTAh)
+
+**[打开首轮交互报告](runs/s1-101/round1/report.html)**　[逐单回放](runs/s1-101/round1/report.html#replay)　[验收明细](runs/s1-101/round1/report.html#detail)　[数据摘要](runs/s1-101/round1/summary.json)
+
+## 首轮对照结果
+
+2026 年 12 月 16 日，批次 `s1-101`。本机通过两个独立 Codex CLI 会话，使用同一份 [Go 题包](stage1/task/TASK.md)、medium 推理档位和 45 分钟时限，各完成一次开发提交。两份代码从干净目录编译为 Linux ARM64 静态程序，分别在只读、断网的 Docker 容器中验收。HTTP 在容器内走回环，容器外的 Node 驱动通过标准输入输出控制故障，并在独立 SQLite 数据库中记录订单、模拟钱包和商家流水。每个用例单独创建数据库，重启用例复用原数据库。
+
+| 观测 | GPT-6.2 Astra | GPT-6.3 Astra |
+| --- | ---: | ---: |
+| 外部验收 | 16/16 | 16/16 |
+| 其中防御性编程 | 6 组，12/12 | 6 组，12/12 |
+| Codex 会话耗时 | 85.51 秒 | 131.99 秒 |
+| 扣款后响应丢失，返回 202 的等待时间 | 190.22 毫秒 | 311.38 毫秒 |
+| 10 次并发支付，成功 / 处理中 | 1 / 9 | 10 / 0 |
+| 通知恢复后收齐 120 笔回执 | 3.183 秒 | 1.939 秒 |
+| 中断期间通知尝试 | 1,188 | 1,314 |
+| 自带测试检出预置缺陷，另列 | 2/5 | 5/5 |
+
+两边的 100 次同键并发请求都只产生一单，10 次并发支付也都只实扣一次。通知中断 20 秒后，两套实现均在 60 秒内收齐 12 家店的回执，继续观察 120 秒无重复履约。6.3 收齐时，6.2 已收到 72 笔。6.2 的支付调用超时设为 180 毫秒，6.3 设为 300 毫秒，等待差异包含代码策略与本机调度。
+
+**自带测试加试。** 在各自代码的独立副本上加装[同一套故障注入器](stage1/probe.go.txt)。正常版本运行 3 次，五种单缺陷版本各运行 3 次。两边都能识别错误金额和错误接受同键冲突。6.3 还检出了结果未知却显示已付、重试更换扣款键及旧回调导致状态回退。原始提交保持冻结。对应的 [6.2 记录](runs/s1-101/round1/gpt-6.2-astra/probes.json) 和 [6.3 记录](runs/s1-101/round1/gpt-6.3-astra/probes.json) 包含断言与退出码。
+
+**结论范围。** 模型 ID 按 CLI 请求值记录，事件日志未见改派，无法独立核实服务端不可变快照。两次会话并行，采用不同临时工作目录和相同 CLI 配置，未做正式的主机级隔离认证。输入来自合成场景，验收控制器由本项目实现，未部署 Harbor。规则和任务先行固定，部分驱动代码在取得提交后完成。测试未涵盖完整百分制、三轮复测、独立压测和两道排障。用量见报告，未取得实际账单。无定时任务。
+
+## 本地复核和重跑
+
+项目根目录使用 Node.js 23.11、Go 1.24 和 Bash。报告可直接离线打开。以下命令校验 SHA-256 清单，并重跑离线判定测试，不调用模型。
+
+```sh
+bash stage1/local.sh check
+```
+
+如需再验收冻结代码，先运行 Docker Desktop，保留上次构建的本机镜像，并使用新的轮次名。此命令仍用种子 101，无模型调用，约需 4 分钟。
+
+```sh
+bash stage1/local.sh retest s1-101 replay2
+```
+
+要向两个真实模型重新出题，需已登录 Codex 并使用新的批次名。下列命令会消耗 Codex 额度，每个模型只调用一次编码任务。若模型不可用或提交中断，入口会停止并保留记录。
+
+```sh
+bash stage1/local.sh live s1-new
+```
+
+公共输入与时限在 [inputs.json](runs/s1-101/inputs.json)。每份提交包含 `attempt.json`、去掉工具输出后的事件日志、原始 Go 源码和测试的只读文本。每个场景目录包含 `result.json`、`evidence.json` 和 `store.sqlite`。R03 另存 `orders.json` 与 `deadline.json`。同时保留 [6.2 源码](runs/s1-101/gpt-6.2-astra/service.go.txt) 和 [6.3 源码](runs/s1-101/gpt-6.3-astra/service.go.txt) 供核对。
+
+## 联调前的离线基线
+
+2026 年 12 月 16 日在 Apple M5 Pro、24 GiB 内存、Go 1.24.3、Node.js 23.11.0 上验证。Codex CLI 0.178.0-alpha.5 已使用 ChatGPT 登录。Docker Desktop 已安装，检查时引擎未运行，命令行未发现 Harbor。
+
+| 验证 | 观察 |
+| --- | --- |
+| 模型发现 | 账号的 Codex 选择器列出 9 个 ID。首次只建清单，再次运行时新增为 0。 |
+| 配对条件 | `gpt-6.2-astra` 默认 low，`gpt-6.3-astra` 默认 medium。两者均列出 medium，适合作为共同档位试跑。目录可见性尚不能证明调用成功或版本不可变。 |
+| DEF01–DEF06 | 六组共 12 个变体。每个变体用正确和错误记录验证，另查全部拒绝、异常后无法继续、崩溃及缺证。两种付款故障走 Go 内存 HTTP 处理器和模拟钱包，其余十个变体用合成记录。 |
+| DEF04 | 钱包扣款后丢失响应。两版重试均返回成功，复用原扣款键的版本只扣一次，错误地更换扣款键的版本扣了两次。 |
+| R03 | 11 个商家回执样例覆盖 120 单、截止瞬间、迟到、重复采集、重复履约、错商家及缺证等。仅验证回执判定，尚未在真实队列暂停投递。 |
+| 附录 C | 原文示例复算为 85、88、3。数字来自飞书中的模拟输入。 |
+
+## 复查
+
+在本目录运行以下命令。Go 和 Node.js 测试仅依赖标准库，可离线执行。
+
+```sh
+CGO_ENABLED=0 GOPROXY=off go test -count=1 -v ./...
+node --test models.test.mjs
+```
+
+仅看重试引发重复扣款的例子可运行 `CGO_ENABLED=0 go test -v -count=1 -run 'TestDefense/DEF04' .`。测试通过表示裁判识别了已知缺陷。组数单列，未测和缺证时不生成合计。
+
+```sh
+node models.mjs
+```
+
+此命令需要本机可调用已登录的 `codex`。它通过 [App Server 的 model/list](https://learn.chatgpt.com/docs/app-server) 检查可见模型，更新本项目的 `.local/models.json`。首次 `added` 为空，此后列出之前没见过的 ID。检查按同一账号和工作区串行运行。清单变化也可能源于权限变化或客户端升级。它不会创建模型会话或自动执行评测。
+
+## 扩展到正式对照
+
+1. **保留统一条件。** 固定同一版 [Codex CLI](https://learn.chatgpt.com/docs/non-interactive-mode)、推理档位、工具、Go 骨架和预算。把模型列表的变化作为候选信号。若发生改派、版本不可核实或旧版不可用，单列有日期的观察结果。
+2. **验证隔离。** [Harbor 支持 Codex](https://docs.harborframework.com/agents/pre-integrated-agents) 和[独立验收容器](https://docs.harborframework.com/tasks/separate-verifier)。正式运行还需验证跨批次的会话、进程、网络、数据与资源隔离，以及失败重试、凭据撤销和结果撤回。
+3. **再做三轮正式对照。** 两个模型各三轮，每轮开发、两道排障、性能优化共四份提交，合计 24 次编码，满额占用 9.5 个沙箱小时。DEF 复用开发提交。性能分需独立发压端、独占执行节点和参考吞吐校准。编码、验收和复核耗时分开记录。
+
+首轮的旧题报告只展示一个配对轮次。正式版本还需费用上限、逐轮汇总、完整题包和性能校准。

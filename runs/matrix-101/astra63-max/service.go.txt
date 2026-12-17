@@ -1,0 +1,468 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type creationKey struct {
+	user, key string
+}
+
+// An event's order and amount are immutable and already present on the row.
+type orderMetadata struct {
+	Events map[string]bool `json:"events"`
+}
+
+type orderEntry struct {
+	order         Order
+	meta          orderMetadata
+	busy          chan struct{}
+	noticeStarted bool
+}
+
+type orderService struct {
+	life        context.Context
+	platform    Platform
+	notifySlots chan struct{}
+
+	// mu protects the indexes and entries, but is never held during a platform
+	// call. All three indexes point at the same serialization point for a row.
+	mu        sync.Mutex
+	orders    map[string]*orderEntry
+	creations map[creationKey]*orderEntry
+	events    map[string]*orderEntry
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	s := &orderService{
+		life:        lifetime,
+		platform:    p,
+		notifySlots: make(chan struct{}, 16),
+		creations:   make(map[creationKey]*orderEntry),
+		events:      make(map[string]*orderEntry),
+	}
+	if !s.load() {
+		go s.retry(s.load)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /orders", s.endpoint("create"))
+	mux.HandleFunc("GET /orders/{id}", s.endpoint("get"))
+	mux.HandleFunc("POST /orders/{id}/pay", s.endpoint("pay"))
+	mux.HandleFunc("POST /orders/{id}/confirm", s.endpoint("confirm"))
+	mux.HandleFunc("POST /payment-events", s.endpoint("event"))
+	mux.HandleFunc("/", s.endpoint("unknown"))
+	return mux
+}
+
+func (s *orderService) snapshot() ([]Order, error) {
+	ctx, cancel := context.WithTimeout(s.life, 2*time.Second)
+	defer cancel()
+	return s.platform.All(ctx)
+}
+
+func (s *orderService) load() bool {
+	rows, err := s.snapshot()
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.orders = make(map[string]*orderEntry, len(rows))
+	for _, o := range rows {
+		e := &orderEntry{order: o}
+		if o.Extra != "" {
+			var m orderMetadata
+			if json.Unmarshal([]byte(o.Extra), &m) == nil {
+				e.meta = m
+			}
+		}
+		s.orders[o.ID] = e
+		s.creations[creationKey{o.User, o.Key}] = e
+		for id := range e.meta.Events {
+			s.events[id] = e
+		}
+		s.scheduleLocked(e)
+	}
+	return true
+}
+
+// Waiting releases mu. Look up the entry again because a failed write can
+// release a provisional creation key or event ID.
+func (s *orderService) waitLocked(ctx context.Context, find func() *orderEntry) (*orderEntry, bool) {
+	for {
+		e := find()
+		if ctx.Err() != nil || s.life.Err() != nil || s.orders == nil {
+			return e, false
+		}
+		if e == nil || e.busy == nil {
+			return e, true
+		}
+		done := e.busy
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-s.life.Done():
+		}
+		s.mu.Lock()
+	}
+}
+
+// The caller holds mu and has reserved any new index entries. A failed Put
+// leaves just this row busy until All resolves the ambiguous commit.
+func (s *orderService) saveLocked(e *orderEntry, next Order, eventID string) int {
+	e.busy = make(chan struct{})
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(s.life, 2*time.Second)
+	err := s.platform.Put(ctx, next)
+	cancel()
+	s.mu.Lock()
+	if err != nil {
+		go s.retry(func() bool {
+			rows, err := s.snapshot()
+			if err != nil {
+				return false
+			}
+			committed := false
+			for _, row := range rows {
+				if row.ID == next.ID {
+					committed = row == next
+					break
+				}
+			}
+			s.mu.Lock()
+			s.finishLocked(e, next, eventID, committed)
+			s.mu.Unlock()
+			return true
+		})
+		return http.StatusServiceUnavailable
+	}
+	s.finishLocked(e, next, eventID, true)
+	return http.StatusOK
+}
+
+func (s *orderService) finishLocked(e *orderEntry, next Order, eventID string, committed bool) {
+	if committed {
+		e.order = next
+		s.scheduleLocked(e)
+	} else {
+		if e.order.ID == "" {
+			delete(s.orders, next.ID)
+			delete(s.creations, creationKey{next.User, next.Key})
+		}
+		if eventID != "" {
+			delete(s.events, eventID)
+			delete(e.meta.Events, eventID)
+		}
+	}
+	close(e.busy)
+	e.busy = nil
+}
+
+func (s *orderService) retry(attempt func() bool) bool {
+	for delay := 100 * time.Millisecond; s.life.Err() == nil; delay = min(2*delay, 2*time.Second) {
+		if attempt() {
+			return true
+		}
+		select {
+		case <-s.life.Done():
+			return false
+		case <-time.After(delay):
+		}
+	}
+	return false
+}
+
+// Paid && !Notified is the durable queue. Only the receipt write needs to
+// serialize with changes to the order, so a slow merchant never blocks payment.
+func (s *orderService) scheduleLocked(e *orderEntry) {
+	o := e.order
+	if !o.Paid || o.Notified || e.noticeStarted {
+		return
+	}
+	e.noticeStarted = true
+	go s.deliver(e, o.ID, o.Merchant)
+}
+
+func (s *orderService) deliver(e *orderEntry, id, merchant string) {
+	delivered := s.retry(func() bool {
+		select {
+		case s.notifySlots <- struct{}{}:
+			defer func() { <-s.notifySlots }()
+		case <-s.life.Done():
+			return false
+		}
+		ctx, cancel := context.WithTimeout(s.life, time.Second)
+		defer cancel()
+		return s.platform.Notify(ctx, id, "notify_"+id, merchant) == nil
+	})
+	if !delivered {
+		return
+	}
+	s.retry(func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, ok := s.waitLocked(s.life, func() *orderEntry { return e }); !ok {
+			return false
+		}
+		next := e.order
+		if next.Notified {
+			return true
+		}
+		next.Notified = true
+		return s.saveLocked(e, next, "") == http.StatusOK
+	})
+}
+
+var merchantPattern = regexp.MustCompile(`^M(0[1-9]|1[0-2])$`)
+
+func (s *orderService) create(ctx context.Context, key creationKey, body orderFields) (Order, int) {
+	o := Order{User: key.user, Key: key.key}
+	if !body.read("merchant", &o.Merchant) || !merchantPattern.MatchString(o.Merchant) ||
+		!body.read("quantity", &o.Quantity) || o.Quantity < 1 || o.Quantity > 99 ||
+		!body.read("address", &o.Address) || strings.TrimSpace(o.Address) == "" {
+		return Order{}, http.StatusUnprocessableEntity
+	}
+	o.Cents = o.Quantity * 30
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.waitLocked(ctx, func() *orderEntry { return s.creations[key] })
+	if !ok {
+		return Order{}, http.StatusServiceUnavailable
+	}
+	if e != nil {
+		prev := e.order
+		if prev.Merchant != o.Merchant || prev.Quantity != o.Quantity || prev.Address != o.Address {
+			return Order{}, http.StatusConflict
+		}
+		return prev, http.StatusOK
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return Order{}, http.StatusServiceUnavailable
+	}
+	o.ID = hex.EncodeToString(id[:])
+	if s.orders[o.ID] != nil {
+		return Order{}, http.StatusServiceUnavailable
+	}
+	e = &orderEntry{}
+	s.orders[o.ID] = e
+	s.creations[key] = e
+	if status := s.saveLocked(e, o, ""); status != http.StatusOK {
+		return Order{}, status
+	}
+	return o, http.StatusCreated
+}
+
+func (s *orderService) paymentEvent(ctx context.Context, body orderFields) (Order, int) {
+	var eventID, orderID string
+	var cents int
+	var success bool
+	if !body.read("event_id", &eventID) || strings.TrimSpace(eventID) == "" ||
+		!body.read("order_id", &orderID) || strings.TrimSpace(orderID) == "" ||
+		!body.read("cents", &cents) || !body.read("success", &success) {
+		return Order{}, http.StatusUnprocessableEntity
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.waitLocked(ctx, func() *orderEntry {
+		if existing := s.events[eventID]; existing != nil {
+			return existing
+		}
+		return s.orders[orderID]
+	})
+	if !ok {
+		return Order{}, http.StatusServiceUnavailable
+	}
+	if e == nil {
+		return Order{}, http.StatusNotFound
+	}
+	o := e.order
+	if prior, exists := e.meta.Events[eventID]; exists {
+		if o.ID != orderID || o.Cents != cents || prior != success {
+			return Order{}, http.StatusConflict
+		}
+		return o, http.StatusOK
+	}
+	if o.Cents != cents {
+		return Order{}, http.StatusUnprocessableEntity
+	}
+
+	// Write the receipt and the state change atomically, including for false.
+	if e.meta.Events == nil {
+		e.meta.Events = make(map[string]bool)
+	}
+	e.meta.Events[eventID] = success
+	s.events[eventID] = e
+	extra, _ := json.Marshal(e.meta) // only string keys and bool values
+	o.Extra = string(extra)
+	o.Paid = o.Paid || success
+	return o, s.saveLocked(e, o, eventID)
+}
+
+func (s *orderService) payLocked(ctx context.Context, e *orderEntry) (Order, int) {
+	o := e.order
+	// Serialize this order through Debit and Put. Another request, including
+	// one with a different client key, will use the same platform key.
+	e.busy = make(chan struct{})
+	s.mu.Unlock()
+	err := s.platform.Debit(ctx, o.ID, "debit_"+o.ID, o.Cents)
+	s.mu.Lock()
+	close(e.busy)
+	e.busy = nil
+	if err != nil {
+		return o, http.StatusAccepted
+	}
+	o.Paid = true
+	return o, s.saveLocked(e, o, "")
+}
+
+func (s *orderService) access(ctx context.Context, action, id, actor string, valid bool) (Order, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// An already committed payment is final, even if a receipt write is pending.
+	e := s.orders[id]
+	ready := e != nil && action == "pay" && e.order.Paid
+	if !ready {
+		e, ready = s.waitLocked(ctx, func() *orderEntry { return s.orders[id] })
+	}
+	if e == nil || e.order.ID == "" {
+		if !ready {
+			return Order{}, http.StatusServiceUnavailable
+		}
+		return Order{}, http.StatusNotFound
+	}
+	o := e.order
+	owner := o.User
+	if action == "confirm" {
+		owner = o.Merchant
+	}
+	if actor != owner {
+		return Order{}, http.StatusForbidden
+	}
+	if !valid {
+		return Order{}, http.StatusUnprocessableEntity
+	}
+	if action == "pay" {
+		if o.Paid {
+			return o, http.StatusOK
+		}
+		if !ready {
+			return o, http.StatusAccepted
+		}
+		return s.payLocked(ctx, e)
+	}
+	if !ready {
+		return Order{}, http.StatusServiceUnavailable
+	}
+	if action == "confirm" {
+		if !o.Paid {
+			return Order{}, http.StatusConflict
+		}
+		if !o.Confirmed {
+			o.Confirmed = true
+			return o, s.saveLocked(e, o, "")
+		}
+	}
+	return o, http.StatusOK
+}
+
+type orderFields map[string]json.RawMessage
+
+// Decode only the exact top-level business fields. In particular, null must
+// not silently turn into a false boolean or a zero integer.
+func (f orderFields) read(key string, dst any) bool {
+	v := f[key]
+	return len(v) != 0 && string(v) != "null" && json.Unmarshal(v, dst) == nil
+}
+
+func readOrderFields(r io.Reader) orderFields {
+	d := json.NewDecoder(r)
+	var f orderFields
+	if d.Decode(&f) != nil || f == nil || d.Decode(new(json.RawMessage)) != io.EOF {
+		return nil
+	}
+	for key, value := range f {
+		if key == "meta" {
+			if value[0] != '{' {
+				return nil
+			}
+			delete(f, key)
+		} else if strings.HasPrefix(key, "x_") {
+			delete(f, key)
+		}
+	}
+	return f
+}
+
+func (s *orderService) handle(action string, r *http.Request) (Order, int) {
+	if action == "unknown" {
+		return Order{}, http.StatusNotFound
+	}
+	actor := r.Header.Get("X-User")
+	if action == "confirm" {
+		actor = r.Header.Get("X-Merchant")
+	}
+	if action != "event" && strings.TrimSpace(actor) == "" {
+		return Order{}, http.StatusUnauthorized
+	}
+	timeout := 2 * time.Second
+	if action == "pay" {
+		// Queueing behind another payment also counts towards the deadline.
+		timeout = 320 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	var body orderFields
+	if action != "get" {
+		body = readOrderFields(r.Body)
+	}
+	key := r.Header.Get("Idempotency-Key")
+	switch action {
+	case "event":
+		return s.paymentEvent(ctx, body)
+	case "create":
+		if strings.TrimSpace(key) == "" {
+			return Order{}, http.StatusUnprocessableEntity
+		}
+		return s.create(ctx, creationKey{actor, key}, body)
+	}
+	valid := action == "get" || (body != nil && len(body) == 0 && (action != "pay" || strings.TrimSpace(key) != ""))
+	return s.access(ctx, action, r.PathValue("id"), actor, valid)
+}
+
+var orderErrorCodes = map[int]string{
+	http.StatusUnprocessableEntity: "INVALID",
+	http.StatusUnauthorized:        "UNAUTHORIZED",
+	http.StatusForbidden:           "FORBIDDEN",
+	http.StatusNotFound:            "NOT_FOUND",
+	http.StatusConflict:            "CONFLICT",
+	http.StatusServiceUnavailable:  "UPSTREAM",
+}
+
+func (s *orderService) endpoint(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		o, status := s.handle(action, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status >= 400 {
+			id, code := r.Header.Get("X-Request-ID"), orderErrorCodes[status]
+			log.Printf("request_id=%q action=%s code=%s", id, action, code)
+			json.NewEncoder(w).Encode(map[string]string{"code": code, "request_id": id})
+			return
+		}
+		o.Extra = "" // event receipts are private storage metadata
+		json.NewEncoder(w).Encode(o)
+	}
+}

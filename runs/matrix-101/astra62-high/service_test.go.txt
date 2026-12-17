@@ -1,0 +1,136 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type regressionPlatform struct {
+	mu         sync.Mutex
+	rows       map[string]Order
+	losePut    bool
+	debitKeys  []string
+	notifyKeys []string
+}
+
+func (p *regressionPlatform) All(context.Context) ([]Order, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var rows []Order
+	for _, o := range p.rows {
+		rows = append(rows, o)
+	}
+	return rows, nil
+}
+func (p *regressionPlatform) Put(_ context.Context, o Order) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rows[o.ID] = o
+	if p.losePut {
+		p.losePut = false
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *regressionPlatform) Debit(_ context.Context, id, key string, cents int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.debitKeys = append(p.debitKeys, key)
+	if len(p.debitKeys) == 1 {
+		return ErrUnavailable
+	}
+	return nil
+}
+func (p *regressionPlatform) Notify(_ context.Context, id, key, merchant string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.notifyKeys = append(p.notifyKeys, key)
+	if len(p.notifyKeys) == 1 {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func regressionPost(t *testing.T, h http.Handler, path, body, key string, want int) Order {
+	t.Helper()
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req.Header.Set("X-User", "u")
+	req.Header.Set("X-Merchant", "M01")
+	req.Header.Set("Idempotency-Key", key)
+	req.Header.Set("X-Request-ID", "regression")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != want {
+		t.Fatalf("%s status %d, want %d", path, w.Code, want)
+	}
+	var o Order
+	if want < 300 {
+		if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.ID == "" {
+			t.Fatalf("invalid order %q", w.Body)
+		}
+	} else {
+		var e map[string]string
+		if json.Unmarshal(w.Body.Bytes(), &e) != nil || e["code"] == "" || e["request_id"] != "regression" {
+			t.Fatalf("invalid error %q", w.Body)
+		}
+	}
+	return o
+}
+
+func TestServicePersistenceAndRetry(t *testing.T) {
+	p := &regressionPlatform{rows: make(map[string]Order), losePut: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := NewService(ctx, p)
+	body := `{"merchant":"M01","quantity":2,"address":"A"}`
+	regressionPost(t, h, "/orders", body, "k", 503)
+	o := regressionPost(t, h, "/orders", body, "k", 200)
+	if o.Cents != 60 {
+		t.Fatal(o)
+	}
+	pay := "/orders/" + o.ID + "/pay"
+	regressionPost(t, h, pay, `{"cents":1}`, "a", 422)
+	if regressionPost(t, h, pay, `{}`, "a", 202).Paid {
+		t.Fatal("unknown debit reported paid")
+	}
+	if !regressionPost(t, h, pay, `{"meta":{"cents":1},"x_test":[]}`, "b", 200).Paid {
+		t.Fatal("successful debit reported unpaid")
+	}
+	event := fmt.Sprintf(`{"event_id":"e","order_id":%q,"cents":60,"success":false}`, o.ID)
+	regressionPost(t, h, "/payment-events", strings.Replace(event, `,"success":false`, "", 1), "", 422)
+	if !regressionPost(t, h, "/payment-events", event, "", 200).Paid {
+		t.Fatal("failure event reverted payment")
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		rows, _ := p.All(ctx)
+		if len(rows) == 1 && rows[0].Notified {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("notification not persisted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	ctx2, stop := context.WithCancel(context.Background())
+	defer stop()
+	h = NewService(ctx2, p)
+	regressionPost(t, h, "/payment-events", event, "", 200)
+	regressionPost(t, h, "/payment-events", strings.Replace(event, "false", "true", 1), "", 409)
+	if !regressionPost(t, h, "/orders/"+o.ID+"/confirm", `{}`, "", 200).Confirmed {
+		t.Fatal("confirmation missing")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.debitKeys) != 2 || p.debitKeys[0] != p.debitKeys[1] || len(p.notifyKeys) != 2 || p.notifyKeys[0] != p.notifyKeys[1] {
+		t.Fatal("unexpected platform calls")
+	}
+}

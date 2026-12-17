@@ -1,0 +1,359 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+type creationKey struct{ user, key string }
+type paymentEvent struct {
+	OrderID string
+	Cents   int
+	Success bool
+}
+type metadata struct {
+	Events map[string]bool `json:"payment_events"`
+}
+
+type orderService struct {
+	ctx                 context.Context
+	p                   Platform
+	mu                  sync.Mutex
+	ready               bool
+	orders              map[string]Order
+	keys                map[creationKey]string
+	events              map[string]paymentEvent
+	charging, notifying map[string]bool
+	slots               chan struct{}
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	s := &orderService{ctx: lifetime, p: p, charging: make(map[string]bool), notifying: make(map[string]bool), slots: make(chan struct{}, 16)}
+	s.mu.Lock()
+	s.load()
+	s.mu.Unlock()
+	go s.recoverSnapshot()
+	return s
+}
+
+func readMetadata(o Order) metadata {
+	var m metadata
+	if o.Extra != "" {
+		_ = json.Unmarshal([]byte(o.Extra), &m)
+	}
+	if m.Events == nil {
+		m.Events = make(map[string]bool)
+	}
+	return m
+}
+
+// All snapshot and persistence operations are serialized. After an ambiguous
+// write, no stale copy may be used for a subsequent update.
+func (s *orderService) load() bool {
+	if s.ready {
+		return true
+	}
+	rows, err := s.p.All(s.ctx)
+	if err != nil {
+		return false
+	}
+	s.orders = make(map[string]Order)
+	s.keys = make(map[creationKey]string)
+	s.events = make(map[string]paymentEvent)
+	for _, o := range rows {
+		s.index(o)
+	}
+	s.ready = true
+	return true
+}
+func (s *orderService) recoverSnapshot() {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-tick.C:
+			s.mu.Lock()
+			s.load()
+			s.mu.Unlock()
+		}
+	}
+}
+func (s *orderService) index(o Order) {
+	s.orders[o.ID] = o
+	s.keys[creationKey{o.User, o.Key}] = o.ID
+	for id, ok := range readMetadata(o).Events {
+		s.events[id] = paymentEvent{o.ID, o.Cents, ok}
+	}
+	if o.Paid && !o.Notified && !s.notifying[o.ID] {
+		s.notifying[o.ID] = true
+		go s.notify(o.ID)
+	}
+}
+func (s *orderService) save(o Order) bool {
+	if s.p.Put(s.ctx, o) != nil {
+		s.ready = false
+		return false
+	}
+	s.index(o)
+	return true
+}
+
+func (s *orderService) notify(id string) {
+	delay := 100 * time.Millisecond
+	delivered := false
+	for s.ctx.Err() == nil {
+		s.mu.Lock()
+		ready := s.load()
+		o, exists := s.orders[id]
+		if ready && (!exists || !o.Paid || o.Notified) {
+			delete(s.notifying, id)
+			s.mu.Unlock()
+			return
+		}
+		if ready && delivered {
+			o.Notified = true
+			if s.save(o) {
+				delete(s.notifying, id)
+				s.mu.Unlock()
+				return
+			}
+		}
+		s.mu.Unlock()
+		if ready && !delivered {
+			select {
+			case s.slots <- struct{}{}:
+			case <-s.ctx.Done():
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+			err := s.p.Notify(ctx, id, "notify:"+id, o.Merchant)
+			cancel()
+			<-s.slots
+			if err == nil {
+				delivered = true
+				continue
+			}
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < 2*time.Second {
+			delay *= 2
+		}
+	}
+}
+
+type fields map[string]json.RawMessage
+
+func parseBody(r *http.Request) (fields, bool) {
+	var f fields
+	d := json.NewDecoder(r.Body)
+	if d.Decode(&f) != nil || f == nil || d.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, false
+	}
+	for k, v := range f {
+		if k == "meta" {
+			if v[0] != '{' {
+				return nil, false
+			}
+			delete(f, k)
+		} else if strings.HasPrefix(k, "x_") {
+			delete(f, k)
+		}
+	}
+	return f, true
+}
+func (f fields) get(k string, dst any) bool {
+	v := f[k]
+	return len(v) > 0 && string(v) != "null" && json.Unmarshal(v, dst) == nil
+}
+func validMerchant(m string) bool {
+	return len(m) == 3 && m[0] == 'M' && ((m[1] == '0' && m[2] >= '1' && m[2] <= '9') || (m[1] == '1' && m[2] >= '0' && m[2] <= '2'))
+}
+
+func (s *orderService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	status, o := s.handle(r)
+	var body any = o
+	if status >= 400 {
+		code := map[int]string{401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT", 422: "INVALID", 503: "UPSTREAM"}[status]
+		rid := r.Header.Get("X-Request-ID")
+		log.Printf("request_id=%q code=%s", rid, code)
+		body = map[string]string{"request_id": rid, "code": code}
+	} else {
+		o.Extra = ""
+		body = o
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func (s *orderService) handle(r *http.Request) (int, Order) {
+	var zero, o Order
+	var op, id, eid string
+	var event paymentEvent
+	parts := strings.Split(r.URL.Path, "/")
+	post := r.Method == "POST"
+	switch {
+	case post && r.URL.Path == "/orders":
+		op = "create"
+	case post && r.URL.Path == "/payment-events":
+		op = "event"
+	case len(parts) >= 3 && parts[1] == "orders" && parts[2] != "":
+		id = parts[2]
+		if len(parts) == 3 && r.Method == "GET" {
+			op = "get"
+		} else if post && len(parts) == 4 && (parts[3] == "pay" || parts[3] == "confirm") {
+			op = parts[3]
+		} else {
+			return 404, zero
+		}
+	default:
+		return 404, zero
+	}
+	user, key, merchant := r.Header.Get("X-User"), r.Header.Get("Idempotency-Key"), r.Header.Get("X-Merchant")
+	if op == "confirm" {
+		if strings.TrimSpace(merchant) == "" {
+			return 401, zero
+		}
+	} else if op != "event" && strings.TrimSpace(user) == "" {
+		return 401, zero
+	}
+	if (op == "create" || op == "pay") && strings.TrimSpace(key) == "" {
+		return 422, zero
+	}
+	if post {
+		f, valid := parseBody(r)
+		if !valid {
+			return 422, zero
+		}
+		switch op {
+		case "create":
+			if !f.get("merchant", &o.Merchant) || !validMerchant(o.Merchant) || !f.get("quantity", &o.Quantity) || o.Quantity < 1 || o.Quantity > 99 || !f.get("address", &o.Address) || strings.TrimSpace(o.Address) == "" {
+				return 422, zero
+			}
+			o.User = user
+			o.Key = key
+			o.Cents = 30 * o.Quantity
+		case "event":
+			if !f.get("event_id", &eid) || strings.TrimSpace(eid) == "" || !f.get("order_id", &id) || strings.TrimSpace(id) == "" || !f.get("cents", &event.Cents) || !f.get("success", &event.Success) {
+				return 422, zero
+			}
+			event.OrderID = id
+		default:
+			if len(f) != 0 {
+				return 422, zero
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load() {
+		return 503, zero
+	}
+	if op == "create" {
+		if existing, ok := s.keys[creationKey{user, key}]; ok {
+			old := s.orders[existing]
+			if old.Merchant != o.Merchant || old.Quantity != o.Quantity || old.Address != o.Address {
+				return 409, zero
+			}
+			return 200, old
+		}
+		for {
+			var b [16]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				return 503, zero
+			}
+			o.ID = hex.EncodeToString(b[:])
+			if _, exists := s.orders[o.ID]; !exists {
+				break
+			}
+		}
+		if !s.save(o) {
+			return 503, zero
+		}
+		return 201, o
+	}
+	if op == "event" {
+		if prev, ok := s.events[eid]; ok {
+			if prev != event {
+				return 409, zero
+			}
+			return 200, s.orders[id]
+		}
+	}
+	o, ok := s.orders[id]
+	if !ok {
+		return 404, zero
+	}
+	if op == "confirm" {
+		if merchant != o.Merchant {
+			return 403, zero
+		}
+	} else if op != "event" && user != o.User {
+		return 403, zero
+	}
+	switch op {
+	case "get":
+		return 200, o
+	case "confirm":
+		if !o.Paid {
+			return 409, zero
+		}
+		if o.Confirmed {
+			return 200, o
+		}
+		o.Confirmed = true
+	case "event":
+		if event.Cents != o.Cents {
+			return 422, zero
+		}
+		m := readMetadata(o)
+		m.Events[eid] = event.Success
+		data, _ := json.Marshal(m)
+		o.Extra = string(data)
+		o.Paid = o.Paid || event.Success
+	case "pay":
+		if o.Paid {
+			return 200, o
+		}
+		if s.charging[id] {
+			return 202, o
+		}
+		s.charging[id] = true
+		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(s.ctx, 250*time.Millisecond)
+		err := s.p.Debit(ctx, id, "debit:"+id, o.Cents)
+		cancel()
+		s.mu.Lock()
+		delete(s.charging, id)
+		// A callback may have recorded an event while Debit was pending.
+		if !s.load() {
+			return 503, zero
+		}
+		o = s.orders[id]
+		if o.Paid {
+			return 200, o
+		}
+		if err != nil {
+			return 202, o
+		}
+		o.Paid = true
+	}
+	if !s.save(o) {
+		return 503, zero
+	}
+	return 200, o
+}

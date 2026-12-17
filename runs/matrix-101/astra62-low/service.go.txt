@@ -1,0 +1,283 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type service struct {
+	p    Platform
+	mu   sync.Mutex
+	rows map[string]Order
+	busy sync.Map
+}
+
+func NewService(lifetime context.Context, p Platform) http.Handler {
+	s := &service{p: p}
+	go s.worker(lifetime)
+	return s
+}
+func (s *service) load(ctx context.Context) bool {
+	if s.rows != nil {
+		return true
+	}
+	rows, e := s.p.All(ctx)
+	if e != nil {
+		return false
+	}
+	s.rows = map[string]Order{}
+	for _, o := range rows {
+		s.rows[o.ID] = o
+	}
+	return true
+}
+func (s *service) put(ctx context.Context, o Order) bool {
+	if s.p.Put(ctx, o) != nil {
+		s.rows = nil
+		return false
+	}
+	s.rows[o.ID] = o
+	return true
+}
+func (s *service) worker(ctx context.Context) {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.mu.Lock()
+			if s.load(ctx) {
+				for _, o := range s.rows {
+					if o.Paid && !o.Notified {
+						if _, busy := s.busy.LoadOrStore(o.ID, true); !busy {
+							go s.notify(ctx, o)
+						}
+					}
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+func (s *service) notify(ctx context.Context, o Order) {
+	defer s.busy.Delete(o.ID)
+	c, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if s.p.Notify(c, o.ID, "notify-"+o.ID, o.Merchant) != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.load(ctx) {
+		o = s.rows[o.ID]
+		o.Notified = true
+		s.put(ctx, o)
+	}
+}
+
+type fields map[string]json.RawMessage
+
+func (f fields) str(k string) string      { var v string; json.Unmarshal(f[k], &v); return v }
+func (f fields) num(k string) (int, bool) { v, e := strconv.Atoi(string(f[k])); return v, e == nil }
+
+type event struct {
+	Order   string
+	Cents   int
+	Success bool
+}
+
+func events(o Order) map[string]event {
+	m := map[string]event{}
+	json.Unmarshal([]byte(o.Extra), &m)
+	if m == nil {
+		m = map[string]event{}
+	}
+	return m
+}
+
+func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	fail := func(status int, code string) {
+		id := r.Header.Get("X-Request-ID")
+		log.Printf("request_id=%q code=%s", id, code)
+		w.WriteHeader(status)
+		enc.Encode(map[string]string{"code": code, "request_id": id})
+	}
+	invalid := func() { fail(422, "INVALID") }
+	up := func() { fail(503, "UPSTREAM") }
+	conflict := func() { fail(409, "CONFLICT") }
+	path := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	act := ""
+	switch {
+	case r.Method == "POST" && r.URL.Path == "/orders":
+		act = "create"
+	case r.Method == "POST" && r.URL.Path == "/payment-events":
+		act = "event"
+	case len(path) == 2 && path[0] == "orders" && r.Method == "GET":
+		act = "get"
+	case len(path) == 3 && path[0] == "orders" && r.Method == "POST" && (path[2] == "pay" || path[2] == "confirm"):
+		act = path[2]
+	default:
+		fail(404, "NOT_FOUND")
+		return
+	}
+	user, key, merchant := r.Header.Get("X-User"), r.Header.Get("Idempotency-Key"), r.Header.Get("X-Merchant")
+	if act == "confirm" && merchant == "" || act != "confirm" && act != "event" && user == "" {
+		fail(401, "UNAUTHORIZED")
+		return
+	}
+	if (act == "pay" || act == "create") && key == "" {
+		invalid()
+		return
+	}
+	var f fields
+	if act != "get" {
+		d := json.NewDecoder(r.Body)
+		if d.Decode(&f) != nil || f == nil || d.Decode(new(any)) != io.EOF {
+			invalid()
+			return
+		}
+		for k, v := range f {
+			if k == "meta" {
+				if v[0] != '{' {
+					invalid()
+					return
+				}
+			} else if (act == "pay" || act == "confirm") && !strings.HasPrefix(k, "x_") {
+				invalid()
+				return
+			}
+		}
+	}
+	ctx := r.Context()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.load(ctx) {
+		up()
+		return
+	}
+	status := 200
+	var o Order
+	switch act {
+	case "create":
+		m, a := f.str("merchant"), f.str("address")
+		q, ok := f.num("quantity")
+		if !ok || q < 1 || q > 99 || strings.TrimSpace(a) == "" || len(m) != 3 || m < "M01" || m > "M12" {
+			invalid()
+			return
+		}
+		n, e := strconv.Atoi(m[1:])
+		if e != nil || fmt.Sprintf("M%02d", n) != m {
+			invalid()
+			return
+		}
+		for _, old := range s.rows {
+			if old.User == user && old.Key == key {
+				if old.Merchant != m || old.Address != a || old.Quantity != q {
+					conflict()
+					return
+				}
+				enc.Encode(old)
+				return
+			}
+		}
+		var b [16]byte
+		if _, e := rand.Read(b[:]); e != nil {
+			up()
+			return
+		}
+		o = Order{ID: hex.EncodeToString(b[:]), User: user, Key: key, Merchant: m, Quantity: q, Address: a, Cents: q * 30}
+		status = 201
+	case "event":
+		id := f.str("event_id")
+		c, ok := f.num("cents")
+		v := string(f["success"])
+		ev := event{f.str("order_id"), c, v == "true"}
+		if !ok || id == "" || ev.Order == "" || v != "true" && v != "false" {
+			invalid()
+			return
+		}
+		for _, old := range s.rows {
+			if prev, found := events(old)[id]; found {
+				if prev != ev {
+					conflict()
+					return
+				}
+				enc.Encode(old)
+				return
+			}
+		}
+		o, ok = s.rows[ev.Order]
+		if !ok {
+			fail(404, "NOT_FOUND")
+			return
+		}
+		if o.Cents != c {
+			invalid()
+			return
+		}
+		m := events(o)
+		m[id] = ev
+		b, _ := json.Marshal(m)
+		o.Extra = string(b)
+		o.Paid = o.Paid || ev.Success
+	default:
+		var ok bool
+		o, ok = s.rows[path[1]]
+		if !ok {
+			fail(404, "NOT_FOUND")
+			return
+		}
+		if act == "confirm" && merchant != o.Merchant || act != "confirm" && user != o.User {
+			fail(403, "FORBIDDEN")
+			return
+		}
+		if act == "get" || act == "pay" && o.Paid {
+			enc.Encode(o)
+			return
+		}
+		if act == "confirm" {
+			if !o.Paid {
+				conflict()
+				return
+			}
+			o.Confirmed = true
+		} else {
+			s.mu.Unlock()
+			c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			e := s.p.Debit(c, o.ID, "debit-"+o.ID, o.Cents)
+			cancel()
+			s.mu.Lock()
+			if e != nil {
+				w.WriteHeader(202)
+				enc.Encode(o)
+				return
+			}
+			if !s.load(ctx) {
+				up()
+				return
+			}
+			o = s.rows[o.ID]
+			o.Paid = true
+		}
+	}
+	if !s.put(ctx, o) {
+		up()
+		return
+	}
+	w.WriteHeader(status)
+	enc.Encode(o)
+}
