@@ -1,0 +1,232 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+func bounded(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+func checkResult(t *testing.T, got, want error) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected lifecycle signal")
+	}
+	var zero T
+	return zero
+}
+func pending(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+		t.Fatal("completed before callback returned")
+	default:
+	}
+}
+func offer(t *testing.T, b *stream.Board, name, tenant string) *stream.Receipt {
+	t.Helper()
+	r, err := b.Send(bounded(t), name, stream.Message{Tenant: tenant, ID: "same"})
+	checkResult(t, err, nil)
+	return r
+}
+func expired() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+func holdCallback(t *testing.T) (stream.Handler, chan context.Context, func()) {
+	started := make(chan context.Context, 8)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	return func(ctx context.Context, m stream.Message) error {
+		started <- ctx
+		<-gate
+		return nil
+	}, started, release
+}
+
+func TestRetireAndReuse(t *testing.T) {
+	b := stream.New(2, 2)
+	hold, started, release := holdCallback(t)
+	failure := errors.New("render")
+	s, err := b.Subscribe("x", func(ctx context.Context, m stream.Message) error {
+		switch m.Tenant {
+		case "bad":
+			return failure
+		case "ok":
+			return nil
+		}
+		return hold(ctx, m)
+	})
+	checkResult(t, err, nil)
+	bad := offer(t, b, "x", "bad")
+	ok := offer(t, b, "x", "ok")
+	checkResult(t, bad.Wait(bounded(t)), failure)
+	checkResult(t, ok.Wait(bounded(t)), nil)
+	active := offer(t, b, "x", "a")
+	work := receive(t, started)
+	queued := offer(t, b, "x", "a")
+	other := offer(t, b, "x", "b")
+	work2 := receive(t, started)
+	last := offer(t, b, "x", "c")
+	dead := expired()
+	checkResult(t, s.Stop(dead), context.Canceled)
+	_, err = b.Send(bounded(t), "x", stream.Message{Tenant: "a", ID: "1"})
+	checkResult(t, err, stream.ErrUnknown)
+	fresh, err := b.Subscribe("x", func(context.Context, stream.Message) error { return nil })
+	checkResult(t, err, nil)
+	checkResult(t, offer(t, b, "x", "a").Wait(bounded(t)), nil)
+	for _, r := range []*stream.Receipt{queued, last} {
+		checkResult(t, r.Wait(bounded(t)), stream.ErrStopped)
+		receive(t, r.Done())
+	}
+	receive(t, work.Done())
+	receive(t, work2.Done())
+	pending(t, s.Done())
+	pending(t, active.Done())
+	pending(t, other.Done())
+	checkResult(t, active.Wait(dead), context.Canceled)
+	checkResult(t, s.Stop(dead), context.Canceled)
+	want := stream.Snapshot{Accepted: 6, Started: 4, Active: 2, Succeeded: 1, Failed: 1, Canceled: 2}
+	if got := s.Snapshot(); got != want {
+		t.Fatalf("during stop %+v", got)
+	}
+	release()
+	receive(t, s.Done())
+	checkResult(t, s.Stop(dead), nil)
+	for _, r := range []*stream.Receipt{active, other, queued, last} {
+		checkResult(t, r.Wait(dead), stream.ErrStopped)
+	}
+	checkResult(t, bad.Wait(dead), failure)
+	checkResult(t, ok.Wait(dead), nil)
+	want.Active = 0
+	want.Canceled = 4
+	if got := s.Snapshot(); got != want {
+		t.Fatalf("after stop %+v", got)
+	}
+	checkResult(t, offer(t, b, "x", "a").Wait(bounded(t)), nil)
+	checkResult(t, b.Close(bounded(t)), nil)
+	receive(t, fresh.Done())
+}
+
+func TestCloseWaitsForDetachedGeneration(t *testing.T) {
+	b := stream.New(1, 1)
+	hold, started, release := holdCallback(t)
+	old, err := b.Subscribe("x", hold)
+	checkResult(t, err, nil)
+	r := offer(t, b, "x", "a")
+	receive(t, started)
+	dead := expired()
+	checkResult(t, old.Stop(dead), context.Canceled)
+	var sessions []*stream.Session
+	var workers []context.Context
+	var receipts []*stream.Receipt
+	var releases []func()
+	for _, name := range []string{"x", "y", "z"} {
+		h, entered, finish := holdCallback(t)
+		s, err := b.Subscribe(name, h)
+		checkResult(t, err, nil)
+		sessions = append(sessions, s)
+		receipts = append(receipts, offer(t, b, name, "a"))
+		workers = append(workers, receive(t, entered))
+		releases = append(releases, finish)
+	}
+	checkResult(t, b.Close(dead), context.Canceled)
+	_, err = b.Subscribe("new", hold)
+	checkResult(t, err, stream.ErrClosed)
+	_, err = b.Send(bounded(t), "x", stream.Message{Tenant: "a", ID: "2"})
+	checkResult(t, err, stream.ErrClosed)
+	for i, w := range workers {
+		receive(t, w.Done())
+		pending(t, sessions[i].Done())
+		pending(t, receipts[i].Done())
+	}
+	for _, finish := range releases {
+		finish()
+	}
+	for i, s := range sessions {
+		receive(t, s.Done())
+		checkResult(t, receipts[i].Wait(dead), stream.ErrStopped)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	checkResult(t, b.Close(ctx), context.DeadlineExceeded)
+	pending(t, old.Done())
+	release()
+	checkResult(t, b.Close(bounded(t)), nil)
+	checkResult(t, b.Close(dead), nil)
+	checkResult(t, old.Stop(dead), nil)
+	checkResult(t, r.Wait(dead), stream.ErrStopped)
+}
+
+// Signal when Send starts observing cancellation while the queue is full.
+type observedWait struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (w *observedWait) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.waiting) })
+	return w.Context.Done()
+}
+
+func TestFullQueueDuringSwitch(t *testing.T) {
+	b := stream.New(1, 1)
+	hold, entered, release := holdCallback(t)
+	s, err := b.Subscribe("x", hold)
+	checkResult(t, err, nil)
+	first := offer(t, b, "x", "one")
+	receive(t, entered)
+	queued := offer(t, b, "x", "two")
+	send := func(ctx context.Context) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := b.Send(ctx, "x", stream.Message{Tenant: "three", ID: "3"})
+			result <- err
+		}()
+		return result
+	}
+	ctx, cancel := context.WithCancel(bounded(t))
+	defer cancel()
+	w := &observedWait{Context: ctx, waiting: make(chan struct{})}
+	canceled := send(w)
+	receive(t, w.waiting)
+	cancel()
+	checkResult(t, receive(t, canceled), context.Canceled)
+	w = &observedWait{Context: bounded(t), waiting: make(chan struct{})}
+	blocked := send(w)
+	receive(t, w.waiting)
+	checkResult(t, s.Stop(expired()), context.Canceled)
+	fresh, err := b.Subscribe("x", func(context.Context, stream.Message) error { return nil })
+	checkResult(t, err, nil)
+	checkResult(t, receive(t, blocked), stream.ErrStopped)
+	checkResult(t, queued.Wait(bounded(t)), stream.ErrStopped)
+	if got := fresh.Snapshot(); got.Accepted != 0 {
+		t.Fatal(got)
+	}
+	release()
+	checkResult(t, s.Stop(bounded(t)), nil)
+	checkResult(t, first.Wait(expired()), stream.ErrStopped)
+	if got := s.Snapshot(); got != (stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2}) {
+		t.Fatal(got)
+	}
+	checkResult(t, b.Close(bounded(t)), nil)
+}

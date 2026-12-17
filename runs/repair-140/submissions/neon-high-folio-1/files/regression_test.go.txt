@@ -1,0 +1,962 @@
+package folio_test
+
+import (
+	"atelier/folio"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"testing"
+)
+
+func cardIDs(cards []folio.Card) []string {
+	ids := make([]string, len(cards))
+	for i, c := range cards {
+		ids[i] = c.ID
+	}
+	return ids
+}
+
+func cardTitles(cards []folio.Card) []string {
+	titles := make([]string, len(cards))
+	for i, c := range cards {
+		titles[i] = c.Title
+	}
+	return titles
+}
+
+func assertArchiveBudget(t *testing.T, lib *folio.Library, before uint64, ops uint64, label string) {
+	t.Helper()
+	got := lib.ArchiveReads() - before
+	limit := 3 * ops
+	if got > limit {
+		t.Fatalf("%s: ArchiveReads delta = %d, exceeds budget %d (%d ops)", label, got, limit, ops)
+	}
+}
+
+func assertResult(t *testing.T, label string, got folio.Result, wantRev, wantCount int, wantIDs, wantTitles []string, wantNext bool) {
+	t.Helper()
+	if got.Items == nil {
+		t.Fatalf("%s: Items is nil, want non-nil slice", label)
+	}
+	if got.Revision != wantRev {
+		t.Fatalf("%s: Revision = %d, want %d", label, got.Revision, wantRev)
+	}
+	if got.Count != wantCount {
+		t.Fatalf("%s: Count = %d, want %d", label, got.Count, wantCount)
+	}
+	if gotIDs := cardIDs(got.Items); !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("%s: item IDs = %v, want %v", label, gotIDs, wantIDs)
+	}
+	if wantTitles != nil {
+		if gotTitles := cardTitles(got.Items); !reflect.DeepEqual(gotTitles, wantTitles) {
+			t.Fatalf("%s: item Titles = %v, want %v", label, gotTitles, wantTitles)
+		}
+	}
+	if wantNext && got.Next == "" {
+		t.Fatalf("%s: Next is empty, want non-empty bookmark", label)
+	}
+	if !wantNext && got.Next != "" {
+		t.Fatalf("%s: Next = %q, want empty", label, got.Next)
+	}
+}
+
+func TestIncident4821Replay(t *testing.T) {
+	lib := folio.New()
+	rev, err := lib.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p1", Title: "灯塔", Rank: 40, Scope: folio.Everyone},
+			{ID: "p2", Title: "花园", Rank: 30, Scope: folio.Everyone},
+			{ID: "p3", Title: "石阶", Rank: 20, Scope: folio.Everyone},
+			{ID: "p4", Title: "码头", Rank: 10, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || rev != 1 {
+		t.Fatalf("rev1 apply: rev=%d err=%v", rev, err)
+	}
+
+	web1 := lib.Open()
+	web2 := lib.Open()
+
+	// 09:10:08 web-1 guest browses first 2 items and saves K.
+	page1, err := web1.Browse(folio.Request{Album: "amber", Viewer: "", Limit: 2})
+	if err != nil {
+		t.Fatalf("page1 browse: %v", err)
+	}
+	assertResult(t, "page1", page1, 1, 4, []string{"p1", "p2"}, []string{"灯塔", "花园"}, true)
+	k := page1.Next
+
+	// Also build an equivalent legacy bookmark at offset 2 to verify both link formats.
+	legacyK, err := lib.Legacy("amber", "", 1, 2)
+	if err != nil {
+		t.Fatalf("legacy bookmark: %v", err)
+	}
+
+	// 09:10:26 web-1 warms its cache on both K and legacyK at rev 1.
+	for name, cursor := range map[string]string{"anchor": k, "legacy": legacyK} {
+		res, err := web1.Browse(folio.Request{Album: "amber", Viewer: "", After: cursor, Limit: 2})
+		if err != nil {
+			t.Fatalf("rev1 %s browse: %v", name, err)
+		}
+		assertResult(t, "rev1 "+name, res, 1, 4, []string{"p3", "p4"}, []string{"石阶", "码头"}, false)
+	}
+
+	// 09:32:11 editor removes 石阶 and renames 码头.
+	rev, err = lib.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p3", Title: "石阶", Rank: 20, Scope: folio.Removed},
+			{ID: "p4", Title: "新码头", Rank: 10, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || rev != 2 {
+		t.Fatalf("rev2 apply: rev=%d err=%v", rev, err)
+	}
+
+	// 09:32:19 & 09:32:20 both web-1 (warm cache) and web-2 (fresh reader) must agree.
+	for _, rdr := range []struct {
+		name string
+		r    *folio.Reader
+	}{{"web1", web1}, {"web2", web2}} {
+		for _, linkCase := range []struct {
+			name   string
+			cursor string
+		}{{"anchor", k}, {"legacy", legacyK}} {
+			q := folio.Request{Album: "amber", Viewer: "", After: linkCase.cursor, Limit: 2}
+			before := lib.ArchiveReads()
+			bRes, err := rdr.r.Browse(q)
+			if err != nil {
+				t.Fatalf("rev2 %s %s browse: %v", rdr.name, linkCase.name, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "rev2 browse "+rdr.name+" "+linkCase.name)
+			assertResult(t, "rev2 browse "+rdr.name+" "+linkCase.name, bRes, 1, 3, []string{"p4"}, []string{"码头"}, false)
+
+			before = lib.ArchiveReads()
+			eRes, err := rdr.r.Export(q)
+			if err != nil {
+				t.Fatalf("rev2 %s %s export: %v", rdr.name, linkCase.name, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "rev2 export "+rdr.name+" "+linkCase.name)
+			assertResult(t, "rev2 export "+rdr.name+" "+linkCase.name, eRes, 1, 3, []string{"p4"}, []string{"码头"}, false)
+		}
+	}
+
+	// 10:04:00 editor republishes 石阶 as 雨天石阶.
+	rev, err = lib.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p3", Title: "雨天石阶", Rank: 20, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || rev != 3 {
+		t.Fatalf("rev3 apply: rev=%d err=%v", rev, err)
+	}
+
+	// 10:04:28 old links must NOT restore 石阶 on Browse or Export, on any reader.
+	for _, rdr := range []struct {
+		name string
+		r    *folio.Reader
+	}{{"web1", web1}, {"web2", web2}, {"web3", lib.Open()}} {
+		for _, linkCase := range []struct {
+			name   string
+			cursor string
+		}{{"anchor", k}, {"legacy", legacyK}} {
+			q := folio.Request{Album: "amber", Viewer: "", After: linkCase.cursor, Limit: 2}
+			before := lib.ArchiveReads()
+			bRes, err := rdr.r.Browse(q)
+			if err != nil {
+				t.Fatalf("rev3 %s %s browse: %v", rdr.name, linkCase.name, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "rev3 browse "+rdr.name+" "+linkCase.name)
+			assertResult(t, "rev3 browse "+rdr.name+" "+linkCase.name, bRes, 1, 3, []string{"p4"}, []string{"码头"}, false)
+
+			before = lib.ArchiveReads()
+			eRes, err := rdr.r.Export(q)
+			if err != nil {
+				t.Fatalf("rev3 %s %s export: %v", rdr.name, linkCase.name, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "rev3 export "+rdr.name+" "+linkCase.name)
+			assertResult(t, "rev3 export "+rdr.name+" "+linkCase.name, eRes, 1, 3, []string{"p4"}, []string{"码头"}, false)
+		}
+	}
+
+	// 10:04:34 fresh homepage opens rev 3 and sees 雨天石阶 and 新码头.
+	home, err := web1.Browse(folio.Request{Album: "amber", Viewer: "", Limit: 10})
+	if err != nil {
+		t.Fatalf("rev3 home browse: %v", err)
+	}
+	assertResult(t, "rev3 home", home, 3, 4, []string{"p1", "p2", "p3", "p4"}, []string{"灯塔", "花园", "雨天石阶", "新码头"}, false)
+}
+
+func TestItemScopeFlickerAcrossRoles(t *testing.T) {
+	lib := folio.New()
+	_, err := lib.Apply("alice", folio.Batch{
+		Scope: folio.Everyone,
+		Items: []folio.Item{
+			{ID: "anchor", Title: "Head", Rank: 100, Scope: folio.Everyone},
+			{ID: "e_rem", Title: "E-Rem", Rank: 90, Scope: folio.Everyone},
+			{ID: "e_own", Title: "E-Own", Rank: 80, Scope: folio.Everyone},
+			{ID: "e_cir", Title: "E-Cir", Rank: 70, Scope: folio.Everyone},
+			{ID: "c_own", Title: "C-Own", Rank: 60, Scope: folio.Circle},
+			{ID: "c_rem", Title: "C-Rem", Rank: 50, Scope: folio.Circle},
+			{ID: "o_rem", Title: "O-Rem", Rank: 40, Scope: folio.Owner},
+			{ID: "keep_e", Title: "Keep-E", Rank: 30, Scope: folio.Everyone},
+			{ID: "keep_c", Title: "Keep-C", Rank: 20, Scope: folio.Circle},
+			{ID: "keep_o", Title: "Keep-O", Rank: 10, Scope: folio.Owner},
+			{ID: "was_rem", Title: "Was-Rem", Rank: 5, Scope: folio.Removed},
+		},
+		Memberships: []folio.Membership{{User: "member1", Joined: true}},
+	})
+	if err != nil {
+		t.Fatalf("rev1: %v", err)
+	}
+
+	viewers := []string{"", "outsider", "member1", "alice"}
+	warm := lib.Open()
+	anchors := make(map[string]string)
+	legacies := make(map[string]string)
+	for _, viewer := range viewers {
+		first, err := warm.Browse(folio.Request{Album: "alice", Viewer: viewer, Limit: 1})
+		if err != nil || first.Next == "" {
+			t.Fatalf("rev1 first browse %q: res=%+v err=%v", viewer, first, err)
+		}
+		anchors[viewer] = first.Next
+		leg, err := lib.Legacy("alice", viewer, 1, 1)
+		if err != nil {
+			t.Fatalf("legacy %q: %v", viewer, err)
+		}
+		legacies[viewer] = leg
+		// Warm reader cache on rev 1 for both cursors.
+		if _, err := warm.Browse(folio.Request{Album: "alice", Viewer: viewer, After: first.Next, Limit: 20}); err != nil {
+			t.Fatalf("warm rev1 anchor %q: %v", viewer, err)
+		}
+		if _, err := warm.Browse(folio.Request{Album: "alice", Viewer: viewer, After: leg, Limit: 20}); err != nil {
+			t.Fatalf("warm rev1 legacy %q: %v", viewer, err)
+		}
+	}
+
+	// Rev 2: temporarily narrow scopes AND remove the anchor item itself.
+	_, err = lib.Apply("alice", folio.Batch{
+		Items: []folio.Item{
+			{ID: "anchor", Title: "Head-Gone", Rank: 100, Scope: folio.Removed},
+			{ID: "e_rem", Title: "E-Rem", Rank: 90, Scope: folio.Removed},
+			{ID: "e_own", Title: "E-Own", Rank: 80, Scope: folio.Owner},
+			{ID: "e_cir", Title: "E-Cir", Rank: 70, Scope: folio.Circle},
+			{ID: "c_own", Title: "C-Own", Rank: 60, Scope: folio.Owner},
+			{ID: "c_rem", Title: "C-Rem", Rank: 50, Scope: folio.Removed},
+			{ID: "o_rem", Title: "O-Rem", Rank: 40, Scope: folio.Removed},
+			{ID: "was_rem", Title: "Now-Public", Rank: 5, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev2: %v", err)
+	}
+
+	// Rev 3: restore everything to wide scopes and add a brand-new item.
+	_, err = lib.Apply("alice", folio.Batch{
+		Items: []folio.Item{
+			{ID: "anchor", Title: "Head-Back", Rank: 100, Scope: folio.Everyone},
+			{ID: "e_rem", Title: "E-Rem-Back", Rank: 90, Scope: folio.Everyone},
+			{ID: "e_own", Title: "E-Own-Back", Rank: 80, Scope: folio.Everyone},
+			{ID: "e_cir", Title: "E-Cir-Back", Rank: 70, Scope: folio.Everyone},
+			{ID: "c_own", Title: "C-Own-Back", Rank: 60, Scope: folio.Circle},
+			{ID: "c_rem", Title: "C-Rem-Back", Rank: 50, Scope: folio.Circle},
+			{ID: "o_rem", Title: "O-Rem-Back", Rank: 40, Scope: folio.Owner},
+			{ID: "brand_new", Title: "Brand-New", Rank: 999, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev3: %v", err)
+	}
+
+	// Anchor was removed at rev 2, so anchor is NOT counted in Count for anyone.
+	// was_rem was Removed at rev 1, so it NEVER enters rev 1 bookmarks.
+	// brand_new did not exist at rev 1, so it NEVER enters rev 1 bookmarks.
+	wantByViewer := map[string][]string{
+		"":         {"keep_e"},
+		"outsider": {"keep_e"},
+		"member1":  {"e_cir", "keep_e", "keep_c"},
+		"alice":    {"e_own", "e_cir", "c_own", "keep_e", "keep_c", "keep_o"},
+	}
+
+	for _, viewer := range viewers {
+		wantIDs := wantByViewer[viewer]
+		for _, rdr := range []*folio.Reader{warm, lib.Open()} {
+			for kind, cursor := range map[string]string{"anchor": anchors[viewer], "legacy": legacies[viewer]} {
+				q := folio.Request{Album: "alice", Viewer: viewer, After: cursor, Limit: 20}
+				bRes, err := rdr.Browse(q)
+				if err != nil {
+					t.Fatalf("browse viewer=%q kind=%s: %v", viewer, kind, err)
+				}
+				assertResult(t, fmt.Sprintf("browse viewer=%q kind=%s", viewer, kind), bRes, 1, len(wantIDs), wantIDs, nil, false)
+
+				eRes, err := rdr.Export(q)
+				if err != nil {
+					t.Fatalf("export viewer=%q kind=%s: %v", viewer, kind, err)
+				}
+				assertResult(t, fmt.Sprintf("export viewer=%q kind=%s", viewer, kind), eRes, 1, len(wantIDs), wantIDs, nil, false)
+			}
+		}
+	}
+}
+
+func TestAlbumScopeFlicker(t *testing.T) {
+	cases := []struct {
+		name           string
+		dipScope       folio.Scope
+		wantGuestCount int
+		wantMemCount   int
+		wantOwnerCount int
+	}{
+		{name: "dip_to_circle", dipScope: folio.Circle, wantGuestCount: 0, wantMemCount: 3, wantOwnerCount: 4},
+		{name: "dip_to_owner", dipScope: folio.Owner, wantGuestCount: 0, wantMemCount: 0, wantOwnerCount: 4},
+		{name: "dip_to_removed", dipScope: folio.Removed, wantGuestCount: 0, wantMemCount: 0, wantOwnerCount: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := folio.New()
+			_, err := lib.Apply("maya", folio.Batch{
+				Scope: folio.Everyone,
+				Items: []folio.Item{
+					{ID: "i1", Title: "One", Rank: 4, Scope: folio.Everyone},
+					{ID: "i2", Title: "Two", Rank: 3, Scope: folio.Everyone},
+					{ID: "i3", Title: "Three", Rank: 2, Scope: folio.Circle},
+					{ID: "i4", Title: "Four", Rank: 1, Scope: folio.Owner},
+				},
+				Memberships: []folio.Membership{{User: "pal", Joined: true}},
+			})
+			if err != nil {
+				t.Fatalf("rev1: %v", err)
+			}
+
+			warm := lib.Open()
+			guestFirst, err := warm.Browse(folio.Request{Album: "maya", Viewer: "", Limit: 1})
+			if err != nil || guestFirst.Next == "" {
+				t.Fatalf("guest first: %+v %v", guestFirst, err)
+			}
+			memFirst, err := warm.Browse(folio.Request{Album: "maya", Viewer: "pal", Limit: 1})
+			if err != nil || memFirst.Next == "" {
+				t.Fatalf("mem first: %+v %v", memFirst, err)
+			}
+			ownerFirst, err := warm.Browse(folio.Request{Album: "maya", Viewer: "maya", Limit: 1})
+			if err != nil || ownerFirst.Next == "" {
+				t.Fatalf("owner first: %+v %v", ownerFirst, err)
+			}
+
+			// Warm cache on rev 1 next pages.
+			for _, q := range []folio.Request{
+				{Album: "maya", Viewer: "", After: guestFirst.Next, Limit: 5},
+				{Album: "maya", Viewer: "pal", After: memFirst.Next, Limit: 5},
+				{Album: "maya", Viewer: "maya", After: ownerFirst.Next, Limit: 5},
+			} {
+				if _, err := warm.Browse(q); err != nil {
+					t.Fatalf("warm browse %+v: %v", q, err)
+				}
+			}
+
+			// Rev 2: dip album scope without touching any items.
+			if _, err := lib.Apply("maya", folio.Batch{Scope: tc.dipScope}); err != nil {
+				t.Fatalf("rev2: %v", err)
+			}
+			// Rev 3: restore album scope to Everyone.
+			if _, err := lib.Apply("maya", folio.Batch{Scope: folio.Everyone}); err != nil {
+				t.Fatalf("rev3: %v", err)
+			}
+
+			checks := []struct {
+				viewer    string
+				cursor    string
+				wantCount int
+			}{
+				{"", guestFirst.Next, tc.wantGuestCount},
+				{"pal", memFirst.Next, tc.wantMemCount},
+				{"maya", ownerFirst.Next, tc.wantOwnerCount},
+			}
+			for _, ck := range checks {
+				wantItems := 0
+				if ck.wantCount > 0 {
+					wantItems = ck.wantCount - 1
+				}
+				for _, rdr := range []*folio.Reader{warm, lib.Open()} {
+					q := folio.Request{Album: "maya", Viewer: ck.viewer, After: ck.cursor, Limit: 10}
+					bRes, err := rdr.Browse(q)
+					if err != nil {
+						t.Fatalf("browse %q: %v", ck.viewer, err)
+					}
+					if bRes.Items == nil || bRes.Count != ck.wantCount || len(bRes.Items) != wantItems || bRes.Next != "" {
+						t.Fatalf("browse %q: got %+v, want count=%d len=%d", ck.viewer, bRes, ck.wantCount, wantItems)
+					}
+
+					eRes, err := rdr.Export(q)
+					if err != nil {
+						t.Fatalf("export %q: %v", ck.viewer, err)
+					}
+					if eRes.Items == nil || eRes.Count != ck.wantCount || len(eRes.Items) != wantItems || eRes.Next != "" {
+						t.Fatalf("export %q: got %+v, want count=%d len=%d", ck.viewer, eRes, ck.wantCount, wantItems)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMembershipFlickerAndPublicSurvivor(t *testing.T) {
+	t.Run("public_album_keeps_public_items_drops_circle_items", func(t *testing.T) {
+		lib := folio.New()
+		_, err := lib.Apply("nora", folio.Batch{
+			Scope: folio.Everyone,
+			Items: []folio.Item{
+				{ID: "p1", Title: "Public1", Rank: 4, Scope: folio.Everyone},
+				{ID: "c1", Title: "Circle1", Rank: 3, Scope: folio.Circle},
+				{ID: "p2", Title: "Public2", Rank: 2, Scope: folio.Everyone},
+				{ID: "c2", Title: "Circle2", Rank: 1, Scope: folio.Circle},
+			},
+			Memberships: []folio.Membership{
+				{User: "sam", Joined: true},
+				{User: "nora", Joined: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("rev1: %v", err)
+		}
+
+		warm := lib.Open()
+		samFirst, err := warm.Browse(folio.Request{Album: "nora", Viewer: "sam", Limit: 1})
+		if err != nil {
+			t.Fatalf("sam first: %v", err)
+		}
+		ownerFirst, err := warm.Browse(folio.Request{Album: "nora", Viewer: "nora", Limit: 1})
+		if err != nil {
+			t.Fatalf("owner first: %v", err)
+		}
+		samLegacy, err := lib.Legacy("nora", "sam", 1, 1)
+		if err != nil {
+			t.Fatalf("sam legacy: %v", err)
+		}
+
+		// Warm cache at rev 1.
+		if _, err := warm.Browse(folio.Request{Album: "nora", Viewer: "sam", After: samFirst.Next, Limit: 10}); err != nil {
+			t.Fatalf("warm sam: %v", err)
+		}
+
+		// Rev 2: sam leaves, owner also explicitly marked Joined=false (must NOT affect owner!).
+		_, err = lib.Apply("nora", folio.Batch{
+			Memberships: []folio.Membership{
+				{User: "sam", Joined: false},
+				{User: "nora", Joined: false},
+			},
+		})
+		if err != nil {
+			t.Fatalf("rev2: %v", err)
+		}
+
+		// Rev 3: sam rejoins.
+		_, err = lib.Apply("nora", folio.Batch{
+			Memberships: []folio.Membership{{User: "sam", Joined: true}},
+		})
+		if err != nil {
+			t.Fatalf("rev3: %v", err)
+		}
+
+		// For sam: c1 and c2 were lost at rev 2 and must not come back; p1 and p2 survive.
+		for _, rdr := range []*folio.Reader{warm, lib.Open()} {
+			for kind, cursor := range map[string]string{"anchor": samFirst.Next, "legacy": samLegacy} {
+				q := folio.Request{Album: "nora", Viewer: "sam", After: cursor, Limit: 10}
+				bRes, err := rdr.Browse(q)
+				if err != nil {
+					t.Fatalf("sam browse %s: %v", kind, err)
+				}
+				assertResult(t, "sam browse "+kind, bRes, 1, 2, []string{"p2"}, []string{"Public2"}, false)
+
+				eRes, err := rdr.Export(q)
+				if err != nil {
+					t.Fatalf("sam export %s: %v", kind, err)
+				}
+				assertResult(t, "sam export "+kind, eRes, 1, 2, []string{"p2"}, []string{"Public2"}, false)
+			}
+
+			// Owner is unaffected by membership removal.
+			oq := folio.Request{Album: "nora", Viewer: "nora", After: ownerFirst.Next, Limit: 10}
+			oRes, err := rdr.Browse(oq)
+			if err != nil {
+				t.Fatalf("owner browse: %v", err)
+			}
+			assertResult(t, "owner browse", oRes, 1, 4, []string{"c1", "p2", "c2"}, nil, false)
+		}
+	})
+
+	t.Run("circle_album_drops_all_items_when_member_leaves_and_rejoins", func(t *testing.T) {
+		lib := folio.New()
+		_, err := lib.Apply("nora", folio.Batch{
+			Scope: folio.Circle,
+			Items: []folio.Item{
+				{ID: "p1", Title: "Public1", Rank: 2, Scope: folio.Everyone},
+				{ID: "p2", Title: "Public2", Rank: 1, Scope: folio.Everyone},
+			},
+			Memberships: []folio.Membership{{User: "sam", Joined: true}},
+		})
+		if err != nil {
+			t.Fatalf("rev1: %v", err)
+		}
+		warm := lib.Open()
+		first, err := warm.Browse(folio.Request{Album: "nora", Viewer: "sam", Limit: 1})
+		if err != nil || first.Next == "" {
+			t.Fatalf("first: %+v %v", first, err)
+		}
+		if _, err := warm.Browse(folio.Request{Album: "nora", Viewer: "sam", After: first.Next, Limit: 5}); err != nil {
+			t.Fatalf("warm: %v", err)
+		}
+
+		if _, err := lib.Apply("nora", folio.Batch{Memberships: []folio.Membership{{User: "sam", Joined: false}}}); err != nil {
+			t.Fatalf("rev2: %v", err)
+		}
+		if _, err := lib.Apply("nora", folio.Batch{Memberships: []folio.Membership{{User: "sam", Joined: true}}}); err != nil {
+			t.Fatalf("rev3: %v", err)
+		}
+
+		for _, rdr := range []*folio.Reader{warm, lib.Open()} {
+			q := folio.Request{Album: "nora", Viewer: "sam", After: first.Next, Limit: 5}
+			bRes, err := rdr.Browse(q)
+			if err != nil {
+				t.Fatalf("browse: %v", err)
+			}
+			assertResult(t, "circle album browse", bRes, 1, 0, []string{}, []string{}, false)
+			eRes, err := rdr.Export(q)
+			if err != nil {
+				t.Fatalf("export: %v", err)
+			}
+			assertResult(t, "circle album export", eRes, 1, 0, []string{}, []string{}, false)
+		}
+	})
+}
+
+func TestAtomicBatchVisibility(t *testing.T) {
+	lib := folio.New()
+	_, err := lib.Apply("kai", folio.Batch{
+		Scope: folio.Everyone,
+		Items: []folio.Item{
+			{ID: "a", Title: "A", Rank: 3, Scope: folio.Everyone},
+			{ID: "b", Title: "B", Rank: 2, Scope: folio.Circle},
+			{ID: "c", Title: "C", Rank: 1, Scope: folio.Circle},
+		},
+		Memberships: []folio.Membership{{User: "m1", Joined: true}},
+	})
+	if err != nil {
+		t.Fatalf("rev1: %v", err)
+	}
+
+	r := lib.Open()
+	m1Page1, err := r.Browse(folio.Request{Album: "kai", Viewer: "m1", Limit: 1})
+	if err != nil {
+		t.Fatalf("m1 page1: %v", err)
+	}
+	u2Leg, err := lib.Legacy("kai", "u2", 1, 0)
+	if err != nil {
+		t.Fatalf("u2 legacy: %v", err)
+	}
+
+	// Rev 2: m1 leaves and item b widens to Everyone in the same atomic batch.
+	_, err = lib.Apply("kai", folio.Batch{
+		Items:       []folio.Item{{ID: "b", Title: "B2", Rank: 2, Scope: folio.Everyone}},
+		Memberships: []folio.Membership{{User: "m1", Joined: false}},
+	})
+	if err != nil {
+		t.Fatalf("rev2: %v", err)
+	}
+
+	// Failed edit must not change revision or visibility.
+	if v, err := lib.Apply("kai", folio.Batch{
+		Scope: folio.Removed,
+		Items: []folio.Item{
+			{ID: "a", Title: "dup1", Rank: 1, Scope: folio.Removed},
+			{ID: "a", Title: "dup2", Rank: 1, Scope: folio.Removed},
+		},
+	}); v != 0 || !errors.Is(err, folio.ErrInput) {
+		t.Fatalf("expected ErrInput on duplicate item ID, got v=%d err=%v", v, err)
+	}
+
+	// For m1: item a (Everyone) and item b (widened to Everyone atomically with leave) survive; c is dropped.
+	m1Res, err := r.Browse(folio.Request{Album: "kai", Viewer: "m1", After: m1Page1.Next, Limit: 5})
+	if err != nil {
+		t.Fatalf("m1 rev2 browse: %v", err)
+	}
+	assertResult(t, "m1 atomic leave+widen", m1Res, 1, 2, []string{"b"}, []string{"B"}, false)
+
+	// Rev 3: album narrows Everyone -> Circle atomically with u2 joining!
+	_, err = lib.Apply("kai", folio.Batch{
+		Scope:       folio.Circle,
+		Memberships: []folio.Membership{{User: "u2", Joined: true}},
+	})
+	if err != nil {
+		t.Fatalf("rev3: %v", err)
+	}
+
+	// For u2 (who only had 'a' visible at rev 1): u2 joined in the exact batch album became Circle, so 'a' survives!
+	u2Res, err := r.Export(folio.Request{Album: "kai", Viewer: "u2", After: u2Leg})
+	if err != nil {
+		t.Fatalf("u2 rev3 export: %v", err)
+	}
+	assertResult(t, "u2 atomic join+narrow", u2Res, 1, 1, []string{"a"}, []string{"A"}, false)
+}
+
+func TestBookmarkSemanticsAndPagination(t *testing.T) {
+	lib := folio.New()
+	_, err := lib.Apply("Amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "B", Title: "B1", Rank: 5, Scope: folio.Everyone},
+			{ID: "a", Title: "a1", Rank: 5, Scope: folio.Everyone},
+			{ID: "A", Title: "A1", Rank: 5, Scope: folio.Everyone},
+			{ID: "C", Title: "C1", Rank: 4, Scope: folio.Removed},
+			{ID: "D", Title: "D1", Rank: 3, Scope: folio.Everyone},
+			{ID: "E", Title: "E1", Rank: 2, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev1: %v", err)
+	}
+
+	// Go string order for Rank 5: "A" (0x41) < "B" (0x42) < "a" (0x61).
+	// Raw rev 1 order: 0:A, 1:B, 2:a, 3:C(Removed), 4:D, 5:E.
+	r1 := lib.Open()
+	p1, err := r1.Browse(folio.Request{Album: "Amber", Viewer: "", Limit: 2})
+	if err != nil {
+		t.Fatalf("p1: %v", err)
+	}
+	assertResult(t, "p1", p1, 1, 5, []string{"A", "B"}, []string{"A1", "B1"}, true)
+
+	// Mutating returned slice must not corrupt cached result.
+	p1.Items[0].Title = "CORRUPTED"
+	p1Again, err := r1.Browse(folio.Request{Album: "Amber", Viewer: "", Limit: 2})
+	if err != nil {
+		t.Fatalf("p1Again: %v", err)
+	}
+	assertResult(t, "p1Again after caller mutation", p1Again, 1, 5, []string{"A", "B"}, []string{"A1", "B1"}, true)
+
+	// Case-sensitive album/viewer binding: "amber" != "Amber".
+	if _, err := r1.Browse(folio.Request{Album: "Amber", Viewer: "amber", After: p1.Next, Limit: 2}); !errors.Is(err, folio.ErrLink) {
+		t.Fatalf("expected ErrLink for mismatched viewer, got %v", err)
+	}
+
+	// Rev 2: remove "a" and "E", change rank and title of "D".
+	_, err = lib.Apply("Amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "a", Title: "a2", Rank: 5, Scope: folio.Removed},
+			{ID: "D", Title: "D2", Rank: 99, Scope: folio.Everyone},
+			{ID: "E", Title: "E2", Rank: 2, Scope: folio.Removed},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev2: %v", err)
+	}
+
+	// Page 2 with Limit=2 skips removed "a" and "C", returns "D" (original Title "D1", Rank 3),
+	// and must omit Next because "E" was also removed.
+	r2 := lib.Open()
+	p2, err := r2.Browse(folio.Request{Album: "Amber", Viewer: "", After: p1.Next, Limit: 2})
+	if err != nil {
+		t.Fatalf("p2: %v", err)
+	}
+	assertResult(t, "p2", p2, 1, 3, []string{"D"}, []string{"D1"}, false)
+	if p2.Items[0].Rank != 3 {
+		t.Fatalf("p2 Rank = %d, want 3", p2.Items[0].Rank)
+	}
+
+	// Legacy offset 3 starts at C (removed at rev 1) -> returns D with Count=3.
+	leg3, err := lib.Legacy("Amber", "", 1, 3)
+	if err != nil {
+		t.Fatalf("legacy 3: %v", err)
+	}
+	// Export ignores invalid Limit values (0, -1, 100).
+	for _, lim := range []int{-1, 0, 100} {
+		exp, err := r1.Export(folio.Request{Album: "Amber", Viewer: "", After: leg3, Limit: lim})
+		if err != nil {
+			t.Fatalf("export limit=%d: %v", lim, err)
+		}
+		assertResult(t, fmt.Sprintf("export limit=%d", lim), exp, 1, 3, []string{"D"}, []string{"D1"}, false)
+	}
+
+	// Legacy at end (index == Len) returns empty non-nil slice and accurate Count=3.
+	legEnd, err := lib.Legacy("Amber", "", 1, 6)
+	if err != nil {
+		t.Fatalf("legacy end: %v", err)
+	}
+	endRes, err := r1.Browse(folio.Request{Album: "Amber", Viewer: "", After: legEnd, Limit: 5})
+	if err != nil {
+		t.Fatalf("browse end: %v", err)
+	}
+	assertResult(t, "browse end", endRes, 1, 3, []string{}, []string{}, false)
+}
+
+func TestArchiveReadsBudgetDeepHistory(t *testing.T) {
+	lib := folio.New()
+	items := make([]folio.Item, 60)
+	for i := range items {
+		scope := folio.Everyone
+		if i%3 == 1 {
+			scope = folio.Circle
+		}
+		items[i] = folio.Item{
+			ID:    fmt.Sprintf("item-%03d", i),
+			Title: fmt.Sprintf("Title-%03d", i),
+			Rank:  1000 - i,
+			Scope: scope,
+		}
+	}
+	if rev, err := lib.Apply("deep", folio.Batch{
+		Scope:       folio.Everyone,
+		Items:       items,
+		Memberships: []folio.Membership{{User: "mem", Joined: true}},
+	}); err != nil || rev != 1 {
+		t.Fatalf("rev1: rev=%d err=%v", rev, err)
+	}
+
+	warm := lib.Open()
+	guestPage1, err := warm.Browse(folio.Request{Album: "deep", Viewer: "", Limit: 5})
+	if err != nil || guestPage1.Next == "" {
+		t.Fatalf("guest page1: %+v %v", guestPage1, err)
+	}
+	memPage1, err := warm.Browse(folio.Request{Album: "deep", Viewer: "mem", Limit: 5})
+	if err != nil || memPage1.Next == "" {
+		t.Fatalf("mem page1: %+v %v", memPage1, err)
+	}
+	ownerPage1, err := warm.Browse(folio.Request{Album: "deep", Viewer: "deep", Limit: 5})
+	if err != nil || ownerPage1.Next == "" {
+		t.Fatalf("owner page1: %+v %v", ownerPage1, err)
+	}
+	memLegacy, err := lib.Legacy("deep", "mem", 1, 5)
+	if err != nil {
+		t.Fatalf("mem legacy: %v", err)
+	}
+
+	// Warm rev 1 cache.
+	if _, err := warm.Browse(folio.Request{Album: "deep", Viewer: "mem", After: memPage1.Next, Limit: 10}); err != nil {
+		t.Fatalf("warm mem: %v", err)
+	}
+
+	// Build 180 revisions across many stripes (stripeWidth=8):
+	// - rev 73 removes item-012 (Everyone), rev 74 republishes it.
+	// - rev 121 drops mem membership, rev 122 restores it (drops Circle items for mem, keeps Everyone).
+	// - rev 155 sets album scope to Circle, rev 156 restores to Everyone (drops everything for guest).
+	for r := 2; r <= 180; r++ {
+		var b folio.Batch
+		switch r {
+		case 73:
+			b.Items = []folio.Item{{ID: "item-012", Title: "gone", Rank: 1000 - 12, Scope: folio.Removed}}
+		case 74:
+			b.Items = []folio.Item{{ID: "item-012", Title: "back", Rank: 1000 - 12, Scope: folio.Everyone}}
+		case 121:
+			b.Memberships = []folio.Membership{{User: "mem", Joined: false}}
+		case 122:
+			b.Memberships = []folio.Membership{{User: "mem", Joined: true}}
+		case 155:
+			b.Scope = folio.Circle
+		case 156:
+			b.Scope = folio.Everyone
+		default:
+			// Routine title edits on public item-000 (keeps Everyone).
+			b.Items = []folio.Item{{ID: "item-000", Title: fmt.Sprintf("v%d", r), Rank: 1000, Scope: folio.Everyone}}
+		}
+		if gotRev, err := lib.Apply("deep", b); err != nil || gotRev != r {
+			t.Fatalf("apply rev %d: gotRev=%d err=%v", r, gotRev, err)
+		}
+	}
+
+	// Guest: album dipped to Circle at rev 155 -> Count 0.
+	before := lib.ArchiveReads()
+	gRes, err := lib.Open().Export(folio.Request{Album: "deep", Viewer: "", After: guestPage1.Next})
+	if err != nil {
+		t.Fatalf("guest export: %v", err)
+	}
+	assertArchiveBudget(t, lib, before, 1, "deep guest export")
+	if gRes.Count != 0 || len(gRes.Items) != 0 || gRes.Items == nil {
+		t.Fatalf("deep guest export: got count=%d len=%d, want 0", gRes.Count, len(gRes.Items))
+	}
+
+	// Member: originally 40 Everyone + 20 Circle = 60 items.
+	// At rev 73, item-012 (Everyone) was removed. At rev 121, all 20 Circle items were lost.
+	// Remaining Count = 39 (all Everyone except item-012).
+	// Anchor memPage1.Next is after item-004 (5 items: 0,1,2,3,4; of which 0,2,3 are Everyone and 1,4 are Circle).
+	// So items after anchor = 39 - 3 = 36.
+	for _, rdr := range []*folio.Reader{warm, lib.Open()} {
+		for kind, cursor := range map[string]string{"anchor": memPage1.Next, "legacy": memLegacy} {
+			q := folio.Request{Album: "deep", Viewer: "mem", After: cursor, Limit: 10}
+			before = lib.ArchiveReads()
+			mBrowse, err := rdr.Browse(q)
+			if err != nil {
+				t.Fatalf("deep mem browse %s: %v", kind, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "deep mem browse "+kind)
+			if mBrowse.Count != 39 || len(mBrowse.Items) != 10 || mBrowse.Next == "" {
+				t.Fatalf("deep mem browse %s: count=%d len=%d next=%q", kind, mBrowse.Count, len(mBrowse.Items), mBrowse.Next)
+			}
+
+			before = lib.ArchiveReads()
+			mExport, err := rdr.Export(q)
+			if err != nil {
+				t.Fatalf("deep mem export %s: %v", kind, err)
+			}
+			assertArchiveBudget(t, lib, before, 1, "deep mem export "+kind)
+			if mExport.Count != 39 || len(mExport.Items) != 36 || mExport.Next != "" {
+				t.Fatalf("deep mem export %s: count=%d len=%d next=%q", kind, mExport.Count, len(mExport.Items), mExport.Next)
+			}
+			for _, c := range mExport.Items {
+				if c.ID == "item-012" {
+					t.Fatalf("deep mem export %s: removed item-012 reappeared", kind)
+				}
+			}
+		}
+	}
+
+	// Owner: only item-012 was removed at rev 73 -> Count 59, items after item-004 = 54.
+	before = lib.ArchiveReads()
+	oExport, err := lib.Open().Export(folio.Request{Album: "deep", Viewer: "deep", After: ownerPage1.Next})
+	if err != nil {
+		t.Fatalf("deep owner export: %v", err)
+	}
+	assertArchiveBudget(t, lib, before, 1, "deep owner export")
+	if oExport.Count != 59 || len(oExport.Items) != 54 || oExport.Next != "" {
+		t.Fatalf("deep owner export: count=%d len=%d next=%q", oExport.Count, len(oExport.Items), oExport.Next)
+	}
+	for _, c := range oExport.Items {
+		if c.ID == "item-012" {
+			t.Fatalf("deep owner export: removed item-012 reappeared")
+		}
+	}
+}
+
+func TestConcurrentReadsAndEdits(t *testing.T) {
+	lib := folio.New()
+	_, err := lib.Apply("studio", folio.Batch{
+		Scope: folio.Everyone,
+		Items: []folio.Item{
+			{ID: "i1", Title: "One", Rank: 6, Scope: folio.Everyone},
+			{ID: "i2", Title: "Two", Rank: 5, Scope: folio.Everyone},
+			{ID: "i3", Title: "Three", Rank: 4, Scope: folio.Everyone},
+			{ID: "i4", Title: "Four", Rank: 3, Scope: folio.Everyone},
+			{ID: "i5", Title: "Five", Rank: 2, Scope: folio.Everyone},
+			{ID: "i6", Title: "Six", Rank: 1, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev1: %v", err)
+	}
+
+	shared := lib.Open()
+	first, err := shared.Browse(folio.Request{Album: "studio", Viewer: "", Limit: 1})
+	if err != nil || first.Next == "" {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	k := first.Next
+
+	// Pre-warm shared reader at rev 1.
+	if _, err := shared.Browse(folio.Request{Album: "studio", Viewer: "", After: k, Limit: 5}); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+
+	const numReaders = 12
+	const opsPerReader = 25
+	beforeReads := lib.ArchiveReads()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, numReaders+1)
+
+	// Writer: atomically removes i3 and i4 together in rev 2, republishes them in rev 3,
+	// then alternates title edits for 20 revisions.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := lib.Apply("studio", folio.Batch{
+			Items: []folio.Item{
+				{ID: "i3", Title: "Three", Rank: 4, Scope: folio.Removed},
+				{ID: "i4", Title: "Four", Rank: 3, Scope: folio.Removed},
+			},
+		}); err != nil {
+			errCh <- fmt.Errorf("apply rev2: %w", err)
+			return
+		}
+		if _, err := lib.Apply("studio", folio.Batch{
+			Items: []folio.Item{
+				{ID: "i3", Title: "Three-Back", Rank: 4, Scope: folio.Everyone},
+				{ID: "i4", Title: "Four-Back", Rank: 3, Scope: folio.Everyone},
+			},
+		}); err != nil {
+			errCh <- fmt.Errorf("apply rev3: %w", err)
+			return
+		}
+		for step := 4; step <= 24; step++ {
+			if _, err := lib.Apply("studio", folio.Batch{
+				Items: []folio.Item{
+					{ID: "i2", Title: fmt.Sprintf("Two-%d", step), Rank: 5, Scope: folio.Everyone},
+				},
+			}); err != nil {
+				errCh <- fmt.Errorf("apply rev%d: %w", step, err)
+				return
+			}
+		}
+	}()
+
+	for g := range numReaders {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			rdr := shared
+			if worker%2 == 1 {
+				rdr = lib.Open()
+			}
+			for i := range opsPerReader {
+				var res folio.Result
+				var err error
+				q := folio.Request{Album: "studio", Viewer: "", After: k, Limit: 5}
+				if i%2 == 0 {
+					res, err = rdr.Browse(q)
+				} else {
+					res, err = rdr.Export(q)
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d op %d: %w", worker, i, err)
+					return
+				}
+				if res.Items == nil || res.Revision != 1 || res.Next != "" {
+					errCh <- fmt.Errorf("worker %d op %d: unexpected meta %+v", worker, i, res)
+					return
+				}
+				// Every single snapshot must either be pre-rev2 (i2,i3,i4,i5,i6; count=6)
+				// or post-rev2 (i2,i5,i6; count=4) — never torn (only i3 without i4 or vice versa)
+				// and never with rev3+ titles.
+				ids := cardIDs(res.Items)
+				titles := cardTitles(res.Items)
+				preRev2 := res.Count == 6 && reflect.DeepEqual(ids, []string{"i2", "i3", "i4", "i5", "i6"}) &&
+					reflect.DeepEqual(titles, []string{"Two", "Three", "Four", "Five", "Six"})
+				postRev2 := res.Count == 4 && reflect.DeepEqual(ids, []string{"i2", "i5", "i6"}) &&
+					reflect.DeepEqual(titles, []string{"Two", "Five", "Six"})
+				if !preRev2 && !postRev2 {
+					errCh <- fmt.Errorf("worker %d op %d: inconsistent snapshot count=%d ids=%v titles=%v", worker, i, res.Count, ids, titles)
+					return
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	assertArchiveBudget(t, lib, beforeReads, numReaders*opsPerReader, "concurrent reads")
+
+	// After all writes complete, both shared (warmed) and fresh readers must see post-rev2 state.
+	for _, rdr := range []*folio.Reader{shared, lib.Open()} {
+		q := folio.Request{Album: "studio", Viewer: "", After: k, Limit: 5}
+		bRes, err := rdr.Browse(q)
+		if err != nil {
+			t.Fatalf("final browse: %v", err)
+		}
+		assertResult(t, "final browse", bRes, 1, 4, []string{"i2", "i5", "i6"}, []string{"Two", "Five", "Six"}, false)
+
+		eRes, err := rdr.Export(q)
+		if err != nil {
+			t.Fatalf("final export: %v", err)
+		}
+		assertResult(t, "final export", eRes, 1, 4, []string{"i2", "i5", "i6"}, []string{"Two", "Five", "Six"}, false)
+	}
+}

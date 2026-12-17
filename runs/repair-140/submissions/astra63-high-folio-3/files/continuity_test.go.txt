@@ -1,0 +1,319 @@
+package folio_test
+
+import (
+	"atelier/folio"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+func publish(t *testing.T, db *folio.Library, album string, b folio.Batch) int {
+	t.Helper()
+	rev, err := db.Apply(album, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rev
+}
+
+func bookmark(t *testing.T, db *folio.Library, album, viewer string, rev, skip int) string {
+	t.Helper()
+	link, err := db.Legacy(album, viewer, rev, skip)
+	if err != nil || link == "" {
+		t.Fatalf("Legacy(%q, %q, %d, %d) = %q, %v", album, viewer, rev, skip, link, err)
+	}
+	return link
+}
+
+func checkRead(t *testing.T, db *folio.Library, read func(folio.Request) (folio.Result, error),
+	q folio.Request, rev, count int, more bool, want ...folio.Card) folio.Result {
+	t.Helper()
+	before := db.ArchiveReads()
+	got, err := read(q)
+	if reads := db.ArchiveReads() - before; reads > 3 {
+		t.Errorf("used %d archive reads for %+v, budget is 3", reads, q)
+	}
+	if err != nil || got.Revision != rev || got.Count != count || (got.Next != "") != more ||
+		got.Items == nil || !slices.Equal(got.Items, want) {
+		t.Fatalf("%+v returned %+v, %v; want revision %d, count %d, more %t, cards %+v (non-nil)",
+			q, got, err, rev, count, more, want)
+	}
+	return got
+}
+
+func TestBookmarkWithdrawal(t *testing.T) {
+	db := folio.New()
+	const album = "amber"
+	a := folio.Card{ID: "a", Title: "灯塔", Rank: 5}
+	b := folio.Card{ID: "b", Title: "花园", Rank: 4}
+	c := folio.Card{ID: "c", Title: "石阶", Rank: 3}
+	d := folio.Card{ID: "d", Title: "码头", Rank: 2}
+	e := folio.Card{ID: "e", Title: "小舟", Rank: 1}
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "a", Title: a.Title, Rank: 5, Scope: folio.Everyone},
+		{ID: "b", Title: b.Title, Rank: 4, Scope: folio.Everyone},
+		{ID: "c", Title: c.Title, Rank: 3, Scope: folio.Everyone},
+		{ID: "d", Title: d.Title, Rank: 2, Scope: folio.Everyone},
+		{ID: "e", Title: e.Title, Rank: 1, Scope: folio.Everyone},
+		{ID: "x", Scope: folio.Owner},
+	}})
+	warm := db.Open()
+	first := folio.Request{Album: album, Limit: 2}
+	q := first
+	q.After = checkRead(t, db, warm.Browse, first, 1, 5, true, a, b).Next
+	page := checkRead(t, db, warm.Browse, q, 1, 5, true, c, d)
+	page.Items[0].Title = "caller edit"
+	checkRead(t, db, warm.Browse, q, 1, 5, true, c, d)
+
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "c", Scope: folio.Removed},
+		{ID: "d", Title: "新码头", Rank: 9, Scope: folio.Everyone},
+		{ID: "x", Scope: folio.Everyone},
+		{ID: "new", Rank: 6, Scope: folio.Everyone},
+	}})
+	checkRead(t, db, warm.Browse, q, 1, 4, false, d, e)
+	checkRead(t, db, db.Open().Browse, q, 1, 4, false, d, e)
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "c", Title: "雨天石阶", Rank: 8, Scope: folio.Everyone},
+		{ID: "b", Scope: folio.Removed}, // The anchor itself can disappear.
+	}})
+	checkRead(t, db, db.Open().Export, q, 1, 3, false, d, e)
+	checkRead(t, db, warm.Browse, q, 1, 3, false, d, e)
+	q.Limit = 1
+	q.After = checkRead(t, db, db.Open().Browse, q, 1, 3, true, d).Next
+	checkRead(t, db, warm.Browse, q, 1, 3, false, e)
+	checkRead(t, db, warm.Browse, first, 3, 6, true,
+		folio.Card{ID: "d", Title: "新码头", Rank: 9}, folio.Card{ID: "c", Title: "雨天石阶", Rank: 8})
+}
+
+func TestLegacySparseHistory(t *testing.T) {
+	db := folio.New()
+	const album = "册|甲"
+	for i := 1; i <= 6; i++ {
+		publish(t, db, album, folio.Batch{Scope: folio.Removed})
+	}
+	seed := folio.Batch{Scope: folio.Everyone}
+	for i := 35; i >= 0; i-- {
+		seed.Items = append(seed.Items, folio.Item{ID: fmt.Sprintf("%02d", i), Rank: -2, Scope: folio.Everyone})
+	}
+	seed.Items[34].Scope = folio.Circle // Row 01 is hidden but consumes a legacy offset.
+	rev := publish(t, db, album, seed)
+	q := folio.Request{Album: album, Limit: 2, After: bookmark(t, db, album, "", rev, 3)}
+	// Each gap lasts one version. The first and last are in different history blocks.
+	for i := 3; i <= 35; i++ {
+		if i == 12 || i == 23 || i == 24 {
+			continue
+		}
+		item := folio.Item{ID: fmt.Sprintf("%02d", i), Scope: folio.Circle}
+		publish(t, db, album, folio.Batch{Items: []folio.Item{item}})
+		item.Scope = folio.Everyone
+		publish(t, db, album, folio.Batch{Items: []folio.Item{item}})
+	}
+	c12, c23, c24 := folio.Card{ID: "12", Rank: -2}, folio.Card{ID: "23", Rank: -2}, folio.Card{ID: "24", Rank: -2}
+	r := db.Open()
+	next := checkRead(t, db, r.Browse, q, rev, 5, true, c12, c23).Next
+	q.Limit = -1
+	export := checkRead(t, db, r.Export, q, rev, 5, false, c12, c23, c24)
+	export.Items[0].ID = "changed"
+	checkRead(t, db, r.Export, q, rev, 5, false, c12, c23, c24)
+	q.After, q.Limit = next, 1
+	checkRead(t, db, db.Open().Browse, q, rev, 5, false, c24)
+	q.After = bookmark(t, db, album, "", rev, 36)
+	checkRead(t, db, r.Browse, q, rev, 5, false)
+	checkRead(t, db, r.Export, q, rev, 5, false)
+}
+
+func TestItemScopeAndMembershipInOneBatch(t *testing.T) {
+	db := folio.New()
+	const album, viewer = "书|a", "b/友"
+	publish(t, db, album, folio.Batch{
+		Memberships: []folio.Membership{{User: viewer, Joined: true}},
+		Items: []folio.Item{
+			{ID: "a", Scope: folio.Circle},
+			{ID: "b", Scope: folio.Circle},
+			{ID: "c", Scope: folio.Everyone},
+			{ID: "d", Scope: folio.Everyone},
+			{ID: "e", Scope: folio.Everyone},
+			{ID: "f", Scope: folio.Owner},
+		},
+	})
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "c", Scope: folio.Circle}, {ID: "d", Scope: folio.Owner},
+	}})
+	// On leaving, a becomes public atomically, b and c lose access by inheritance.
+	publish(t, db, album, folio.Batch{
+		Memberships: []folio.Membership{{User: viewer}, {User: "other", Joined: true}},
+		Items:       []folio.Item{{ID: "a", Scope: folio.Everyone}, {ID: "d", Scope: folio.Everyone}},
+	})
+	publish(t, db, album, folio.Batch{
+		Memberships: []folio.Membership{{User: viewer, Joined: true}, {User: "other"}},
+		Items:       []folio.Item{{ID: "a", Scope: folio.Circle}, {ID: "e", Scope: folio.Circle}, {ID: "f", Scope: folio.Everyone}},
+	})
+	r := db.Open()
+	for _, tc := range []struct {
+		user string
+		want []folio.Card
+	}{
+		{viewer, []folio.Card{{ID: "a"}, {ID: "e"}}},
+		{album, []folio.Card{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}, {ID: "e"}, {ID: "f"}}},
+		{"", nil},
+		{"other", nil},
+	} {
+		q := folio.Request{Album: album, Viewer: tc.user, After: bookmark(t, db, album, tc.user, 1, 0), Limit: 10}
+		checkRead(t, db, r.Browse, q, 1, len(tc.want), false, tc.want...)
+		checkRead(t, db, r.Export, q, 1, len(tc.want), false, tc.want...)
+	}
+	checkRead(t, db, r.Export, folio.Request{Album: album, Viewer: viewer}, 4, 6, false,
+		folio.Card{ID: "a"}, folio.Card{ID: "b"}, folio.Card{ID: "c"}, folio.Card{ID: "d"}, folio.Card{ID: "e"}, folio.Card{ID: "f"})
+}
+
+func TestAlbumAccessAcrossEdits(t *testing.T) {
+	const album, member = "album", "member"
+	join := []folio.Membership{{User: member, Joined: true}}
+	leave := []folio.Membership{{User: member}}
+	for _, tc := range []struct {
+		name, viewer string
+		edits        []folio.Batch
+		visible      bool
+	}{
+		{"guest loses access", "", []folio.Batch{{Scope: folio.Circle}}, false},
+		{"member loses access", member, []folio.Batch{{Scope: folio.Owner}}, false},
+		{"member leaves restricted album", member, []folio.Batch{{Scope: folio.Circle}, {Memberships: leave}, {Memberships: join}}, false},
+		{"member keeps access", member, []folio.Batch{{Scope: folio.Circle}, {Memberships: []folio.Membership{{User: "other"}}}}, true},
+		{"owner keeps access", album, []folio.Batch{{Scope: folio.Circle}, {Scope: folio.Owner}}, true},
+		{"owner loses access", album, []folio.Batch{{Scope: folio.Removed}}, false},
+		{"atomic scope and membership", member, []folio.Batch{
+			{Memberships: leave}, {Scope: folio.Circle, Memberships: join}, {Scope: folio.Everyone, Memberships: leave},
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := folio.New()
+			publish(t, db, album, folio.Batch{Memberships: join, Items: []folio.Item{
+				{ID: "a", Scope: folio.Everyone}, {ID: "b", Scope: folio.Everyone},
+			}})
+			r := db.Open()
+			q := folio.Request{Album: album, Viewer: tc.viewer, Limit: 1}
+			q.After = checkRead(t, db, r.Browse, q, 1, 2, true, folio.Card{ID: "a"}).Next
+			for _, edit := range tc.edits {
+				publish(t, db, album, edit)
+			}
+			publish(t, db, album, folio.Batch{Scope: folio.Everyone, Memberships: join})
+			count := 0
+			var want []folio.Card
+			if tc.visible {
+				count = 2
+				want = []folio.Card{{ID: "b"}}
+			}
+			checkRead(t, db, r.Browse, q, 1, count, false, want...)
+			checkRead(t, db, db.Open().Export, q, 1, count, false, want...)
+		})
+	}
+}
+
+func TestBookmarkIsolation(t *testing.T) {
+	db := folio.New()
+	r := db.Open()
+	// The two album/viewer pairs coincide if joined with a separator.
+	const album, viewer = "a|b", "c"
+	const otherAlbum, otherViewer = "a", "b|c"
+	seed := folio.Batch{Items: []folio.Item{
+		{ID: "同", Title: "original", Scope: folio.Everyone},
+		{ID: "书", Scope: folio.Everyone},
+	}}
+	for _, name := range []string{album, otherAlbum} {
+		publish(t, db, name, seed)
+	}
+	publish(t, db, album, folio.Batch{Items: []folio.Item{{ID: "同", Scope: folio.Removed}}})
+	publish(t, db, otherAlbum, folio.Batch{Items: []folio.Item{{ID: "书", Scope: folio.Owner}}})
+	for _, name := range []string{album, otherAlbum} {
+		publish(t, db, name, folio.Batch{Items: []folio.Item{
+			{ID: "同", Title: "new", Scope: folio.Everyone}, {ID: "书", Scope: folio.Everyone},
+		}})
+	}
+
+	q := folio.Request{Album: album, Viewer: viewer, Limit: 1}
+	q.After = bookmark(t, db, album, viewer, 1, 0)
+	checkRead(t, db, r.Browse, q, 1, 1, false, folio.Card{ID: "书"})
+	owner := folio.Request{Album: album, Viewer: album, Limit: 1, After: bookmark(t, db, album, album, 1, 0)}
+	checkRead(t, db, r.Export, owner, 1, 1, false, folio.Card{ID: "书"})
+	q.After = bookmark(t, db, album, viewer, 3, 0)
+	checkRead(t, db, r.Browse, q, 3, 2, true, folio.Card{ID: "书"})
+
+	q = folio.Request{Album: otherAlbum, Viewer: otherViewer, Limit: 1, After: bookmark(t, db, otherAlbum, otherViewer, 1, 0)}
+	checkRead(t, db, r.Browse, q, 1, 1, false, folio.Card{ID: "同", Title: "original"})
+	q.Viewer, q.After = otherAlbum, bookmark(t, db, otherAlbum, otherAlbum, 1, 0)
+	legacy := q.After
+	q.After = checkRead(t, db, r.Browse, q, 1, 2, true, folio.Card{ID: "书"}).Next
+	checkRead(t, db, db.Open().Export, q, 1, 2, false, folio.Card{ID: "同", Title: "original"})
+	for _, link := range []string{legacy, q.After} {
+		for _, invalid := range []folio.Request{
+			{Album: album, Viewer: otherAlbum, Limit: 1, After: link},
+			{Album: otherAlbum, Viewer: otherViewer, Limit: 1, After: link},
+		} {
+			if _, err := r.Browse(invalid); !errors.Is(err, folio.ErrLink) {
+				t.Errorf("Browse(%+v) error = %v, want ErrLink", invalid, err)
+			}
+			if _, err := r.Export(invalid); !errors.Is(err, folio.ErrLink) {
+				t.Errorf("Export(%+v) error = %v, want ErrLink", invalid, err)
+			}
+		}
+	}
+}
+
+func TestConcurrentBookmarkSnapshots(t *testing.T) {
+	db := folio.New()
+	const album = "shared"
+	const size, workers = 24, 8
+	seed := folio.Batch{}
+	var cards []folio.Card
+	for i := 0; i < size; i++ {
+		id := fmt.Sprintf("%02d", i)
+		seed.Items = append(seed.Items, folio.Item{ID: id, Scope: folio.Everyone})
+		cards = append(cards, folio.Card{ID: id})
+	}
+	publish(t, db, album, seed)
+	q := folio.Request{Album: album, Limit: 50, After: bookmark(t, db, album, "", 1, 0)}
+	r := db.Open()
+	deadline := time.After(5 * time.Second)
+	before := db.ArchiveReads()
+	for i := 0; i < size; i += 2 {
+		start := make(chan struct{})
+		done := make(chan error, workers)
+		for j := range workers {
+			go func() {
+				<-start
+				read := r.Browse
+				if j%2 == 1 {
+					read = r.Export
+				}
+				got, err := read(q)
+				// Each request may see either side of the batch, never a partial pair.
+				if err != nil || got.Revision != 1 || got.Next != "" || got.Items == nil ||
+					got.Count != len(got.Items) || (!slices.Equal(got.Items, cards[i:]) && !slices.Equal(got.Items, cards[i+2:])) {
+					err = fmt.Errorf("removing pair at %d: got %+v, %v", i, got, err)
+				}
+				done <- err
+			}()
+		}
+		close(start)
+		publish(t, db, album, folio.Batch{Items: []folio.Item{
+			{ID: cards[i].ID, Scope: folio.Removed}, {ID: cards[i+1].ID, Scope: folio.Removed},
+		}})
+		for range workers {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-deadline:
+				t.Fatal("concurrent readers did not finish")
+			}
+		}
+	}
+	if reads := db.ArchiveReads() - before; reads > 3*workers*(size/2) {
+		t.Fatalf("concurrent readers exceeded archive budget with %d reads", reads)
+	}
+	checkRead(t, db, r.Browse, q, 1, 0, false)
+}

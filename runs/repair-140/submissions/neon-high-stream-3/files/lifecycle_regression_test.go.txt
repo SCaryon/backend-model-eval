@@ -1,0 +1,1171 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const stepTimeout = 1500 * time.Millisecond
+
+func canceledCtx() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func cleanupClose(t *testing.T, b *stream.Board) {
+	t.Helper()
+	timeout := 2 * time.Second
+	if t.Failed() {
+		timeout = 200 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = b.Close(ctx)
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	timer := time.NewTimer(stepTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func assertStillOpen(t *testing.T, ch <-chan struct{}, d time.Duration, label string) {
+	t.Helper()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		t.Fatalf("%s closed unexpectedly early", label)
+	case <-timer.C:
+	}
+}
+
+func assertSnapshotInvariant(t *testing.T, snap stream.Snapshot, label string) {
+	t.Helper()
+	sum := snap.Active + snap.Queued + snap.Succeeded + snap.Failed + snap.Canceled
+	if snap.Accepted != sum {
+		t.Fatalf("%s: snapshot invariant broken: Accepted=%d != Active(%d)+Queued(%d)+Succeeded(%d)+Failed(%d)+Canceled(%d)=%d",
+			label, snap.Accepted, snap.Active, snap.Queued, snap.Succeeded, snap.Failed, snap.Canceled, sum)
+	}
+}
+
+// TestStopReplacementPreservesNewGeneration reproduces incident 730:
+// stopping generation 1 while an in-flight handler is cleaning up must
+// cancel the in-flight handler, immediately settle queued receipts as ErrStopped,
+// release the route for generation 2, never start queued work, and when generation 1
+// eventually finishes (or is stopped again), must not unregister generation 2.
+func TestStopReplacementPreservesNewGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b := stream.New(2, 4)
+	releaseOld := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockOld := func() { releaseOnce.Do(func() { close(releaseOld) }) }
+	defer func() {
+		unblockOld()
+		cleanupClose(t, b)
+	}()
+
+	oldStarted := make(chan struct{})
+	oldCanceled := make(chan struct{})
+	var oldThumbStarted atomic.Bool
+
+	s1, err := b.Subscribe("print", func(hctx context.Context, m stream.Message) error {
+		if m.ID == "thumb" {
+			oldThumbStarted.Store(true)
+			return nil
+		}
+		close(oldStarted)
+		select {
+		case <-hctx.Done():
+			close(oldCanceled)
+		case <-releaseOld:
+			return nil
+		}
+		<-releaseOld
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe gen1: %v", err)
+	}
+
+	rCover, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "cover"})
+	if err != nil {
+		t.Fatalf("send cover: %v", err)
+	}
+	waitClosed(t, oldStarted, "gen1 cover start")
+
+	rThumb, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "thumb"})
+	if err != nil {
+		t.Fatalf("send thumb: %v", err)
+	}
+
+	// Stop gen1 with a short deadline while cover is still running.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	err = s1.Stop(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from s1.Stop while handler blocked, got %v", err)
+	}
+
+	// In-flight cover must receive cancellation promptly.
+	waitClosed(t, oldCanceled, "gen1 cover context cancellation")
+
+	// Queued thumb must settle promptly as ErrStopped without waiting for cover.
+	waitCtx, waitCancel := context.WithTimeout(ctx, stepTimeout)
+	thumbErr := rThumb.Wait(waitCtx)
+	waitCancel()
+	if !errors.Is(thumbErr, stream.ErrStopped) {
+		t.Fatalf("expected queued thumb receipt ErrStopped, got %v", thumbErr)
+	}
+
+	// In-flight cover must still occupy execution slot and remain unsettled while cleaning up.
+	assertStillOpen(t, rCover.Done(), 30*time.Millisecond, "in-flight cover receipt")
+	assertStillOpen(t, s1.Done(), 10*time.Millisecond, "gen1 session Done")
+	snapMid := s1.Snapshot()
+	assertSnapshotInvariant(t, snapMid, "gen1 mid-stop")
+	if snapMid.Active != 1 || snapMid.Queued != 0 || snapMid.Canceled != 1 || snapMid.Started != 1 || snapMid.Accepted != 2 {
+		t.Fatalf("unexpected gen1 mid-stop snapshot: %+v", snapMid)
+	}
+
+	// Route must already be free for gen2 without waiting for gen1.
+	var mu sync.Mutex
+	var gen2IDs []string
+	s2, err := b.Subscribe("print", func(hctx context.Context, m stream.Message) error {
+		mu.Lock()
+		gen2IDs = append(gen2IDs, m.ID)
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe gen2 while gen1 draining: %v", err)
+	}
+
+	// Re-calling Stop on old gen1 handle while gen2 is active must only refer to gen1.
+	if err := s1.Stop(canceledCtx()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from draining s1.Stop, got %v", err)
+	}
+
+	rLayer, err := b.Send(ctx, "print", stream.Message{Tenant: "b", ID: "layer"})
+	if err != nil {
+		t.Fatalf("send layer to gen2: %v", err)
+	}
+	if err := rLayer.Wait(ctx); err != nil {
+		t.Fatalf("wait layer on gen2: %v", err)
+	}
+
+	// Allow gen1's old handler to finish cleanup and exit.
+	unblockOld()
+	waitClosed(t, s1.Done(), "gen1 Done after release")
+
+	if err := rCover.Wait(ctx); !errors.Is(err, stream.ErrStopped) {
+		t.Fatalf("expected in-flight cover receipt ErrStopped after stop, got %v", err)
+	}
+	if oldThumbStarted.Load() {
+		t.Fatalf("queued thumb callback must not be started after Stop")
+	}
+
+	// Calling Stop again on already-finished gen1 must return nil even with canceled ctx
+	// and must not affect gen2.
+	if err := s1.Stop(canceledCtx()); err != nil {
+		t.Fatalf("finished s1.Stop with canceled ctx expected nil, got %v", err)
+	}
+
+	// Sending to route "print" after gen1 exited must still reach gen2 (not ErrUnknown).
+	rFrame, err := b.Send(ctx, "print", stream.Message{Tenant: "b", ID: "frame"})
+	if err != nil {
+		t.Fatalf("send frame to gen2 after gen1 finished: %v", err)
+	}
+	if err := rFrame.Wait(ctx); err != nil {
+		t.Fatalf("wait frame on gen2: %v", err)
+	}
+
+	snap1 := s1.Snapshot()
+	assertSnapshotInvariant(t, snap1, "gen1 final")
+	if snap1.Accepted != 2 || snap1.Started != 1 || snap1.Active != 0 || snap1.Queued != 0 || snap1.Succeeded != 0 || snap1.Failed != 0 || snap1.Canceled != 2 {
+		t.Fatalf("unexpected gen1 final snapshot: %+v", snap1)
+	}
+
+	if err := s2.Stop(ctx); err != nil {
+		t.Fatalf("stop gen2: %v", err)
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("close board: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gen2IDs) != 2 || gen2IDs[0] != "layer" || gen2IDs[1] != "frame" {
+		t.Fatalf("unexpected gen2 delivered IDs: %v", gen2IDs)
+	}
+}
+
+// TestStopExpiredCtxInitiatesStopAndWakesBlockedSend verifies that calling Stop with
+// an already-expired context still initiates stop, immediately releases the route,
+// wakes producers blocked on a full queue with ErrStopped, and never reroutes them
+// to a new subscription on the same route.
+func TestStopExpiredCtxInitiatesStopAndWakesBlockedSend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b := stream.New(1, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer func() {
+		unblock()
+		cleanupClose(t, b)
+	}()
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+
+	s1, err := b.Subscribe("export", func(hctx context.Context, m stream.Message) error {
+		if m.ID == "m1" {
+			close(started)
+			select {
+			case <-hctx.Done():
+				close(canceled)
+			case <-release:
+				return nil
+			}
+			<-release
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe s1: %v", err)
+	}
+
+	r1, err := b.Send(ctx, "export", stream.Message{Tenant: "a", ID: "m1"})
+	if err != nil {
+		t.Fatalf("send m1: %v", err)
+	}
+	waitClosed(t, started, "m1 start")
+
+	// Fill the 1-slot backlog.
+	r2, err := b.Send(ctx, "export", stream.Message{Tenant: "a", ID: "m2"})
+	if err != nil {
+		t.Fatalf("send m2: %v", err)
+	}
+
+	// Third send must block waiting for backlog space.
+	sendEntered := make(chan struct{})
+	blockedSendDone := make(chan error, 1)
+	go func() {
+		close(sendEntered)
+		_, sendErr := b.Send(ctx, "export", stream.Message{Tenant: "b", ID: "m3"})
+		blockedSendDone <- sendErr
+	}()
+	waitClosed(t, sendEntered, "blocked Send goroutine start")
+
+	// Wait briefly to confirm m3 is blocked waiting on the full backlog.
+	select {
+	case err := <-blockedSendDone:
+		t.Fatalf("expected m3 Send to block on full queue, returned early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// First Stop call with already-canceled ctx must still initiate stop.
+	if err := s1.Stop(canceledCtx()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Stop with pre-canceled ctx, got %v", err)
+	}
+
+	waitClosed(t, canceled, "m1 cancellation from expired Stop")
+
+	// Queued m2 settles immediately as ErrStopped.
+	waitCtx, waitCancel := context.WithTimeout(ctx, stepTimeout)
+	err = r2.Wait(waitCtx)
+	waitCancel()
+	if !errors.Is(err, stream.ErrStopped) {
+		t.Fatalf("expected m2 ErrStopped, got %v", err)
+	}
+
+	// Blocked producer m3 must wake up with ErrStopped.
+	select {
+	case sendErr := <-blockedSendDone:
+		if !errors.Is(sendErr, stream.ErrStopped) {
+			t.Fatalf("expected blocked Send to get ErrStopped, got %v", sendErr)
+		}
+	case <-time.After(stepTimeout):
+		t.Fatalf("timed out waiting for blocked Send to return ErrStopped")
+	}
+
+	// Route is now unknown until re-subscribed.
+	if _, err := b.Send(ctx, "export", stream.Message{Tenant: "c", ID: "m4"}); !errors.Is(err, stream.ErrUnknown) {
+		t.Fatalf("expected ErrUnknown after Stop released route, got %v", err)
+	}
+
+	// New subscription must not receive the old waiting m3.
+	var gotM3 atomic.Bool
+	s2, err := b.Subscribe("export", func(hctx context.Context, m stream.Message) error {
+		if m.ID == "m3" {
+			gotM3.Store(true)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe s2: %v", err)
+	}
+	r5, err := b.Send(ctx, "export", stream.Message{Tenant: "c", ID: "m5"})
+	if err != nil {
+		t.Fatalf("send m5 to s2: %v", err)
+	}
+	if err := r5.Wait(ctx); err != nil {
+		t.Fatalf("wait m5: %v", err)
+	}
+	if gotM3.Load() {
+		t.Fatalf("blocked Send from gen1 was erroneously routed to gen2")
+	}
+
+	unblock()
+	if err := r1.Wait(ctx); !errors.Is(err, stream.ErrStopped) {
+		t.Fatalf("expected m1 ErrStopped, got %v", err)
+	}
+	waitClosed(t, s1.Done(), "s1 Done")
+	if err := s2.Stop(ctx); err != nil {
+		t.Fatalf("stop s2: %v", err)
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("close board: %v", err)
+	}
+}
+
+// TestStopPreservesCompletedAndCancelsInFlight verifies:
+// - terminal states recorded before Stop are preserved (including error identity),
+// - in-flight callbacks can inspect Snapshot after cancellation,
+// - in-flight callbacks settle as ErrStopped upon return regardless of their return value,
+// - Done closes only after all callbacks return and all receipts resolve,
+// - Snapshot counts remain consistent throughout and immutable after Done.
+func TestStopPreservesCompletedAndCancelsInFlight(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b := stream.New(2, 4)
+	release1 := make(chan struct{})
+	release2 := make(chan struct{})
+	var r1Once, r2Once sync.Once
+	unblockAll := func() {
+		r1Once.Do(func() { close(release1) })
+		r2Once.Do(func() { close(release2) })
+	}
+	defer func() {
+		unblockAll()
+		cleanupClose(t, b)
+	}()
+
+	errBeforeStop := errors.New("render failed before stop")
+	errAfterStop := errors.New("handler cleanup error")
+
+	var s *stream.Session
+	started1 := make(chan struct{})
+	started2 := make(chan struct{})
+	canceled1 := make(chan struct{})
+	canceled2 := make(chan struct{})
+	var snapInHandler stream.Snapshot
+	var queuedRan atomic.Bool
+
+	var err error
+	s, err = b.Subscribe("job", func(hctx context.Context, m stream.Message) error {
+		switch m.ID {
+		case "ok":
+			return nil
+		case "fail":
+			return errBeforeStop
+		case "inflight-nil":
+			close(started1)
+			select {
+			case <-hctx.Done():
+				snapInHandler = s.Snapshot()
+				close(canceled1)
+			case <-release1:
+				return nil
+			}
+			<-release1
+			return nil
+		case "inflight-err":
+			close(started2)
+			select {
+			case <-hctx.Done():
+				close(canceled2)
+			case <-release2:
+				return errAfterStop
+			}
+			<-release2
+			return errAfterStop
+		case "queued":
+			queuedRan.Store(true)
+			return nil
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	rOk, err := b.Send(ctx, "job", stream.Message{Tenant: "t0", ID: "ok"})
+	if err != nil {
+		t.Fatalf("send ok: %v", err)
+	}
+	if err := rOk.Wait(ctx); err != nil {
+		t.Fatalf("wait ok: %v", err)
+	}
+
+	rFail, err := b.Send(ctx, "job", stream.Message{Tenant: "t0", ID: "fail"})
+	if err != nil {
+		t.Fatalf("send fail: %v", err)
+	}
+	if got := rFail.Wait(ctx); got != errBeforeStop {
+		t.Fatalf("wait fail: got %v, want %v", got, errBeforeStop)
+	}
+
+	rIn1, err := b.Send(ctx, "job", stream.Message{Tenant: "t1", ID: "inflight-nil"})
+	if err != nil {
+		t.Fatalf("send inflight-nil: %v", err)
+	}
+	rIn2, err := b.Send(ctx, "job", stream.Message{Tenant: "t2", ID: "inflight-err"})
+	if err != nil {
+		t.Fatalf("send inflight-err: %v", err)
+	}
+	waitClosed(t, started1, "inflight-nil start")
+	waitClosed(t, started2, "inflight-err start")
+
+	rQueued, err := b.Send(ctx, "job", stream.Message{Tenant: "t1", ID: "queued"})
+	if err != nil {
+		t.Fatalf("send queued: %v", err)
+	}
+
+	// Initiate Stop in background so we can observe intermediate cleanup state.
+	stopRes := make(chan error, 1)
+	go func() {
+		stopRes <- s.Stop(ctx)
+	}()
+
+	waitClosed(t, canceled1, "inflight-nil canceled")
+	waitClosed(t, canceled2, "inflight-err canceled")
+
+	assertSnapshotInvariant(t, snapInHandler, "inside canceled handler")
+	if snapInHandler.Active < 1 {
+		t.Fatalf("expected Active >= 1 inside canceled handler, got %+v", snapInHandler)
+	}
+
+	// Queued receipt must finish promptly while both in-flight handlers are still active.
+	qWaitCtx, qWaitCancel := context.WithTimeout(ctx, stepTimeout)
+	qErr := rQueued.Wait(qWaitCtx)
+	qWaitCancel()
+	if !errors.Is(qErr, stream.ErrStopped) {
+		t.Fatalf("expected queued receipt ErrStopped, got %v", qErr)
+	}
+
+	snapMid := s.Snapshot()
+	assertSnapshotInvariant(t, snapMid, "after queued drained")
+	if snapMid.Queued != 0 || snapMid.Active != 2 {
+		t.Fatalf("expected Queued=0 Active=2 while both in-flight handlers clean up, got %+v", snapMid)
+	}
+
+	assertStillOpen(t, rIn1.Done(), 25*time.Millisecond, "rIn1 while blocked")
+	assertStillOpen(t, rIn2.Done(), 10*time.Millisecond, "rIn2 while blocked")
+	assertStillOpen(t, s.Done(), 10*time.Millisecond, "session Done while blocked")
+
+	// Release first in-flight handler; it returns nil, but receipt must settle as ErrStopped.
+	r1Once.Do(func() { close(release1) })
+	w1Ctx, w1Cancel := context.WithTimeout(ctx, stepTimeout)
+	in1Err := rIn1.Wait(w1Ctx)
+	w1Cancel()
+	if !errors.Is(in1Err, stream.ErrStopped) {
+		t.Fatalf("expected inflight-nil receipt ErrStopped after stop, got %v", in1Err)
+	}
+
+	// Session must still remain open until second in-flight handler returns.
+	assertStillOpen(t, s.Done(), 25*time.Millisecond, "session Done while rIn2 still active")
+
+	// Release second in-flight handler; it returns errAfterStop, but receipt must settle as ErrStopped.
+	r2Once.Do(func() { close(release2) })
+	w2Ctx, w2Cancel := context.WithTimeout(ctx, stepTimeout)
+	in2Err := rIn2.Wait(w2Ctx)
+	w2Cancel()
+	if !errors.Is(in2Err, stream.ErrStopped) {
+		t.Fatalf("expected inflight-err receipt ErrStopped after stop, got %v", in2Err)
+	}
+
+	select {
+	case err := <-stopRes:
+		if err != nil {
+			t.Fatalf("waiting Stop returned error: %v", err)
+		}
+	case <-time.After(stepTimeout):
+		t.Fatalf("timed out waiting for s.Stop to return nil")
+	}
+
+	if queuedRan.Load() {
+		t.Fatalf("queued callback must not run after Stop")
+	}
+
+	// Pre-stop completed receipts must permanently keep their original results,
+	// even when Wait is called with an already-canceled context.
+	if err := rOk.Wait(canceledCtx()); err != nil {
+		t.Fatalf("completed rOk changed after Stop: %v", err)
+	}
+	if got := rFail.Wait(canceledCtx()); got != errBeforeStop {
+		t.Fatalf("completed rFail changed after Stop: got %v, want %v", got, errBeforeStop)
+	}
+
+	finalSnap := s.Snapshot()
+	assertSnapshotInvariant(t, finalSnap, "final")
+	want := stream.Snapshot{
+		Accepted:  5,
+		Started:   4,
+		Active:    0,
+		Queued:    0,
+		Succeeded: 1,
+		Failed:    1,
+		Canceled:  3,
+	}
+	if finalSnap != want {
+		t.Fatalf("final snapshot = %+v, want %+v", finalSnap, want)
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("close board: %v", err)
+	}
+	if afterClose := s.Snapshot(); afterClose != finalSnap {
+		t.Fatalf("snapshot changed after session exit: %+v != %+v", afterClose, finalSnap)
+	}
+}
+
+// TestCloseCancelsAllSessionsConcurrently verifies that Close signals cancellation
+// to every subscription even when all subscriptions have blocked handlers, settles
+// queued items and blocked producers, rejects subsequent Subscribe/Send with ErrClosed,
+// and honors Wait/re-call semantics.
+func TestCloseCancelsAllSessionsConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b := stream.New(1, 1)
+	releaseAll := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(releaseAll) }) }
+	defer func() {
+		unblock()
+		cleanupClose(t, b)
+	}()
+
+	routes := []string{"r0", "r1", "r2", "r3"}
+	sessions := make([]*stream.Session, len(routes))
+	started := make([]chan struct{}, len(routes))
+	canceled := make([]chan struct{}, len(routes))
+
+	for i, name := range routes {
+		started[i] = make(chan struct{})
+		canceled[i] = make(chan struct{})
+		idx := i
+		s, err := b.Subscribe(name, func(hctx context.Context, m stream.Message) error {
+			if m.ID == "active" {
+				close(started[idx])
+				select {
+				case <-hctx.Done():
+					close(canceled[idx])
+				case <-releaseAll:
+					return nil
+				}
+				<-releaseAll
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe %s: %v", name, err)
+		}
+		sessions[i] = s
+		if _, err := b.Send(ctx, name, stream.Message{Tenant: "t", ID: "active"}); err != nil {
+			t.Fatalf("send %s: %v", name, err)
+		}
+		waitClosed(t, started[i], "handler start "+name)
+	}
+
+	// Queue one item on r0 and block a producer on r0's full backlog.
+	rQueued, err := b.Send(ctx, "r0", stream.Message{Tenant: "t", ID: "queued"})
+	if err != nil {
+		t.Fatalf("send queued on r0: %v", err)
+	}
+	sendEntered := make(chan struct{})
+	blockedSendDone := make(chan error, 1)
+	go func() {
+		close(sendEntered)
+		_, sendErr := b.Send(ctx, "r0", stream.Message{Tenant: "u", ID: "blocked"})
+		blockedSendDone <- sendErr
+	}()
+	waitClosed(t, sendEntered, "blocked Send on r0")
+	select {
+	case err := <-blockedSendDone:
+		t.Fatalf("expected Send on full r0 to block, got %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// First Close with already-canceled ctx must still initiate board shutdown and cancel all sessions.
+	if err := b.Close(canceledCtx()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Close while handlers blocked, got %v", err)
+	}
+
+	// New Subscribe and Send must immediately return ErrClosed.
+	if _, err := b.Subscribe("fresh", func(context.Context, stream.Message) error { return nil }); !errors.Is(err, stream.ErrClosed) {
+		t.Fatalf("expected ErrClosed on Subscribe after Close, got %v", err)
+	}
+	if _, err := b.Send(ctx, "r0", stream.Message{Tenant: "t", ID: "after"}); !errors.Is(err, stream.ErrClosed) {
+		t.Fatalf("expected ErrClosed on Send after Close, got %v", err)
+	}
+
+	// Every session must receive cancellation even though none of them has returned yet.
+	for i, name := range routes {
+		waitClosed(t, canceled[i], "concurrent Close cancel for "+name)
+	}
+
+	// Queued receipt and blocked producer on r0 must settle promptly with ErrStopped.
+	qWaitCtx, qWaitCancel := context.WithTimeout(ctx, stepTimeout)
+	qErr := rQueued.Wait(qWaitCtx)
+	qWaitCancel()
+	if !errors.Is(qErr, stream.ErrStopped) {
+		t.Fatalf("expected queued receipt on r0 ErrStopped on Close, got %v", qErr)
+	}
+	select {
+	case sendErr := <-blockedSendDone:
+		if !errors.Is(sendErr, stream.ErrStopped) {
+			t.Fatalf("expected blocked Send on r0 ErrStopped on Close, got %v", sendErr)
+		}
+	case <-time.After(stepTimeout):
+		t.Fatalf("timed out waiting for blocked Send on r0 to return ErrStopped on Close")
+	}
+
+	// Close must not return nil while handlers are still running.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	err = b.Close(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from Close while handlers still blocked, got %v", err)
+	}
+
+	// Release all handlers; Close must now finish with nil and all sessions must be Done.
+	unblock()
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("Close after release: %v", err)
+	}
+	for i, s := range sessions {
+		select {
+		case <-s.Done():
+		default:
+			t.Fatalf("session %s Done not closed after Board.Close returned nil", routes[i])
+		}
+	}
+
+	// Re-calling Close after completion must return nil even with a canceled ctx.
+	if err := b.Close(canceledCtx()); err != nil {
+		t.Fatalf("second Close with canceled ctx expected nil, got %v", err)
+	}
+}
+
+// TestCloseWaitsForAllGenerations verifies that Close waits not only for currently
+// registered sessions, but also for older generations whose Stop already detached
+// their route and whose handlers are still exiting.
+func TestCloseWaitsForAllGenerations(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Case 1: gen1 draining + gen2 active on the same route.
+	t.Run("ReplacedRoute", func(t *testing.T) {
+		b := stream.New(1, 2)
+		releaseGen1 := make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(releaseGen1) }) }
+		defer func() {
+			unblock()
+			cleanupClose(t, b)
+		}()
+
+		gen1Started := make(chan struct{})
+		gen1Canceled := make(chan struct{})
+		var gen1Exited atomic.Bool
+
+		s1, err := b.Subscribe("print", func(hctx context.Context, m stream.Message) error {
+			close(gen1Started)
+			select {
+			case <-hctx.Done():
+				close(gen1Canceled)
+			case <-releaseGen1:
+				gen1Exited.Store(true)
+				return nil
+			}
+			<-releaseGen1
+			gen1Exited.Store(true)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe gen1: %v", err)
+		}
+		if _, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "1"}); err != nil {
+			t.Fatalf("send gen1: %v", err)
+		}
+		waitClosed(t, gen1Started, "gen1 start")
+
+		// Detach gen1 while handler is still blocked.
+		if err := s1.Stop(canceledCtx()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from gen1 Stop, got %v", err)
+		}
+		waitClosed(t, gen1Canceled, "gen1 cancel")
+
+		// Register gen2 on the same route.
+		s2, err := b.Subscribe("print", func(hctx context.Context, m stream.Message) error {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe gen2: %v", err)
+		}
+
+		// Start Close: gen2 exits quickly, but Close must NOT return nil until gen1 exits.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- b.Close(ctx)
+		}()
+
+		waitClosed(t, s2.Done(), "gen2 Done during Close")
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Board.Close returned %v while gen1 was still running (gen1Exited=%v)", err, gen1Exited.Load())
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		unblock()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Board.Close returned error after gen1 exited: %v", err)
+			}
+		case <-time.After(stepTimeout):
+			t.Fatalf("timed out waiting for Board.Close after gen1 release")
+		}
+		if !gen1Exited.Load() {
+			t.Fatalf("Board.Close returned before gen1 handler exited")
+		}
+		select {
+		case <-s1.Done():
+		default:
+			t.Fatalf("gen1 Done not closed after Board.Close returned nil")
+		}
+	})
+
+	// Case 2: gen1 draining with NO replacement (route map is empty when Close is called).
+	t.Run("DetachedOnly", func(t *testing.T) {
+		b := stream.New(1, 1)
+		releaseGen1 := make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(releaseGen1) }) }
+		defer func() {
+			unblock()
+			cleanupClose(t, b)
+		}()
+
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		s1, err := b.Subscribe("solo", func(hctx context.Context, m stream.Message) error {
+			close(started)
+			select {
+			case <-hctx.Done():
+				close(canceled)
+			case <-releaseGen1:
+				return nil
+			}
+			<-releaseGen1
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		if _, err := b.Send(ctx, "solo", stream.Message{Tenant: "a", ID: "1"}); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		waitClosed(t, started, "solo start")
+
+		_ = s1.Stop(canceledCtx())
+		waitClosed(t, canceled, "solo cancel")
+
+		shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		err = b.Close(shortCtx)
+		shortCancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded from Board.Close while detached gen1 still active, got %v", err)
+		}
+
+		unblock()
+		if err := b.Close(ctx); err != nil {
+			t.Fatalf("Board.Close after release: %v", err)
+		}
+	})
+}
+
+// TestIndependentConcurrencyAndBoardIsolation verifies:
+// - same-name old and new sessions have independent worker/backlog budgets,
+// - multiple concurrent Stop waiters work properly,
+// - closing one Board does not affect another Board with the same route name,
+// - idle sessions stop without requiring any additional messages.
+func TestIndependentConcurrencyAndBoardIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b1 := stream.New(1, 1)
+	b2 := stream.New(1, 1)
+	releaseOld := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(releaseOld) }) }
+	defer func() {
+		unblock()
+		cleanupClose(t, b1)
+		cleanupClose(t, b2)
+	}()
+
+	// Idle session with 4 workers on a separate board stops immediately without new sends.
+	bIdle := stream.New(4, 4)
+	sIdle, err := bIdle.Subscribe("idle", func(context.Context, stream.Message) error { return nil })
+	if err != nil {
+		t.Fatalf("subscribe idle: %v", err)
+	}
+	stopIdleCtx, stopIdleCancel := context.WithTimeout(ctx, stepTimeout)
+	err = sIdle.Stop(stopIdleCtx)
+	stopIdleCancel()
+	if err != nil {
+		t.Fatalf("stop idle session: %v", err)
+	}
+	if err := bIdle.Close(ctx); err != nil {
+		t.Fatalf("close idle board: %v", err)
+	}
+
+	// Occupy b1's sole worker on gen1.
+	oldStarted := make(chan struct{})
+	s1, err := b1.Subscribe("work", func(hctx context.Context, m stream.Message) error {
+		close(oldStarted)
+		select {
+		case <-hctx.Done():
+		case <-releaseOld:
+			return nil
+		}
+		<-releaseOld
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe b1 gen1: %v", err)
+	}
+	if _, err := b1.Send(ctx, "work", stream.Message{Tenant: "a", ID: "1"}); err != nil {
+		t.Fatalf("send b1 gen1: %v", err)
+	}
+	waitClosed(t, oldStarted, "b1 gen1 start")
+	_ = s1.Stop(canceledCtx())
+
+	// Concurrent Stop waiters on s1.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s1.Stop(ctx)
+		}()
+	}
+
+	// Gen2 on the same route "work" has its own worker and completes work while gen1 is blocked.
+	s2, err := b1.Subscribe("work", func(hctx context.Context, m stream.Message) error { return nil })
+	if err != nil {
+		t.Fatalf("subscribe b1 gen2: %v", err)
+	}
+	for _, id := range []string{"g2-1", "g2-2", "g2-3"} {
+		r, err := b1.Send(ctx, "work", stream.Message{Tenant: "a", ID: id})
+		if err != nil {
+			t.Fatalf("send %s to gen2: %v", id, err)
+		}
+		if err := r.Wait(ctx); err != nil {
+			t.Fatalf("wait %s on gen2: %v", id, err)
+		}
+	}
+
+	// Subscribe same route on b2; closing b1 must not affect b2.
+	sOther, err := b2.Subscribe("work", func(hctx context.Context, m stream.Message) error { return nil })
+	if err != nil {
+		t.Fatalf("subscribe b2: %v", err)
+	}
+
+	unblock()
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent s1.Stop error: %v", e)
+		}
+	}
+	if err := s2.Stop(ctx); err != nil {
+		t.Fatalf("stop s2: %v", err)
+	}
+	if err := b1.Close(ctx); err != nil {
+		t.Fatalf("close b1: %v", err)
+	}
+
+	rOther, err := b2.Send(ctx, "work", stream.Message{Tenant: "a", ID: "still-open"})
+	if err != nil {
+		t.Fatalf("b2 affected by b1.Close: %v", err)
+	}
+	if err := rOther.Wait(ctx); err != nil {
+		t.Fatalf("wait b2 receipt: %v", err)
+	}
+	if err := sOther.Stop(ctx); err != nil {
+		t.Fatalf("stop b2 session: %v", err)
+	}
+	if err := b2.Close(ctx); err != nil {
+		t.Fatalf("close b2: %v", err)
+	}
+}
+
+// TestDeliveryContractPreserved ensures core delivery guarantees remain intact:
+// - per-tenant sequential ordering and no duplicate merging,
+// - cross-tenant concurrency with earliest-eligible dispatch (no head-of-line blocking),
+// - Send context only bounds admission wait,
+// - input validation and concurrent Receipt.Wait semantics.
+func TestDeliveryContractPreserved(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b := stream.New(2, 4)
+	releaseA1 := make(chan struct{})
+	var once sync.Once
+	unblockA1 := func() { once.Do(func() { close(releaseA1) }) }
+	defer func() {
+		unblockA1()
+		cleanupClose(t, b)
+	}()
+
+	// Input validation.
+	if _, err := b.Subscribe("", func(context.Context, stream.Message) error { return nil }); !errors.Is(err, stream.ErrInput) {
+		t.Fatalf("empty route subscribe: got %v, want ErrInput", err)
+	}
+	if _, err := b.Send(ctx, "", stream.Message{Tenant: "a", ID: "1"}); !errors.Is(err, stream.ErrInput) {
+		t.Fatalf("empty route send: got %v, want ErrInput", err)
+	}
+
+	a1Started := make(chan struct{})
+	b1Done := make(chan struct{})
+	var activeA atomic.Int32
+	var overlapA atomic.Bool
+	var handlerCtxCanceledOnSendCancel atomic.Bool
+	var mu sync.Mutex
+	var orderA []string
+
+	s, err := b.Subscribe("pipe", func(hctx context.Context, m stream.Message) error {
+		if m.Tenant == "a" {
+			if activeA.Add(1) > 1 {
+				overlapA.Store(true)
+			}
+			defer activeA.Add(-1)
+			mu.Lock()
+			orderA = append(orderA, m.ID)
+			mu.Unlock()
+			if m.ID == "a1" {
+				close(a1Started)
+				<-releaseA1
+				if hctx.Err() != nil {
+					handlerCtxCanceledOnSendCancel.Store(true)
+				}
+			}
+			return nil
+		}
+		if m.Tenant == "b" {
+			close(b1Done)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe pipe: %v", err)
+	}
+
+	if _, err := b.Send(ctx, "pipe", stream.Message{Tenant: "", ID: "1"}); !errors.Is(err, stream.ErrInput) {
+		t.Fatalf("empty tenant send: got %v, want ErrInput", err)
+	}
+	if _, err := b.Send(ctx, "pipe", stream.Message{Tenant: "a", ID: ""}); !errors.Is(err, stream.ErrInput) {
+		t.Fatalf("empty id send: got %v, want ErrInput", err)
+	}
+
+	// Send a1 with a short-lived Send ctx, then cancel Send ctx after admission:
+	// accepted work must NOT be canceled.
+	sendCtx, sendCancel := context.WithCancel(ctx)
+	rA1, err := b.Send(sendCtx, "pipe", stream.Message{Tenant: "a", ID: "a1"})
+	if err != nil {
+		t.Fatalf("send a1: %v", err)
+	}
+	sendCancel()
+	waitClosed(t, a1Started, "a1 start")
+
+	// Queue duplicate (tenant=a, id=dup) twice; neither may be merged or run before a1 finishes.
+	rA2, err := b.Send(ctx, "pipe", stream.Message{Tenant: "a", ID: "dup"})
+	if err != nil {
+		t.Fatalf("send a2: %v", err)
+	}
+	rA3, err := b.Send(ctx, "pipe", stream.Message{Tenant: "a", ID: "dup"})
+	if err != nil {
+		t.Fatalf("send a3: %v", err)
+	}
+
+	// Send tenant=b while tenant=a has active+queued tasks: idle worker 2 must run b immediately.
+	rB1, err := b.Send(ctx, "pipe", stream.Message{Tenant: "b", ID: "b1"})
+	if err != nil {
+		t.Fatalf("send b1: %v", err)
+	}
+	waitClosed(t, b1Done, "tenant b concurrent execution while tenant a queued")
+	if err := rB1.Wait(ctx); err != nil {
+		t.Fatalf("wait b1: %v", err)
+	}
+
+	// Receipt.Wait timeout only ends that wait; concurrent waits succeed once released.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	if err := rA1.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		shortCancel()
+		t.Fatalf("expected DeadlineExceeded on rA1.Wait, got %v", err)
+	}
+	shortCancel()
+
+	var waitWG sync.WaitGroup
+	waitErrs := make(chan error, 2)
+	for range 2 {
+		waitWG.Add(1)
+		go func() {
+			defer waitWG.Done()
+			waitErrs <- rA1.Wait(ctx)
+		}()
+	}
+
+	unblockA1()
+	waitWG.Wait()
+	close(waitErrs)
+	for e := range waitErrs {
+		if e != nil {
+			t.Fatalf("concurrent rA1.Wait error: %v", e)
+		}
+	}
+	if err := rA2.Wait(ctx); err != nil {
+		t.Fatalf("wait a2: %v", err)
+	}
+	if err := rA3.Wait(ctx); err != nil {
+		t.Fatalf("wait a3: %v", err)
+	}
+	if overlapA.Load() {
+		t.Fatalf("same-tenant callbacks overlapped")
+	}
+	if handlerCtxCanceledOnSendCancel.Load() {
+		t.Fatalf("canceling Send ctx after admission must not cancel accepted work")
+	}
+	mu.Lock()
+	if len(orderA) != 3 || orderA[0] != "a1" || orderA[1] != "dup" || orderA[2] != "dup" {
+		mu.Unlock()
+		t.Fatalf("unexpected tenant a order: %v", orderA)
+	}
+	mu.Unlock()
+
+	snap := s.Snapshot()
+	assertSnapshotInvariant(t, snap, "delivery final")
+	if snap.Accepted != 4 || snap.Succeeded != 4 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("close board: %v", err)
+	}
+}
+
+// TestNoGoroutineLeakAfterClose ensures stopping sessions, replacing routes,
+// repeated waits, and closing boards do not leave residual worker loops or
+// per-wait background goroutines.
+func TestNoGoroutineLeakAfterClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	for range 8 {
+		func() {
+			b := stream.New(4, 4)
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer func() {
+				unblock()
+				cleanupClose(t, b)
+			}()
+
+			started := make(chan struct{})
+			s1, err := b.Subscribe("route", func(hctx context.Context, m stream.Message) error {
+				if m.ID == "hold" {
+					close(started)
+					select {
+					case <-hctx.Done():
+					case <-release:
+						return nil
+					}
+					<-release
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("subscribe s1: %v", err)
+			}
+			rHold, err := b.Send(ctx, "route", stream.Message{Tenant: "a", ID: "hold"})
+			if err != nil {
+				t.Fatalf("send hold: %v", err)
+			}
+			waitClosed(t, started, "hold start")
+
+			// Repeated canceled waits on Receipt and Session must not leak goroutines.
+			for range 5 {
+				_ = rHold.Wait(canceledCtx())
+				_ = s1.Stop(canceledCtx())
+			}
+
+			s2, err := b.Subscribe("route", func(context.Context, stream.Message) error { return nil })
+			if err != nil {
+				t.Fatalf("subscribe s2: %v", err)
+			}
+			rFast, err := b.Send(ctx, "route", stream.Message{Tenant: "b", ID: "fast"})
+			if err != nil {
+				t.Fatalf("send fast: %v", err)
+			}
+			if err := rFast.Wait(ctx); err != nil {
+				t.Fatalf("wait fast: %v", err)
+			}
+
+			unblock()
+			if err := b.Close(ctx); err != nil {
+				t.Fatalf("close board: %v", err)
+			}
+			_ = s2.Stop(canceledCtx())
+			_ = b.Close(canceledCtx())
+		}()
+	}
+
+	deadline := time.Now().Add(stepTimeout)
+	for {
+		runtime.GC()
+		cur := runtime.NumGoroutine()
+		if cur <= base+4 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine count grew from %d to %d after closing boards", base, cur)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

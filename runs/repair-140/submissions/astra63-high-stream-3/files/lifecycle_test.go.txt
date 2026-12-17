@@ -1,0 +1,453 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+const progressLimit = 3 * time.Second
+
+func lifecycleBoard(t *testing.T, workers, backlog int) *stream.Board {
+	t.Helper()
+	b := stream.New(workers, backlog)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+		defer cancel()
+		if err := b.Close(ctx); err != nil {
+			t.Errorf("cleanup Close: %v", err)
+		}
+	})
+	return b
+}
+
+// Always unblock the handler, even if an earlier assertion failed.
+func handlerGate(t *testing.T) (<-chan struct{}, func()) {
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	return gate, release
+}
+
+func receiveEvent[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(progressLimit):
+		t.Fatal("expected event did not arrive")
+		var zero T
+		return zero
+	}
+}
+
+func stillPending(t *testing.T, name string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatalf("%s completed prematurely", name)
+	default:
+	}
+}
+
+func checkOutcome(t *testing.T, got, want error) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got error %v, want %v", got, want)
+	}
+}
+
+func openSession(t *testing.T, b *stream.Board, route string, h stream.Handler) *stream.Session {
+	t.Helper()
+	s, err := b.Subscribe(route, h)
+	checkOutcome(t, err, nil)
+	return s
+}
+
+func postMessage(t *testing.T, b *stream.Board, route, tenant, id string) *stream.Receipt {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), progressLimit)
+	defer cancel()
+	r, err := b.Send(ctx, route, stream.Message{Tenant: tenant, ID: id})
+	checkOutcome(t, err, nil)
+	return r
+}
+
+func canceledWait() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func checkReceipt(t *testing.T, r *stream.Receipt, want error) {
+	t.Helper()
+	receiveEvent(t, r.Done())
+	checkOutcome(t, r.Wait(canceledWait()), want)
+	ctx, cancel := context.WithTimeout(t.Context(), progressLimit)
+	defer cancel()
+	checkOutcome(t, r.Wait(ctx), want)
+}
+
+func checkTotals(t *testing.T, s *stream.Session, want stream.Snapshot) {
+	t.Helper()
+	if got := s.Snapshot(); got != want {
+		t.Fatalf("snapshot %+v, want %+v", got, want)
+	}
+}
+
+func TestStopSettlesQueuedBeforeActive(t *testing.T) {
+	b := lifecycleBoard(t, 2, 4)
+	a, releaseA := handlerGate(t)
+	bGate, releaseB := handlerGate(t)
+	started := make(chan context.Context, 5)
+	unexpected := make(chan stream.Message, 4)
+	failure := errors.New("render failed")
+	s := openSession(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		switch m.ID {
+		case "success":
+			return nil
+		case "failure":
+			return failure
+		case "active":
+			started <- ctx
+			if m.Tenant == "a" {
+				<-a
+				return nil
+			}
+			<-bGate
+			return failure
+		default:
+			unexpected <- m
+			return nil
+		}
+	})
+	ok := postMessage(t, b, "print", "a", "success")
+	bad := postMessage(t, b, "print", "a", "failure")
+	checkReceipt(t, ok, nil)
+	checkReceipt(t, bad, failure)
+	first := postMessage(t, b, "print", "a", "active")
+	ctxA := receiveEvent(t, started)
+	second := postMessage(t, b, "print", "b", "active")
+	ctxB := receiveEvent(t, started)
+	stillPending(t, "work after Send context cancellation", ctxA.Done())
+	checkOutcome(t, first.Wait(canceledWait()), context.Canceled)
+	var queued []*stream.Receipt
+	for _, tenant := range []string{"a", "a", "c", "b"} {
+		queued = append(queued, postMessage(t, b, "print", tenant, "queued"))
+	}
+	checkTotals(t, s, stream.Snapshot{Accepted: 8, Started: 4, Active: 2, Queued: 4, Succeeded: 1, Failed: 1})
+
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	checkOutcome(t, s.Stop(expired), context.DeadlineExceeded)
+	ctx, stop := context.WithTimeout(t.Context(), progressLimit)
+	defer stop()
+	_, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "new"})
+	checkOutcome(t, err, stream.ErrUnknown)
+	for _, r := range queued {
+		checkReceipt(t, r, stream.ErrStopped)
+	}
+	receiveEvent(t, ctxA.Done())
+	receiveEvent(t, ctxB.Done())
+	stillPending(t, "session", s.Done())
+	stillPending(t, "first receipt", first.Done())
+	stillPending(t, "second receipt", second.Done())
+	checkTotals(t, s, stream.Snapshot{Accepted: 8, Started: 4, Active: 2, Succeeded: 1, Failed: 1, Canceled: 4})
+
+	releaseA()
+	checkReceipt(t, first, stream.ErrStopped)
+	checkOutcome(t, s.Stop(canceledWait()), context.Canceled)
+	stillPending(t, "session", s.Done())
+	checkTotals(t, s, stream.Snapshot{Accepted: 8, Started: 4, Active: 1, Succeeded: 1, Failed: 1, Canceled: 5})
+	releaseB()
+	receiveEvent(t, s.Done())
+	select {
+	case m := <-unexpected:
+		t.Fatalf("queued message reached handler: %+v", m)
+	default:
+	}
+	checkOutcome(t, s.Stop(canceledWait()), nil)
+	checkReceipt(t, second, stream.ErrStopped)
+	checkReceipt(t, ok, nil)
+	checkReceipt(t, bad, failure)
+	checkTotals(t, s, stream.Snapshot{Accepted: 8, Started: 4, Succeeded: 1, Failed: 1, Canceled: 6})
+}
+
+// Signal when a blocking call starts listening for cancellation.
+type observedWait struct {
+	context.Context
+	once      sync.Once
+	listening chan struct{}
+}
+
+func (w *observedWait) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.listening) })
+	return w.Context.Done()
+}
+
+func startWait(t *testing.T, ctx context.Context, wait func(context.Context) error) <-chan error {
+	t.Helper()
+	w := &observedWait{Context: ctx, listening: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- wait(w) }()
+	select {
+	case <-w.listening:
+	case err := <-result:
+		t.Fatalf("call returned before it could finish: %v", err)
+	case <-time.After(progressLimit):
+		t.Fatal("call did not start waiting")
+	}
+	return result
+}
+
+func waitingSend(t *testing.T, ctx context.Context, b *stream.Board) <-chan error {
+	t.Helper()
+	return startWait(t, ctx, func(ctx context.Context) error {
+		_, err := b.Send(ctx, "print", stream.Message{Tenant: "b", ID: "waiting"})
+		return err
+	})
+}
+
+func TestReplacementSurvivesOldSessionExit(t *testing.T) {
+	b := lifecycleBoard(t, 1, 1)
+	gate, release := handlerGate(t)
+	entered := make(chan struct{}, 2)
+	old := openSession(t, b, "print", func(context.Context, stream.Message) error {
+		entered <- struct{}{}
+		<-gate
+		return nil
+	})
+	postMessage(t, b, "print", "a", "cover")
+	receiveEvent(t, entered)
+	postMessage(t, b, "print", "a", "thumb")
+	ctx, cancel := context.WithTimeout(t.Context(), progressLimit)
+	defer cancel()
+	blocked := waitingSend(t, ctx, b)
+	checkOutcome(t, old.Stop(canceledWait()), context.Canceled)
+	handle := func(ctx context.Context, _ stream.Message) error { return ctx.Err() }
+	replacement := openSession(t, b, "print", handle)
+	checkOutcome(t, receiveEvent(t, blocked), stream.ErrStopped)
+	checkOutcome(t, old.Stop(canceledWait()), context.Canceled)
+	checkReceipt(t, postMessage(t, b, "print", "a", "cover"), nil)
+	stillPending(t, "old session", old.Done())
+	release()
+	receiveEvent(t, old.Done())
+	checkOutcome(t, old.Stop(canceledWait()), nil)
+	_, err := b.Subscribe("print", handle)
+	checkOutcome(t, err, stream.ErrTaken)
+	checkReceipt(t, postMessage(t, b, "print", "a", "frame"), nil)
+	checkTotals(t, replacement, stream.Snapshot{Accepted: 2, Started: 2, Succeeded: 2})
+	checkTotals(t, old, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+}
+
+func TestCloseIncludesDetachedGenerations(t *testing.T) {
+	b := lifecycleBoard(t, 1, 1)
+	var sessions []*stream.Session
+	var releases []func()
+	for range 2 {
+		gate, release := handlerGate(t)
+		entered := make(chan struct{}, 1)
+		s := openSession(t, b, "print", func(context.Context, stream.Message) error {
+			entered <- struct{}{}
+			<-gate
+			return nil
+		})
+		postMessage(t, b, "print", "a", "cover")
+		receiveEvent(t, entered)
+		checkOutcome(t, s.Stop(canceledWait()), context.Canceled)
+		sessions = append(sessions, s)
+		releases = append(releases, release)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	checkOutcome(t, b.Close(ctx), context.DeadlineExceeded)
+	releases[1]()
+	receiveEvent(t, sessions[1].Done())
+	checkOutcome(t, b.Close(canceledWait()), context.Canceled)
+	releases[0]()
+	ctx, stop := context.WithTimeout(t.Context(), progressLimit)
+	defer stop()
+	checkOutcome(t, b.Close(ctx), nil)
+	for _, s := range sessions {
+		checkOutcome(t, s.Stop(canceledWait()), nil)
+		checkTotals(t, s, stream.Snapshot{Accepted: 1, Started: 1, Canceled: 1})
+	}
+	checkOutcome(t, b.Close(canceledWait()), nil)
+}
+
+func TestCloseCancelsAllRoutesBeforeWaiting(t *testing.T) {
+	b := lifecycleBoard(t, 1, 1)
+	other := lifecycleBoard(t, 1, 1)
+	gate, release := handlerGate(t)
+	started := make(chan context.Context, 6)
+	var sessions []*stream.Session
+	var active, queued []*stream.Receipt
+	var work []context.Context
+	h := func(ctx context.Context, m stream.Message) error {
+		started <- ctx
+		<-gate
+		return ctx.Err()
+	}
+	for _, route := range []string{"print", "preview", "archive"} {
+		sessions = append(sessions, openSession(t, b, route, h))
+		active = append(active, postMessage(t, b, route, "a", "cover"))
+		work = append(work, receiveEvent(t, started))
+		queued = append(queued, postMessage(t, b, route, "b", "thumb"))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), progressLimit)
+	defer cancel()
+	blocked := waitingSend(t, ctx, b)
+	checkOutcome(t, b.Close(canceledWait()), context.Canceled)
+	_, err := b.Subscribe("new", h)
+	checkOutcome(t, err, stream.ErrClosed)
+	_, err = b.Send(ctx, "archive", stream.Message{Tenant: "a", ID: "late"})
+	checkOutcome(t, err, stream.ErrClosed)
+	checkOutcome(t, receiveEvent(t, blocked), stream.ErrStopped)
+	for i, s := range sessions {
+		receiveEvent(t, work[i].Done())
+		checkReceipt(t, queued[i], stream.ErrStopped)
+		stillPending(t, "active receipt", active[i].Done())
+		stillPending(t, "session", s.Done())
+		checkTotals(t, s, stream.Snapshot{Accepted: 2, Started: 1, Active: 1, Canceled: 1})
+	}
+	openSession(t, other, "print", func(context.Context, stream.Message) error { return nil })
+	checkReceipt(t, postMessage(t, other, "print", "a", "cover"), nil)
+	checkOutcome(t, b.Close(canceledWait()), context.Canceled)
+	var waiters [4]<-chan error
+	for i := range waiters {
+		waiters[i] = startWait(t, ctx, b.Close)
+	}
+	release()
+	for _, waiter := range waiters {
+		checkOutcome(t, receiveEvent(t, waiter), nil)
+	}
+	for i, s := range sessions {
+		checkOutcome(t, s.Stop(canceledWait()), nil)
+		checkReceipt(t, active[i], stream.ErrStopped)
+		checkTotals(t, s, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+	}
+	checkOutcome(t, b.Close(canceledWait()), nil)
+}
+
+func TestFullQueueCancellationAndTenantOrder(t *testing.T) {
+	b := lifecycleBoard(t, 2, 3)
+	head, releaseHead := handlerGate(t)
+	peer, releasePeer := handlerGate(t)
+	events := make(chan string, 8)
+	var s *stream.Session
+	s = openSession(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		if snap := s.Snapshot(); snap.Active == 0 || snap.Active > 2 {
+			events <- "invalid active count"
+		}
+		events <- m.ID
+		switch m.ID {
+		case "head":
+			<-head
+			return ctx.Err()
+		case "peer":
+			<-peer
+		case "second":
+			// A callback error without a Stop remains a failure.
+			return context.Canceled
+		}
+		return nil
+	})
+	expect := func(id string) {
+		t.Helper()
+		if got := receiveEvent(t, events); got != id {
+			t.Fatalf("started %q, want %q", got, id)
+		}
+	}
+	first := postMessage(t, b, "print", "a", "head")
+	expect("head")
+	second := postMessage(t, b, "print", "a", "second")
+	third := postMessage(t, b, "print", "a", "third")
+	parallel := postMessage(t, b, "print", "b", "peer")
+	expect("peer")
+	next := postMessage(t, b, "print", "c", "next")
+	full := stream.Snapshot{Accepted: 5, Started: 2, Active: 2, Queued: 3}
+	checkTotals(t, s, full)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	blocked := waitingSend(t, ctx, b)
+	cancel()
+	checkOutcome(t, receiveEvent(t, blocked), context.Canceled)
+	checkTotals(t, s, full)
+
+	limit, stop := context.WithTimeout(t.Context(), progressLimit)
+	defer stop()
+	retry := waitingSend(t, limit, b)
+	releasePeer()
+	checkOutcome(t, receiveEvent(t, retry), nil)
+	expect("next")
+	expect("waiting")
+	checkReceipt(t, parallel, nil)
+	checkReceipt(t, next, nil)
+	stillPending(t, "same tenant", second.Done())
+	releaseHead()
+	expect("second")
+	expect("third")
+	checkReceipt(t, first, nil)
+	checkReceipt(t, second, context.Canceled)
+	checkReceipt(t, third, nil)
+	checkOutcome(t, s.Stop(limit), nil)
+	checkTotals(t, s, stream.Snapshot{Accepted: 6, Started: 6, Succeeded: 5, Failed: 1})
+}
+
+func TestStopWithConcurrentWaiters(t *testing.T) {
+	b := lifecycleBoard(t, 3, 2)
+	gate, release := handlerGate(t)
+	entered := make(chan context.Context, 3)
+	s := openSession(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		entered <- ctx
+		<-gate
+		return nil
+	})
+	r := postMessage(t, b, "print", "a", "duplicate")
+	work := receiveEvent(t, entered)
+	duplicate := postMessage(t, b, "print", "a", "duplicate")
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	checkOutcome(t, s.Stop(short), context.DeadlineExceeded)
+	receiveEvent(t, work.Done())
+	checkReceipt(t, duplicate, stream.ErrStopped)
+	checkOutcome(t, r.Wait(short), context.DeadlineExceeded)
+	stillPending(t, "active duplicate", r.Done())
+	checkTotals(t, s, stream.Snapshot{Accepted: 2, Started: 1, Active: 1, Canceled: 1})
+
+	ctx, stop := context.WithTimeout(t.Context(), progressLimit)
+	defer stop()
+	var stops, results [4]<-chan error
+	for i := range stops {
+		stops[i] = startWait(t, ctx, s.Stop)
+		results[i] = startWait(t, ctx, r.Wait)
+	}
+	release()
+	for i := range stops {
+		checkOutcome(t, receiveEvent(t, stops[i]), nil)
+		checkOutcome(t, receiveEvent(t, results[i]), stream.ErrStopped)
+	}
+	checkReceipt(t, r, stream.ErrStopped)
+	checkTotals(t, s, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+}
+
+func TestIdleSessionsExitWithoutMessages(t *testing.T) {
+	b := lifecycleBoard(t, 4, 2)
+	h := func(context.Context, stream.Message) error { return nil }
+	first := openSession(t, b, "print", h)
+	ctx, cancel := context.WithTimeout(t.Context(), progressLimit)
+	defer cancel()
+	checkOutcome(t, first.Stop(ctx), nil)
+	receiveEvent(t, first.Done())
+	second := openSession(t, b, "print", h)
+	stillPending(t, "replacement", second.Done())
+	checkOutcome(t, b.Close(ctx), nil)
+	receiveEvent(t, second.Done())
+	checkOutcome(t, second.Stop(canceledWait()), nil)
+	checkTotals(t, first, stream.Snapshot{})
+	checkTotals(t, second, stream.Snapshot{})
+}

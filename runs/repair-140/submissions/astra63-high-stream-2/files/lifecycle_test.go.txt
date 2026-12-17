@@ -1,0 +1,220 @@
+package stream_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"atelier/stream"
+)
+
+const progressLimit = 3 * time.Second
+
+func testBoard(t *testing.T, workers, backlog int) *stream.Board {
+	t.Helper()
+	b := stream.New(workers, backlog)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+		defer cancel()
+		if err := b.Close(ctx); err != nil {
+			t.Errorf("cleanup Close: %v", err)
+		}
+	})
+	return b
+}
+
+func subscribe(t *testing.T, b *stream.Board, name string, h stream.Handler) *stream.Session {
+	t.Helper()
+	s, err := b.Subscribe(name, h)
+	if err != nil {
+		t.Fatalf("Subscribe(%q): %v", name, err)
+	}
+	return s
+}
+
+func send(t *testing.T, b *stream.Board, route, tenant, id string) *stream.Receipt {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+	defer cancel()
+	r, err := b.Send(ctx, route, stream.Message{Tenant: tenant, ID: id})
+	if err != nil {
+		t.Fatalf("Send(%q, %q, %q): %v", route, tenant, id, err)
+	}
+	return r
+}
+
+func observe[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(time.Second):
+		t.Fatalf("no %s within one second", what)
+		var zero T
+		return zero
+	}
+}
+
+func pending[T any](t *testing.T, ch <-chan T, what string) {
+	t.Helper()
+	select {
+	case v := <-ch:
+		t.Fatalf("premature %s (%v)", what, v)
+	default:
+	}
+}
+
+// Release held callbacks even when an assertion fails.
+func gate(t *testing.T) (<-chan struct{}, func()) {
+	ch := make(chan struct{})
+	open := sync.OnceFunc(func() { close(ch) })
+	t.Cleanup(open)
+	return ch, open
+}
+
+func canceledWait() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func checkResult(t *testing.T, r *stream.Receipt, want error) {
+	t.Helper()
+	observe(t, r.Done(), "receipt completion")
+	if got := r.Wait(canceledWait()); got != want {
+		t.Fatalf("completed receipt returned %v, want %v", got, want)
+	}
+}
+
+func checkSnapshot(t *testing.T, s *stream.Session, want stream.Snapshot) {
+	t.Helper()
+	if got := s.Snapshot(); got != want {
+		t.Fatalf("snapshot %+v, want %+v", got, want)
+	}
+}
+
+func TestStopSeparatesQueuedActiveAndCompleted(t *testing.T) {
+	b := testBoard(t, 2, 4)
+	fail := errors.New("render failed")
+	first, releaseFirst := gate(t)
+	second, releaseSecond := gate(t)
+	started := make(chan context.Context, 2)
+	unexpected := make(chan string, 4)
+	s := subscribe(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		switch m.ID {
+		case "ok":
+			return nil
+		case "failed":
+			return fail
+		case "first":
+			started <- ctx
+			<-first
+			return nil
+		case "second":
+			started <- ctx
+			<-second
+			return fail
+		default:
+			unexpected <- m.ID
+			return nil
+		}
+	})
+	ok := send(t, b, "print", "a", "ok")
+	failed := send(t, b, "print", "a", "failed")
+	checkResult(t, ok, nil)
+	checkResult(t, failed, fail)
+
+	a := send(t, b, "print", "a", "first")
+	ctxA := observe(t, started, "first start")
+	secondReceipt := send(t, b, "print", "b", "second")
+	ctxB := observe(t, started, "second start")
+	queued := []*stream.Receipt{
+		send(t, b, "print", "a", "same"),
+		send(t, b, "print", "a", "same"),
+		send(t, b, "print", "c", "other"),
+	}
+	want := stream.Snapshot{Accepted: 7, Started: 4, Active: 2, Queued: 3, Succeeded: 1, Failed: 1}
+	checkSnapshot(t, s, want)
+	if err := a.Wait(canceledWait()); err != context.Canceled {
+		t.Fatalf("abandoned Wait: %v", err)
+	}
+	pending(t, ctxA.Done(), "first cancellation")
+	pending(t, ctxB.Done(), "second cancellation")
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := s.Stop(expired); err != context.DeadlineExceeded {
+		t.Fatalf("Stop with active callbacks: %v", err)
+	}
+	probe, stopProbe := context.WithTimeout(context.Background(), progressLimit)
+	defer stopProbe()
+	if _, err := b.Send(probe, "print", stream.Message{Tenant: "a", ID: "lost"}); err != stream.ErrUnknown {
+		t.Fatalf("Send after Stop: %v", err)
+	}
+	for _, r := range queued {
+		checkResult(t, r, stream.ErrStopped)
+	}
+	observe(t, ctxA.Done(), "first cancellation")
+	observe(t, ctxB.Done(), "second cancellation")
+	pending(t, a.Done(), "first completion")
+	pending(t, secondReceipt.Done(), "second completion")
+	pending(t, s.Done(), "session exit")
+	want.Queued, want.Canceled = 0, 3
+	checkSnapshot(t, s, want)
+
+	releaseFirst()
+	checkResult(t, a, stream.ErrStopped)
+	want.Active, want.Canceled = 1, 4
+	checkSnapshot(t, s, want)
+	pending(t, secondReceipt.Done(), "second completion")
+	if err := s.Stop(canceledWait()); err != context.Canceled {
+		t.Fatalf("second Stop during cleanup: %v", err)
+	}
+	releaseSecond()
+	observe(t, s.Done(), "session exit")
+	select {
+	case <-secondReceipt.Done():
+	default:
+		t.Fatal("session exited with unresolved receipt")
+	}
+	checkResult(t, secondReceipt, stream.ErrStopped)
+	checkResult(t, ok, nil)
+	checkResult(t, failed, fail)
+	pending(t, unexpected, "queued callback")
+	want.Active, want.Canceled = 0, 5
+	checkSnapshot(t, s, want)
+	if err := s.Stop(expired); err != nil {
+		t.Fatalf("completed Stop: %v", err)
+	}
+}
+
+func TestReplacementSurvivesOldExit(t *testing.T) {
+	b := testBoard(t, 1, 1)
+	old := startHeld(t, b, "print")
+	if err := old.session.Stop(canceledWait()); err != context.Canceled {
+		t.Fatalf("old Stop: %v", err)
+	}
+
+	marker := errors.New("new handler")
+	h := func(context.Context, stream.Message) error { return marker }
+	next := subscribe(t, b, "print", h)
+	checkResult(t, send(t, b, "print", "a", "cover"), marker)
+	if err := old.session.Stop(canceledWait()); err != context.Canceled {
+		t.Fatalf("old Stop during replacement: %v", err)
+	}
+	checkResult(t, send(t, b, "print", "a", "layer"), marker)
+	old.release()
+	observe(t, old.session.Done(), "old exit")
+	if err := old.session.Stop(canceledWait()); err != nil {
+		t.Fatalf("stale Stop: %v", err)
+	}
+	checkResult(t, send(t, b, "print", "a", "frame"), marker)
+	if _, err := b.Subscribe("print", h); err != stream.ErrTaken {
+		t.Fatalf("replacement lost registration: %v", err)
+	}
+	checkResult(t, old.active, stream.ErrStopped)
+	checkSnapshot(t, old.session, stream.Snapshot{Accepted: 1, Started: 1, Canceled: 1})
+	checkSnapshot(t, next, stream.Snapshot{Accepted: 3, Started: 3, Failed: 3})
+}

@@ -1,0 +1,237 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+func lifecycleWait(t *testing.T, ch <-chan struct{}, event string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("missing %s", event)
+	}
+}
+
+func lifecycleSend(t *testing.T, b *stream.Board, name, tenant string) *stream.Receipt {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r, err := b.Send(ctx, name, stream.Message{Tenant: tenant, ID: "same"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func expiredWait() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// Observe when Send starts monitoring cancellation while the queue is full.
+type offerContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *offerContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestRetireDuringExport(t *testing.T) {
+	b := stream.New(2, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	defer b.Close(expiredWait())
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := make(chan struct{}, 4)
+	canceled := make(chan struct{}, 4)
+	failure := errors.New("render")
+	old, err := b.Subscribe("print", func(work context.Context, m stream.Message) error {
+		if m.Tenant == "done" {
+			return failure
+		}
+		started <- struct{}{}
+		select {
+		case <-work.Done():
+			canceled <- struct{}{}
+		case <-release:
+			return nil
+		}
+		<-release
+		if m.Tenant == "a" {
+			return failure
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := lifecycleSend(t, b, "print", "done")
+	if got := prior.Wait(ctx); got != failure {
+		t.Fatal(got)
+	}
+	a := lifecycleSend(t, b, "print", "a")
+	lifecycleWait(t, started, "first callback")
+	q1 := lifecycleSend(t, b, "print", "a")
+	other := lifecycleSend(t, b, "print", "b")
+	lifecycleWait(t, started, "independent tenant")
+	q2 := lifecycleSend(t, b, "print", "a")
+	offer := &offerContext{Context: ctx, waiting: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { _, err := b.Send(offer, "print", stream.Message{Tenant: "c", ID: "blocked"}); result <- err }()
+	lifecycleWait(t, offer.waiting, "blocked offer")
+	dead := expiredWait()
+	if got := old.Stop(dead); got != context.Canceled {
+		t.Fatalf("early stop %v", got)
+	}
+	if _, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "x"}); err != stream.ErrUnknown {
+		t.Fatal(err)
+	}
+	fresh, err := b.Subscribe("print", func(context.Context, stream.Message) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-result:
+		if got != stream.ErrStopped {
+			t.Fatalf("blocked send %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender still waiting")
+	}
+	for _, r := range []*stream.Receipt{q1, q2} {
+		lifecycleWait(t, r.Done(), "queued cancellation")
+		if got := r.Wait(dead); got != stream.ErrStopped {
+			t.Fatal(got)
+		}
+	}
+	for range 2 {
+		lifecycleWait(t, canceled, "worker cancellation")
+	}
+	for _, r := range []*stream.Receipt{a, other} {
+		if got := r.Wait(dead); got != context.Canceled {
+			t.Fatalf("active settled early %v", got)
+		}
+	}
+	if got := old.Snapshot(); got != (stream.Snapshot{Accepted: 5, Started: 3, Active: 2, Canceled: 2, Failed: 1}) {
+		t.Fatal(got)
+	}
+	sendFresh := func() {
+		if err := lifecycleSend(t, b, "print", "a").Wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sendFresh()
+	select {
+	case <-old.Done():
+		t.Fatal("premature Done")
+	default:
+	}
+	unblock()
+	lifecycleWait(t, old.Done(), "old exit")
+	if old.Stop(dead) != nil || prior.Wait(dead) != failure {
+		t.Fatal("lost completed result")
+	}
+	for _, r := range []*stream.Receipt{a, other} {
+		if got := r.Wait(dead); got != stream.ErrStopped {
+			t.Fatalf("active result %v", got)
+		}
+	}
+	if got := old.Snapshot(); got != (stream.Snapshot{Accepted: 5, Started: 3, Canceled: 4, Failed: 1}) {
+		t.Fatal(got)
+	}
+	select {
+	case <-started:
+		t.Fatal("queued callback ran")
+	default:
+	}
+	sendFresh()
+	if err := b.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.Snapshot(); got.Succeeded != 2 {
+		t.Fatal(got)
+	}
+}
+
+func TestCloseAcrossGenerations(t *testing.T) {
+	b := stream.New(1, 1)
+	dead := expiredWait()
+	defer b.Close(dead)
+	var sessions []*stream.Session
+	var releases []func()
+	var signals []chan struct{}
+	for i, name := range []string{"x", "x", "y"} {
+		started, signal, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		free := sync.OnceFunc(func() { close(release) })
+		defer free()
+		releases = append(releases, free)
+		signals = append(signals, signal)
+		s, err := b.Subscribe(name, func(ctx context.Context, _ stream.Message) error {
+			close(started)
+			select {
+			case <-ctx.Done():
+				close(signal)
+			case <-release:
+			}
+			<-release
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, s)
+		lifecycleSend(t, b, name, "a")
+		lifecycleWait(t, started, "callback")
+		if i == 0 && s.Stop(dead) != context.Canceled {
+			t.Fatal("detached session finished early")
+		}
+	}
+	if got := b.Close(dead); got != context.Canceled {
+		t.Fatal(got)
+	}
+	if _, err := b.Send(dead, "x", stream.Message{Tenant: "a", ID: "x"}); err != stream.ErrClosed {
+		t.Fatal(err)
+	}
+	if _, err := b.Subscribe("z", func(context.Context, stream.Message) error { return nil }); err != stream.ErrClosed {
+		t.Fatal(err)
+	}
+	for _, signal := range signals {
+		lifecycleWait(t, signal, "parallel shutdown")
+	}
+	for _, i := range []int{1, 2} {
+		releases[i]()
+		lifecycleWait(t, sessions[i].Done(), "current exit")
+	}
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if got := b.Close(short); got != context.DeadlineExceeded {
+		t.Fatalf("forgot detached generation %v", got)
+	}
+	releases[0]()
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if err := b.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.Close(dead) != nil {
+		t.Fatal("completed close lost priority")
+	}
+	for _, s := range sessions {
+		if s.Stop(dead) != nil || s.Snapshot().Canceled != 1 {
+			t.Fatal(s.Snapshot())
+		}
+	}
+}

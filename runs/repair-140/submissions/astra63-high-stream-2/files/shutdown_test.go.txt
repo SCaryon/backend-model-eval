@@ -1,0 +1,195 @@
+package stream_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"atelier/stream"
+)
+
+type heldRoute struct {
+	session *stream.Session
+	active  *stream.Receipt
+	work    context.Context
+	release func()
+}
+
+func startHeld(t *testing.T, b *stream.Board, name string) heldRoute {
+	t.Helper()
+	hold, release := gate(t)
+	start := make(chan context.Context, 1)
+	s := subscribe(t, b, name, func(ctx context.Context, m stream.Message) error {
+		start <- ctx
+		<-hold
+		return nil
+	})
+	r := send(t, b, name, "a", "cover")
+	return heldRoute{s, r, observe(t, start, name+" start"), release}
+}
+
+func TestCloseCancelsAllRoutesBeforeWaiting(t *testing.T) {
+	b := testBoard(t, 1, 1)
+	other := testBoard(t, 1, 1)
+	independent := startHeld(t, other, "print")
+	var routes []heldRoute
+	var queued []*stream.Receipt
+	for _, name := range []string{"print", "export", "preview"} {
+		routes = append(routes, startHeld(t, b, name))
+		queued = append(queued, send(t, b, name, "b", "thumb"))
+	}
+	idle := subscribe(t, b, "idle", func(context.Context, stream.Message) error { return nil })
+
+	if err := b.Close(canceledWait()); err != context.Canceled {
+		t.Fatalf("Close during cleanup: %v", err)
+	}
+	if _, err := b.Subscribe("new", func(context.Context, stream.Message) error { return nil }); err != stream.ErrClosed {
+		t.Fatalf("Subscribe during Close: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+	defer cancel()
+	if _, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "late"}); err != stream.ErrClosed {
+		t.Fatalf("Send during Close: %v", err)
+	}
+	for i, route := range routes {
+		observe(t, route.work.Done(), "board cancellation")
+		checkResult(t, queued[i], stream.ErrStopped)
+		pending(t, route.active.Done(), "active receipt")
+		pending(t, route.session.Done(), "session exit")
+		checkSnapshot(t, route.session, stream.Snapshot{Accepted: 2, Started: 1, Active: 1, Canceled: 1})
+	}
+	observe(t, idle.Done(), "idle session exit")
+	for _, route := range routes {
+		if err := b.Close(canceledWait()); err != context.Canceled {
+			t.Fatalf("Close before last callback returned: %v", err)
+		}
+		route.release()
+		observe(t, route.session.Done(), "route exit")
+		checkResult(t, route.active, stream.ErrStopped)
+		checkSnapshot(t, route.session, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(canceledWait()); err != nil {
+		t.Fatalf("repeat Close: %v", err)
+	}
+	pending(t, independent.work.Done(), "other board cancellation")
+	independent.release()
+	checkResult(t, independent.active, nil)
+	checkResult(t, send(t, other, "print", "a", "next"), nil)
+}
+
+// Both older generations have already released the route when Close starts.
+// Finish the current generation first, then the retired ones out of order.
+func TestCloseWaitsForRetiredGenerations(t *testing.T) {
+	b := testBoard(t, 1, 1)
+	oldest := startHeld(t, b, "print")
+	if err := oldest.session.Stop(canceledWait()); err != context.Canceled {
+		t.Fatal(err)
+	}
+	middle := startHeld(t, b, "print")
+	if err := middle.session.Stop(canceledWait()); err != context.Canceled {
+		t.Fatal(err)
+	}
+	current := startHeld(t, b, "print")
+	if err := b.Close(canceledWait()); err != context.Canceled {
+		t.Fatalf("initial Close: %v", err)
+	}
+	for _, route := range []heldRoute{current, middle} {
+		observe(t, route.work.Done(), "generation cancellation")
+		route.release()
+		observe(t, route.session.Done(), "generation exit")
+		checkResult(t, route.active, stream.ErrStopped)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		err := b.Close(ctx)
+		cancel()
+		if err != context.DeadlineExceeded {
+			t.Fatalf("Close while oldest callback still held: %v", err)
+		}
+	}
+	oldest.release()
+	ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+	defer cancel()
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("final Close: %v", err)
+	}
+	if err := oldest.session.Stop(canceledWait()); err != nil {
+		t.Fatalf("Close returned before oldest session exited: %v", err)
+	}
+	checkResult(t, oldest.active, stream.ErrStopped)
+}
+
+func TestConcurrentWaitsDuringCallbackCleanup(t *testing.T) {
+	b := testBoard(t, 2, 1)
+	hold, release := gate(t)
+	started := make(chan struct{})
+	cleaning := make(chan stream.Snapshot, 1)
+	var s *stream.Session
+	s = subscribe(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		close(started)
+		select {
+		case <-ctx.Done():
+			cleaning <- s.Snapshot()
+			<-hold
+		case <-hold:
+		}
+		return ctx.Err()
+	})
+	r := send(t, b, "print", "a", "cover")
+	observe(t, started, "callback start")
+	ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Stop(ctx) }()
+	if got := observe(t, cleaning, "callback cleanup"); got != (stream.Snapshot{Accepted: 1, Started: 1, Active: 1}) {
+		t.Fatalf("snapshot inside callback: %+v", got)
+	}
+
+	// Close sees no current routes, but the retired callback is still active.
+	type waiter struct {
+		name string
+		wait func(context.Context) error
+		want error
+	}
+	waiters := []waiter{{"Stop", s.Stop, nil}, {"Close", b.Close, nil}, {"Wait", r.Wait, stream.ErrStopped}}
+	results := make(chan error, 2*len(waiters))
+	for _, w := range waiters {
+		for range 2 {
+			go func() {
+				err := w.wait(ctx)
+				if err != w.want {
+					results <- fmt.Errorf("%s returned %v, want %v", w.name, err, w.want)
+					return
+				}
+				results <- nil
+			}()
+		}
+		short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+		err := w.wait(short)
+		stop()
+		if err != context.DeadlineExceeded {
+			t.Fatalf("%s while callback held: %v", w.name, err)
+		}
+	}
+	pending(t, stopped, "initial Stop")
+	pending(t, results, "concurrent wait")
+	pending(t, s.Done(), "session exit")
+	pending(t, r.Done(), "receipt resolution")
+	release()
+	if err := observe(t, stopped, "initial Stop"); err != nil {
+		t.Fatal(err)
+	}
+	for range cap(results) {
+		if err := observe(t, results, "concurrent wait"); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, w := range waiters {
+		if err := w.wait(canceledWait()); err != w.want {
+			t.Errorf("completed %s returned %v, want %v", w.name, err, w.want)
+		}
+	}
+	checkSnapshot(t, s, stream.Snapshot{Accepted: 1, Started: 1, Canceled: 1})
+}

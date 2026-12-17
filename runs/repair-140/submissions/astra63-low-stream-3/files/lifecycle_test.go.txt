@@ -1,0 +1,201 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+func checkResult(t *testing.T, got, want error) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func postMessage(t *testing.T, ctx context.Context, b *stream.Board, name, tenant string) *stream.Receipt {
+	t.Helper()
+	r, err := b.Send(ctx, name, stream.Message{Tenant: tenant, ID: "same"})
+	checkResult(t, err, nil)
+	return r
+}
+
+func receiveSignal[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-ctx.Done():
+		t.Fatal("expected event did not arrive")
+	}
+	var zero T
+	return zero
+}
+
+func canceledWait() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// Signal when Send starts observing cancellation on a full queue.
+type offerContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *offerContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestSwitchDuringExport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	expired := canceledWait()
+	b := stream.New(2, 2)
+	defer b.Close(ctx)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := make(chan context.Context, 6)
+	renderErr := errors.New("render")
+	old, err := b.Subscribe("print", func(work context.Context, m stream.Message) error {
+		if m.Tenant == "finished" {
+			return renderErr
+		}
+		started <- work
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		if m.Tenant == "a" {
+			return renderErr
+		}
+		return nil
+	})
+	checkResult(t, err, nil)
+	finished := postMessage(t, ctx, b, "print", "finished")
+	checkResult(t, finished.Wait(ctx), renderErr)
+	sendCtx, stopSend := context.WithCancel(ctx)
+	defer stopSend()
+	a := postMessage(t, sendCtx, b, "print", "a")
+	first := receiveSignal(t, ctx, started)
+	stopSend()
+	queued := postMessage(t, ctx, b, "print", "a")
+	second := postMessage(t, ctx, b, "print", "b")
+	other := receiveSignal(t, ctx, started)
+	if first.Err() != nil || other.Err() != nil {
+		t.Fatal("accepted work canceled before stop")
+	}
+	more := postMessage(t, ctx, b, "print", "c")
+	wait := &offerContext{Context: ctx, waiting: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { _, err := b.Send(wait, "print", stream.Message{Tenant: "d", ID: "blocked"}); result <- err }()
+	receiveSignal(t, ctx, wait.waiting)
+	checkResult(t, old.Stop(expired), context.Canceled)
+	checkResult(t, old.Stop(expired), context.Canceled)
+	checkResult(t, receiveSignal(t, ctx, result), stream.ErrStopped)
+	_, err = b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "missing"})
+	checkResult(t, err, stream.ErrUnknown)
+	receiveSignal(t, ctx, first.Done())
+	receiveSignal(t, ctx, other.Done())
+	for _, r := range []*stream.Receipt{queued, more} {
+		receiveSignal(t, ctx, r.Done())
+		checkResult(t, r.Wait(expired), stream.ErrStopped)
+	}
+	for _, r := range []*stream.Receipt{a, second} {
+		checkResult(t, r.Wait(expired), context.Canceled)
+	}
+	select {
+	case <-old.Done():
+		t.Fatal("session finished during cleanup")
+	default:
+	}
+	want := stream.Snapshot{Accepted: 5, Started: 3, Failed: 1, Active: 2, Canceled: 2}
+	if got := old.Snapshot(); got != want {
+		t.Fatalf("during cleanup %+v", got)
+	}
+	fresh, err := b.Subscribe("print", func(context.Context, stream.Message) error { return nil })
+	checkResult(t, err, nil)
+	checkResult(t, postMessage(t, ctx, b, "print", "a").Wait(ctx), nil)
+	unblock()
+	receiveSignal(t, ctx, old.Done())
+	checkResult(t, old.Stop(expired), nil)
+	for _, r := range []*stream.Receipt{a, second} {
+		checkResult(t, r.Wait(expired), stream.ErrStopped)
+	}
+	checkResult(t, finished.Wait(expired), renderErr)
+	want.Active = 0
+	want.Canceled = 4
+	if got := old.Snapshot(); got != want {
+		t.Fatalf("after cleanup %+v", got)
+	}
+	checkResult(t, postMessage(t, ctx, b, "print", "a").Wait(ctx), nil)
+	checkResult(t, b.Close(ctx), nil)
+	if fresh.Snapshot().Succeeded != 2 {
+		t.Fatal(fresh.Snapshot())
+	}
+}
+
+func TestCloseAllGenerations(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	expired := canceledWait()
+	b := stream.New(1, 1)
+	defer b.Close(ctx)
+	var sessions []*stream.Session
+	var receipts []*stream.Receipt
+	var releases []func()
+	var works []context.Context
+	for i, name := range []string{"x", "x", "y", "z"} {
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+		releases = append(releases, release)
+		started := make(chan context.Context, 2)
+		s, err := b.Subscribe(name, func(work context.Context, m stream.Message) error {
+			started <- work
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+		checkResult(t, err, nil)
+		sessions = append(sessions, s)
+		receipts = append(receipts, postMessage(t, ctx, b, name, "tenant"))
+		works = append(works, receiveSignal(t, ctx, started))
+		if i == 0 {
+			checkResult(t, s.Stop(expired), context.Canceled)
+		}
+	}
+	queued := postMessage(t, ctx, b, "z", "tenant")
+	checkResult(t, b.Close(expired), context.Canceled)
+	_, err := b.Subscribe("new", func(context.Context, stream.Message) error { return nil })
+	checkResult(t, err, stream.ErrClosed)
+	_, err = b.Send(ctx, "x", stream.Message{Tenant: "a", ID: "1"})
+	checkResult(t, err, stream.ErrClosed)
+	for _, work := range works {
+		receiveSignal(t, ctx, work.Done())
+	}
+	checkResult(t, queued.Wait(ctx), stream.ErrStopped)
+	for i := 1; i < len(sessions); i++ {
+		releases[i]()
+		receiveSignal(t, ctx, sessions[i].Done())
+		checkResult(t, receipts[i].Wait(expired), stream.ErrStopped)
+	}
+	short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stop()
+	checkResult(t, b.Close(short), context.DeadlineExceeded)
+	checkResult(t, receipts[0].Wait(expired), context.Canceled)
+	releases[0]()
+	checkResult(t, b.Close(ctx), nil)
+	checkResult(t, b.Close(expired), nil)
+	checkResult(t, sessions[0].Stop(expired), nil)
+	checkResult(t, receipts[0].Wait(expired), stream.ErrStopped)
+}

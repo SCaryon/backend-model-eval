@@ -1,0 +1,146 @@
+package stream_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"atelier/stream"
+)
+
+// Observe a call listening for cancellation without guessing how long it
+// takes a goroutine to reach the wait.
+type observedContext struct {
+	context.Context
+	listening chan struct{}
+	once      sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.listening) })
+	return c.Context.Done()
+}
+
+type offerResult struct {
+	r   *stream.Receipt
+	err error
+}
+
+func blockedOffer(t *testing.T, b *stream.Board, tenant string) <-chan offerResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), progressLimit)
+	t.Cleanup(cancel)
+	wait := &observedContext{Context: ctx, listening: make(chan struct{})}
+	result := make(chan offerResult, 1)
+	go func() {
+		r, err := b.Send(wait, "print", stream.Message{Tenant: tenant, ID: "next"})
+		result <- offerResult{r, err}
+	}()
+	observe(t, wait.listening, "Send waiting for space")
+	pending(t, result, "admission into full queue")
+	return result
+}
+
+func TestFullQueueWaitersStayWithOriginalSession(t *testing.T) {
+	for _, action := range []string{"Stop", "Close"} {
+		t.Run(action, func(t *testing.T) {
+			b := testBoard(t, 1, 1)
+			old := startHeld(t, b, "print")
+			queued := send(t, b, "print", "a", "thumb")
+			first := blockedOffer(t, b, "a")
+			second := blockedOffer(t, b, "b")
+			checkSnapshot(t, old.session, stream.Snapshot{Accepted: 2, Started: 1, Active: 1, Queued: 1})
+			var replacement *stream.Session
+			if action == "Stop" {
+				if err := old.session.Stop(canceledWait()); err != context.Canceled {
+					t.Fatal(err)
+				}
+				replacement = subscribe(t, b, "print", func(context.Context, stream.Message) error { return nil })
+			} else if err := b.Close(canceledWait()); err != context.Canceled {
+				t.Fatal(err)
+			}
+			for _, result := range []<-chan offerResult{first, second} {
+				got := observe(t, result, "rejected Send")
+				if got.r != nil || got.err != stream.ErrStopped {
+					t.Fatalf("waiting Send returned (%v, %v), want (nil, ErrStopped)", got.r, got.err)
+				}
+			}
+			checkResult(t, queued, stream.ErrStopped)
+			pending(t, old.active.Done(), "active completion")
+			old.release()
+			observe(t, old.session.Done(), "old exit")
+			checkResult(t, old.active, stream.ErrStopped)
+			checkSnapshot(t, old.session, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+			if replacement != nil {
+				checkSnapshot(t, replacement, stream.Snapshot{})
+			}
+		})
+	}
+}
+
+func TestTenantOrderAndAdmission(t *testing.T) {
+	b := testBoard(t, 2, 2)
+	type invocation struct {
+		tenant string
+		ctx    context.Context
+		resume chan struct{}
+	}
+	starts := make(chan invocation, 6)
+	// Each callback waits on its own signal, including the two identical sends.
+	s := subscribe(t, b, "print", func(ctx context.Context, m stream.Message) error {
+		done := make(chan struct{})
+		starts <- invocation{m.Tenant, ctx, done}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	next := func(tenant string) func() {
+		t.Helper()
+		got := observe(t, starts, tenant+" start")
+		if got.tenant != tenant || got.ctx.Err() != nil {
+			t.Fatalf("started %q (%v), want %q with live work context", got.tenant, got.ctx.Err(), tenant)
+		}
+		return func() { close(got.resume) }
+	}
+
+	a := send(t, b, "print", "a", "same")
+	finishA := next("a")
+	again := send(t, b, "print", "a", "same")
+	if a == again {
+		t.Fatal("duplicate message reused receipt")
+	}
+	second := send(t, b, "print", "b", "other")
+	finishB := next("b")
+	third := send(t, b, "print", "c", "other")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if r, err := b.Send(ctx, "print", stream.Message{Tenant: "skip", ID: "expired"}); r != nil || err != context.DeadlineExceeded {
+		t.Fatalf("full queue Send: (%v, %v)", r, err)
+	}
+	fourth := blockedOffer(t, b, "d")
+	checkSnapshot(t, s, stream.Snapshot{Accepted: 4, Started: 2, Active: 2, Queued: 2})
+	finishB()
+	checkResult(t, second, nil)
+	finishC := next("c")
+	admitted := observe(t, fourth, "admission after dequeue")
+	if admitted.err != nil || admitted.r == nil {
+		t.Fatalf("Send after dequeue: %+v", admitted)
+	}
+	checkSnapshot(t, s, stream.Snapshot{Accepted: 5, Started: 3, Active: 2, Queued: 2, Succeeded: 1})
+	finishA()
+	checkResult(t, a, nil)
+	finishAgain := next("a")
+	pending(t, again.Done(), "duplicate completion")
+	finishAgain()
+	checkResult(t, again, nil)
+	finishD := next("d")
+	finishD()
+	finishC()
+	checkResult(t, third, nil)
+	checkResult(t, admitted.r, nil)
+	checkSnapshot(t, s, stream.Snapshot{Accepted: 5, Started: 5, Succeeded: 5})
+}

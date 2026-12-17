@@ -1,0 +1,401 @@
+package stream_test
+
+import (
+	"atelier/stream"
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testBoard(t *testing.T, workers, backlog int) (*stream.Board, context.Context) {
+	t.Helper()
+	b := stream.New(workers, backlog)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	t.Cleanup(func() {
+		cancel()
+		end, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		if err := b.Close(end); err != nil {
+			t.Errorf("cleanup Close: %v", err)
+		}
+	})
+	return b, ctx
+}
+
+func canceledContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func subscribe(t *testing.T, b *stream.Board, route string, h stream.Handler) *stream.Session {
+	t.Helper()
+	s, err := b.Subscribe(route, h)
+	if err != nil {
+		t.Fatalf("Subscribe(%q): %v", route, err)
+	}
+	return s
+}
+
+func send(t *testing.T, ctx context.Context, b *stream.Board, route, tenant, id string) *stream.Receipt {
+	t.Helper()
+	r, err := b.Send(ctx, route, stream.Message{Tenant: tenant, ID: id})
+	if err != nil || r == nil {
+		t.Fatalf("Send(%s, %s, %s): receipt %v, error %v", route, tenant, id, r, err)
+	}
+	return r
+}
+
+func checkError(t *testing.T, got, want error) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func checkStats(t *testing.T, s *stream.Session, want stream.Snapshot) {
+	t.Helper()
+	if got := s.Snapshot(); got != want {
+		t.Fatalf("Snapshot = %+v, want %+v", got, want)
+	}
+}
+
+func event[T any](t *testing.T, ch <-chan T, description string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatalf("missing event: %s", description)
+		var zero T
+		return zero
+	}
+}
+
+func stillPending(t *testing.T, done <-chan struct{}, description string) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatalf("%s completed while callback still blocked", description)
+	default:
+	}
+}
+
+func TestStopSettlesQueuedBeforeActive(t *testing.T) {
+	b, ctx := testBoard(t, 2, 3)
+	expired := canceledContext()
+	failure := errors.New("render failed")
+	started := make(chan context.Context, 5)
+	releaseA, releaseB := make(chan struct{}), make(chan struct{})
+	s := subscribe(t, b, "print", func(work context.Context, m stream.Message) error {
+		switch m.ID {
+		case "ok":
+			return nil
+		case "bad":
+			return failure
+		}
+		started <- work
+		release := releaseA
+		if m.Tenant == "b" {
+			release = releaseB
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		if m.Tenant == "b" {
+			return failure
+		}
+		return nil
+	})
+
+	ok := send(t, ctx, b, "print", "a", "ok")
+	checkError(t, ok.Wait(ctx), nil)
+	bad := send(t, ctx, b, "print", "a", "bad")
+	checkError(t, bad.Wait(ctx), failure)
+	receiptA := send(t, ctx, b, "print", "a", "cover")
+	workA := event(t, started, "first callback")
+	receiptB := send(t, ctx, b, "print", "b", "layer")
+	workB := event(t, started, "second callback")
+	queued := []*stream.Receipt{
+		send(t, ctx, b, "print", "a", "cover"),
+		send(t, ctx, b, "print", "c", "next"),
+		send(t, ctx, b, "print", "b", "layer"),
+	}
+	want := stream.Snapshot{Accepted: 7, Started: 4, Active: 2, Queued: 3, Succeeded: 1, Failed: 1}
+	checkStats(t, s, want)
+	checkError(t, s.Stop(expired), context.Canceled)
+	_, err := b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "later"})
+	checkError(t, err, stream.ErrUnknown)
+	for _, r := range queued {
+		checkError(t, r.Wait(ctx), stream.ErrStopped)
+		event(t, r.Done(), "queued receipt")
+	}
+	event(t, workA.Done(), "cancel first callback")
+	event(t, workB.Done(), "cancel second callback")
+	stillPending(t, receiptA.Done(), "first receipt")
+	stillPending(t, receiptB.Done(), "second receipt")
+	stillPending(t, s.Done(), "session")
+	want.Queued, want.Canceled = 0, 3
+	checkStats(t, s, want)
+
+	close(releaseA)
+	checkError(t, receiptA.Wait(ctx), stream.ErrStopped)
+	want.Active, want.Canceled = 1, 4
+	checkStats(t, s, want)
+	stillPending(t, s.Done(), "session")
+	checkError(t, s.Stop(expired), context.Canceled)
+	close(releaseB)
+	event(t, s.Done(), "session exit without another stop")
+	checkError(t, s.Stop(expired), nil)
+	checkError(t, receiptB.Wait(expired), stream.ErrStopped)
+	checkError(t, receiptA.Wait(expired), stream.ErrStopped)
+	checkError(t, ok.Wait(expired), nil)
+	checkError(t, bad.Wait(expired), failure)
+	want.Active, want.Canceled = 0, 5
+	checkStats(t, s, want)
+	select {
+	case <-started:
+		t.Fatal("queued callback ran after stop")
+	default:
+	}
+}
+
+// The full queue forces Send to wait. Observe it listening for cancellation
+// before changing the route, without guessing when the goroutine ran.
+type observedContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func blockedSend(t *testing.T, ctx context.Context, b *stream.Board, id string) <-chan error {
+	t.Helper()
+	watch := &observedContext{Context: ctx, waiting: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := b.Send(watch, "print", stream.Message{Tenant: "a", ID: id})
+		result <- err
+	}()
+	event(t, watch.waiting, "Send waiting for space")
+	return result
+}
+
+type heldSession struct {
+	*stream.Session
+	receipt *stream.Receipt
+	work    context.Context
+	release chan struct{}
+}
+
+func holdCallback(t *testing.T, ctx context.Context, b *stream.Board, route string) heldSession {
+	t.Helper()
+	entered := make(chan context.Context, 3)
+	release := make(chan struct{})
+	s := subscribe(t, b, route, func(work context.Context, _ stream.Message) error {
+		entered <- work
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return work.Err()
+	})
+	r := send(t, ctx, b, route, "a", "cover")
+	return heldSession{s, r, event(t, entered, route+" callback"), release}
+}
+
+func TestReplaceWhileOldHandlerReturns(t *testing.T) {
+	b, ctx := testBoard(t, 1, 1)
+	old := holdCallback(t, ctx, b, "print")
+	queued := send(t, ctx, b, "print", "a", "thumb")
+	waiting := blockedSend(t, ctx, b, "pending")
+	expired := canceledContext()
+	deadline, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	checkError(t, old.Stop(deadline), context.DeadlineExceeded)
+
+	delivered := make(chan string, 4)
+	handler := func(_ context.Context, m stream.Message) error {
+		delivered <- m.ID
+		return nil
+	}
+	current := subscribe(t, b, "print", handler)
+	checkError(t, event(t, waiting, "old sender released"), stream.ErrStopped)
+	checkError(t, old.Stop(expired), context.Canceled)
+	checkError(t, send(t, ctx, b, "print", "a", "layer").Wait(ctx), nil)
+	stillPending(t, old.Done(), "old session")
+	close(old.release)
+	checkError(t, old.Stop(ctx), nil)
+	checkError(t, old.Stop(expired), nil)
+	checkError(t, send(t, ctx, b, "print", "a", "frame").Wait(ctx), nil)
+	checkError(t, queued.Wait(expired), stream.ErrStopped)
+	checkError(t, old.receipt.Wait(expired), stream.ErrStopped)
+	checkStats(t, old.Session, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+	_, err := b.Subscribe("print", handler)
+	checkError(t, err, stream.ErrTaken)
+	checkStats(t, current, stream.Snapshot{Accepted: 2, Started: 2, Succeeded: 2})
+	for _, id := range []string{"layer", "frame"} {
+		if got := event(t, delivered, "replacement delivery"); got != id {
+			t.Fatalf("replacement got %q, want %q", got, id)
+		}
+	}
+}
+
+func TestCloseCancelsAllRoutesAndWaitsForRetiredSession(t *testing.T) {
+	b, ctx := testBoard(t, 1, 1)
+	expired := canceledContext()
+	old := holdCallback(t, ctx, b, "print")
+	checkError(t, old.Stop(expired), context.Canceled)
+	current := holdCallback(t, ctx, b, "print")
+	other := holdCallback(t, ctx, b, "preview")
+	queued := send(t, ctx, b, "print", "a", "thumb")
+	waiting := blockedSend(t, ctx, b, "pending")
+
+	checkError(t, b.Close(expired), context.Canceled)
+	h := func(context.Context, stream.Message) error { return nil }
+	_, err := b.Subscribe("new", h)
+	checkError(t, err, stream.ErrClosed)
+	_, err = b.Send(ctx, "print", stream.Message{Tenant: "a", ID: "new"})
+	checkError(t, err, stream.ErrClosed)
+	checkError(t, event(t, waiting, "sender released by Close"), stream.ErrStopped)
+	checkError(t, queued.Wait(ctx), stream.ErrStopped)
+	for _, held := range []heldSession{old, current, other} {
+		event(t, held.work.Done(), "cancel all callbacks before any returns")
+		stillPending(t, held.receipt.Done(), "active receipt")
+		stillPending(t, held.Done(), "active session")
+	}
+
+	independent, _ := testBoard(t, 1, 1)
+	subscribe(t, independent, "print", h)
+	checkError(t, send(t, ctx, independent, "print", "a", "cover").Wait(ctx), nil)
+	for _, held := range []heldSession{current, other} {
+		close(held.release)
+		event(t, held.Done(), "current session exit")
+		checkError(t, held.receipt.Wait(expired), stream.ErrStopped)
+	}
+	// Only a detached generation remains. A real deadline distinguishes a
+	// pending Close from one that announced success just after Session.Done.
+	deadline, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	checkError(t, b.Close(deadline), context.DeadlineExceeded)
+	stillPending(t, old.Done(), "retired session")
+
+	stops, closes, receipts := make(chan error, 2), make(chan error, 2), make(chan error, 2)
+	for range 2 {
+		go func() { closes <- b.Close(ctx) }()
+		go func() { stops <- old.Stop(ctx) }()
+		go func() { receipts <- old.receipt.Wait(ctx) }()
+	}
+	close(old.release)
+	for range 2 {
+		checkError(t, event(t, closes, "concurrent Close"), nil)
+		checkError(t, event(t, stops, "concurrent Stop"), nil)
+		checkError(t, event(t, receipts, "concurrent Wait"), stream.ErrStopped)
+	}
+	checkError(t, b.Close(expired), nil)
+	checkError(t, old.Stop(expired), nil)
+	checkError(t, old.receipt.Wait(expired), stream.ErrStopped)
+	checkStats(t, current.Session, stream.Snapshot{Accepted: 2, Started: 1, Canceled: 2})
+}
+
+func TestTenantOrderAndAdmissionLifetime(t *testing.T) {
+	b, ctx := testBoard(t, 2, 2)
+	expired := canceledContext()
+	started := make(chan stream.Message, 6)
+	release := make(chan struct{})
+	s := subscribe(t, b, "print", func(work context.Context, m stream.Message) error {
+		started <- m
+		if m.ID == "cover" {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return work.Err()
+	})
+	expectNext := func(tenant, id string) {
+		t.Helper()
+		got := event(t, started, "start "+id)
+		if got.Tenant != tenant || got.ID != id {
+			t.Fatalf("got %+v, want tenant %s id %s", got, tenant, id)
+		}
+	}
+	first := send(t, ctx, b, "print", "a", "cover")
+	expectNext("a", "cover")
+	checkError(t, first.Wait(expired), context.Canceled)
+	offer, cancel := context.WithCancel(ctx)
+	defer cancel()
+	second := send(t, offer, b, "print", "a", "thumb")
+	cancel()
+	// An idle worker can skip the blocked tenant, freeing a backlog slot.
+	other := send(t, ctx, b, "print", "b", "layer")
+	expectNext("b", "layer")
+	checkError(t, other.Wait(ctx), nil)
+	third := send(t, ctx, b, "print", "a", "frame")
+	checkStats(t, s, stream.Snapshot{Accepted: 4, Started: 2, Active: 1, Queued: 2, Succeeded: 1})
+	stillPending(t, second.Done(), "accepted work after caller cancellation")
+	withdraw, stop := context.WithCancel(ctx)
+	pending := blockedSend(t, withdraw, b, "withdrawn")
+	stop()
+	checkError(t, event(t, pending, "cancel full-queue send"), context.Canceled)
+
+	close(release)
+	expectNext("a", "thumb")
+	expectNext("a", "frame")
+	for _, r := range []*stream.Receipt{first, second, third} {
+		checkError(t, r.Wait(ctx), nil)
+		checkError(t, r.Wait(expired), nil)
+	}
+	checkError(t, s.Stop(ctx), nil)
+	checkStats(t, s, stream.Snapshot{Accepted: 4, Started: 4, Succeeded: 4})
+}
+
+func TestShutdownReleasesWorkersAndWaiters(t *testing.T) {
+	// Check for cumulative growth across many calls. Allow unrelated runtime
+	// activity and give goroutines that just signaled completion time to exit.
+	checkGrowth := func(before int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for {
+			n := runtime.NumGoroutine()
+			if n <= before+8 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("goroutine count grew from %d to %d", before, n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	initial := runtime.NumGoroutine()
+	b, ctx := testBoard(t, 3, 1)
+	for range 12 {
+		idle := subscribe(t, b, "print", func(context.Context, stream.Message) error { return nil })
+		checkError(t, idle.Stop(ctx), nil)
+		event(t, idle.Done(), "idle worker exit")
+		checkStats(t, idle, stream.Snapshot{})
+	}
+	held := holdCallback(t, ctx, b, "print")
+	expired := canceledContext()
+	checkError(t, b.Close(expired), context.Canceled)
+	event(t, held.work.Done(), "callback canceled by Close")
+	beforeWaits := runtime.NumGoroutine()
+	for range 32 {
+		checkError(t, held.receipt.Wait(expired), context.Canceled)
+		checkError(t, held.Stop(expired), context.Canceled)
+		checkError(t, b.Close(expired), context.Canceled)
+	}
+	checkGrowth(beforeWaits)
+	close(held.release)
+	checkError(t, b.Close(ctx), nil)
+	checkError(t, held.receipt.Wait(expired), stream.ErrStopped)
+	checkGrowth(initial)
+}

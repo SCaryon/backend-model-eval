@@ -1,0 +1,148 @@
+package folio_test
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"atelier/folio"
+)
+
+func TestSparseBookmarkPages(t *testing.T) {
+	const album = "wide"
+	db := folio.New()
+	var rows, hidden, restored []folio.Item
+	var cards []folio.Card
+	for i := 0; i < 100; i++ {
+		id := fmt.Sprintf("%02d", i)
+		row := folio.Item{ID: id, Scope: folio.Everyone}
+		rows = append(rows, row)
+		if (i > 0 && i < 30) || i >= 85 {
+			restored = append(restored, row)
+			hidden = append(hidden, folio.Item{ID: id, Scope: folio.Removed})
+		} else {
+			cards = append(cards, folio.Card{ID: id})
+		}
+	}
+	publish(t, db, album, folio.Batch{Items: rows})
+	q := folio.Request{Album: album, Limit: 1}
+	q.After = checkRead(t, db, db.Open().Browse, q, 1, 100, true, cards[0]).Next
+	for rev := 2; rev <= 253; rev++ {
+		publish(t, db, album, folio.Batch{})
+	}
+	publish(t, db, album, folio.Batch{Items: hidden})
+	publish(t, db, album, folio.Batch{Items: restored})
+	r := db.Open()
+	q.Limit = 50
+	page := checkRead(t, db, r.Browse, q, 1, 56, true, cards[1:51]...)
+	q.Limit = -1
+	checkRead(t, db, db.Open().Export, q, 1, 56, false, cards[1:]...)
+	q.After, q.Limit = page.Next, 5
+	checkRead(t, db, r.Browse, q, 1, 56, false, cards[51:]...)
+
+	// Removing only the anchor changes the cached total, not the next raw offset.
+	publish(t, db, album, folio.Batch{Items: []folio.Item{{ID: cards[50].ID, Scope: folio.Removed}}})
+	checkRead(t, db, r.Browse, q, 1, 55, false, cards[51:]...)
+	checkRead(t, db, db.Open().Export, q, 1, 55, false, cards[51:]...)
+}
+
+func TestBookmarkIdentityAndOwnerAccess(t *testing.T) {
+	db := folio.New()
+	r := db.Open()
+	const album, member = "A|B", "C"
+	seed := folio.Batch{Items: []folio.Item{
+		{ID: "é", Scope: folio.Everyone}, {ID: "e\u0301", Scope: folio.Everyone},
+		{ID: "a", Scope: folio.Circle}, {ID: "A", Scope: folio.Owner},
+	}, Memberships: []folio.Membership{{User: member, Joined: true}, {User: album, Joined: true}}}
+	publish(t, db, album, seed)
+	publish(t, db, "A", seed)
+	q := folio.Request{Album: album, Viewer: member, Limit: 1}
+	owner := folio.Card{ID: "A"}
+	circle := folio.Card{ID: "a"}
+	x, y := folio.Card{ID: "e\u0301"}, folio.Card{ID: "é"}
+	next := checkRead(t, db, r.Browse, q, 1, 3, true, circle).Next
+	for _, link := range []string{next, oldLink(t, db, album, member, 1, 2)} {
+		q.After = link
+		checkRead(t, db, r.Browse, q, 1, 3, true, x)
+		for _, other := range []folio.Request{
+			{Album: album, Viewer: "c", Limit: 1, After: link},
+			{Album: "A", Viewer: member, Limit: 1, After: link},
+		} {
+			if _, err := r.Browse(other); !errors.Is(err, folio.ErrLink) {
+				t.Fatalf("Browse accepted mismatched bookmark %+v: %v", other, err)
+			}
+			if _, err := r.Export(other); !errors.Is(err, folio.ErrLink) {
+				t.Fatalf("Export accepted mismatched bookmark %+v: %v", other, err)
+			}
+		}
+	}
+	// These two album/viewer pairs have the same delimiter-joined spelling.
+	checkRead(t, db, r.Browse, folio.Request{Album: "A", Viewer: "B|C", Limit: 1}, 1, 2, true, x)
+	publish(t, db, album, folio.Batch{Scope: folio.Owner,
+		Memberships: []folio.Membership{{User: album, Joined: false}},
+		Items:       []folio.Item{{ID: y.ID, Scope: folio.Removed}}})
+	publish(t, db, album, folio.Batch{Scope: folio.Circle, Items: seed.Items})
+	q.After, q.Limit = oldLink(t, db, album, member, 1, 0), 3
+	checkRead(t, db, r.Browse, q, 1, 0, false)
+	q.Viewer, q.After = album, oldLink(t, db, album, album, 1, 0)
+	checkRead(t, db, r.Browse, q, 1, 3, false, owner, circle, x)
+	checkRead(t, db, r.Export, q, 1, 3, false, owner, circle, x)
+	q.After = ""
+	checkRead(t, db, r.Browse, q, 3, 4, true, owner, circle, x)
+}
+
+func TestConcurrentBookmarkAndEdit(t *testing.T) {
+	const album = "shared"
+	db := folio.New()
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "a", Scope: folio.Everyone}, {ID: "b", Scope: folio.Everyone},
+		{ID: "c", Scope: folio.Everyone},
+	}})
+	r := db.Open()
+	q := folio.Request{Album: album, Limit: 2, After: oldLink(t, db, album, "", 1, 1)}
+	old := []folio.Card{{ID: "b"}, {ID: "c"}}
+	checkRead(t, db, r.Browse, q, 1, 3, false, old...)
+	const workers = 8
+	start := make(chan struct{})
+	done := make(chan error, workers)
+	before := db.ArchiveReads()
+	for i := range workers {
+		go func() {
+			<-start
+			read := r.Browse
+			if i%2 == 0 {
+				read = r.Export
+			}
+			got, err := read(q)
+			prior := got.Count == 3 && slices.Equal(got.Items, old)
+			after := got.Count == 1 && slices.Equal(got.Items, old[1:])
+			if err != nil || got.Revision != 1 || got.Next != "" || !(prior || after) {
+				done <- fmt.Errorf("reader %d returned an inconsistent page %+v, %v", i, got, err)
+				return
+			}
+			done <- nil
+		}()
+	}
+	close(start)
+	publish(t, db, album, folio.Batch{Items: []folio.Item{
+		{ID: "a", Scope: folio.Removed}, {ID: "b", Scope: folio.Removed},
+		{ID: "c", Title: "changed", Rank: 9, Scope: folio.Everyone},
+	}})
+	timeout := time.After(5 * time.Second)
+	for range workers {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-timeout:
+			t.Fatal("concurrent reads did not finish")
+		}
+	}
+	if n := db.ArchiveReads() - before; n > 3*workers {
+		t.Fatalf("%d concurrent reads fetched %d historical editions", workers, n)
+	}
+	checkRead(t, db, r.Browse, q, 1, 1, false, old[1])
+}

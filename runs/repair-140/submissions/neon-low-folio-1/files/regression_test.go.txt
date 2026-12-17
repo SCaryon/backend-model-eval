@@ -1,0 +1,304 @@
+package folio_test
+
+import (
+	"atelier/folio"
+	"sync"
+	"testing"
+)
+
+func TestIncident4821_StaleCacheAndRepublishedItem(t *testing.T) {
+	db := folio.New()
+	v1, err := db.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p1", Title: "灯塔", Rank: 40, Scope: folio.Everyone},
+			{ID: "p2", Title: "花园", Rank: 30, Scope: folio.Everyone},
+			{ID: "p3", Title: "石阶", Rank: 20, Scope: folio.Everyone},
+			{ID: "p4", Title: "码头", Rank: 10, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || v1 != 1 {
+		t.Fatalf("rev 1: got (%d, %v)", v1, err)
+	}
+
+	web1 := db.Open()
+	web2 := db.Open()
+
+	page1, err := web1.Browse(folio.Request{Album: "amber", Limit: 2})
+	if err != nil {
+		t.Fatalf("page1 browse: %v", err)
+	}
+	if page1.Revision != 1 || page1.Count != 4 || len(page1.Items) != 2 || page1.Next == "" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+	k := page1.Next
+
+	// Warm web1 cache on bookmark K at rev 1.
+	page2v1, err := web1.Browse(folio.Request{Album: "amber", After: k, Limit: 2})
+	if err != nil {
+		t.Fatalf("page2 rev1 browse: %v", err)
+	}
+	if page2v1.Count != 4 || len(page2v1.Items) != 2 || page2v1.Items[0].ID != "p3" || page2v1.Items[1].ID != "p4" {
+		t.Fatalf("unexpected page2 rev1: %+v", page2v1)
+	}
+
+	// Rev 2: withdraw p3 (石阶), rename p4 (码头).
+	v2, err := db.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p3", Title: "石阶", Rank: 20, Scope: folio.Removed},
+			{ID: "p4", Title: "新码头", Rank: 10, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || v2 != 2 {
+		t.Fatalf("rev 2: got (%d, %v)", v2, err)
+	}
+
+	// Both warm web1 and cold web2 must reflect rev 2 on bookmark K.
+	for name, r := range map[string]*folio.Reader{"web1": web1, "web2": web2} {
+		res, err := r.Browse(folio.Request{Album: "amber", After: k, Limit: 2})
+		if err != nil {
+			t.Fatalf("%s rev2 browse: %v", name, err)
+		}
+		if res.Revision != 1 || res.Count != 3 || len(res.Items) != 1 || res.Items[0].ID != "p4" || res.Items[0].Title != "码头" || res.Next != "" {
+			t.Fatalf("%s rev2 unexpected result: %+v", name, res)
+		}
+	}
+
+	// Rev 3: republish p3 as Everyone with a new title.
+	v3, err := db.Apply("amber", folio.Batch{
+		Items: []folio.Item{
+			{ID: "p3", Title: "雨天石阶", Rank: 20, Scope: folio.Everyone},
+		},
+	})
+	if err != nil || v3 != 3 {
+		t.Fatalf("rev 3: got (%d, %v)", v3, err)
+	}
+
+	// Old bookmark K must NOT resurrect p3 in Browse or Export on either reader.
+	for name, r := range map[string]*folio.Reader{"web1": web1, "web2": web2} {
+		bRes, err := r.Browse(folio.Request{Album: "amber", After: k, Limit: 2})
+		if err != nil {
+			t.Fatalf("%s rev3 browse: %v", name, err)
+		}
+		if bRes.Revision != 1 || bRes.Count != 3 || len(bRes.Items) != 1 || bRes.Items[0].ID != "p4" || bRes.Items[0].Title != "码头" || bRes.Next != "" {
+			t.Fatalf("%s rev3 browse unexpected: %+v", name, bRes)
+		}
+
+		eRes, err := r.Export(folio.Request{Album: "amber", After: k})
+		if err != nil {
+			t.Fatalf("%s rev3 export: %v", name, err)
+		}
+		if eRes.Revision != 1 || eRes.Count != 3 || len(eRes.Items) != 1 || eRes.Items[0].ID != "p4" || eRes.Items[0].Title != "码头" || eRes.Next != "" {
+			t.Fatalf("%s rev3 export unexpected: %+v", name, eRes)
+		}
+	}
+
+	// Fresh first page at rev 3 sees the republished item with its new title.
+	fresh, err := web1.Browse(folio.Request{Album: "amber", Limit: 10})
+	if err != nil {
+		t.Fatalf("fresh browse: %v", err)
+	}
+	if fresh.Revision != 3 || fresh.Count != 4 || len(fresh.Items) != 4 || fresh.Items[2].Title != "雨天石阶" || fresh.Items[3].Title != "新码头" {
+		t.Fatalf("unexpected fresh browse: %+v", fresh)
+	}
+}
+
+func TestContinuousVisibility_AlbumScopeAndMembership(t *testing.T) {
+	db := folio.New()
+	_, err := db.Apply("owner", folio.Batch{
+		Scope: folio.Everyone,
+		Items: []folio.Item{
+			{ID: "pub", Title: "Public", Rank: 30, Scope: folio.Everyone},
+			{ID: "cir", Title: "CircleOnly", Rank: 20, Scope: folio.Circle},
+			{ID: "switch", Title: "SwitchToPub", Rank: 10, Scope: folio.Circle},
+		},
+		Memberships: []folio.Membership{{User: "alice", Joined: true}},
+	})
+	if err != nil {
+		t.Fatalf("rev 1: %v", err)
+	}
+
+	aliceLegacy, err := db.Legacy("owner", "alice", 1, 0)
+	if err != nil {
+		t.Fatalf("alice legacy: %v", err)
+	}
+	ownerLegacy, err := db.Legacy("owner", "owner", 1, 0)
+	if err != nil {
+		t.Fatalf("owner legacy: %v", err)
+	}
+
+	// Rev 2: alice leaves circle; in the same batch, "switch" widens to Everyone.
+	// "cir" loses visibility for alice, while "pub" and "switch" stay visible.
+	_, err = db.Apply("owner", folio.Batch{
+		Memberships: []folio.Membership{{User: "alice", Joined: false}},
+		Items: []folio.Item{
+			{ID: "switch", Title: "SwitchToPubV2", Rank: 10, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev 2: %v", err)
+	}
+
+	// Rev 3: alice rejoins circle. "cir" must NOT return to aliceLegacy.
+	_, err = db.Apply("owner", folio.Batch{
+		Memberships: []folio.Membership{{User: "alice", Joined: true}},
+	})
+	if err != nil {
+		t.Fatalf("rev 3: %v", err)
+	}
+
+	r := db.Open()
+	res, err := r.Export(folio.Request{Album: "owner", Viewer: "alice", After: aliceLegacy})
+	if err != nil {
+		t.Fatalf("alice export: %v", err)
+	}
+	if res.Count != 2 || len(res.Items) != 2 || res.Items[0].ID != "pub" || res.Items[1].ID != "switch" {
+		t.Fatalf("alice export unexpected: %+v", res)
+	}
+
+	// Rev 4: album temporarily Removed (hides even from owner), then Rev 5: back to Everyone.
+	if _, err := db.Apply("owner", folio.Batch{Scope: folio.Removed}); err != nil {
+		t.Fatalf("rev 4: %v", err)
+	}
+	if _, err := db.Apply("owner", folio.Batch{Scope: folio.Everyone}); err != nil {
+		t.Fatalf("rev 5: %v", err)
+	}
+
+	// Owner's rev-1 bookmark must now be completely empty (non-nil slice).
+	ownerRes, err := r.Browse(folio.Request{Album: "owner", Viewer: "owner", After: ownerLegacy, Limit: 10})
+	if err != nil {
+		t.Fatalf("owner browse: %v", err)
+	}
+	if ownerRes.Count != 0 || ownerRes.Items == nil || len(ownerRes.Items) != 0 || ownerRes.Next != "" {
+		t.Fatalf("owner browse expected empty: %+v", ownerRes)
+	}
+}
+
+func TestArchiveReadsBudgetAcrossManyRevisions(t *testing.T) {
+	db := folio.New()
+	_, err := db.Apply("studio", folio.Batch{
+		Items: []folio.Item{
+			{ID: "a", Title: "A", Rank: 3, Scope: folio.Everyone},
+			{ID: "b", Title: "B", Rank: 2, Scope: folio.Everyone},
+			{ID: "c", Title: "C", Rank: 1, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev 1: %v", err)
+	}
+
+	r := db.Open()
+	first, err := r.Browse(folio.Request{Album: "studio", Limit: 1})
+	if err != nil || first.Next == "" {
+		t.Fatalf("first browse: %+v, %v", first, err)
+	}
+	legacyLink, err := db.Legacy("studio", "", 1, 1)
+	if err != nil {
+		t.Fatalf("legacy: %v", err)
+	}
+
+	// Apply 25 revisions (spanning multiple metadata blocks), temporarily hiding "b" at rev 12.
+	for i := 2; i <= 26; i++ {
+		scope := folio.Everyone
+		if i == 12 {
+			scope = folio.Owner
+		}
+		_, err := db.Apply("studio", folio.Batch{
+			Items: []folio.Item{
+				{ID: "b", Title: "B", Rank: 2, Scope: scope},
+			},
+		})
+		if err != nil {
+			t.Fatalf("rev %d: %v", i, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		after  string
+		export bool
+	}{
+		{"anchor-browse", first.Next, false},
+		{"anchor-export", first.Next, true},
+		{"legacy-browse", legacyLink, false},
+		{"legacy-export", legacyLink, true},
+	} {
+		before := db.ArchiveReads()
+		var res folio.Result
+		if tc.export {
+			res, err = db.Open().Export(folio.Request{Album: "studio", After: tc.after})
+		} else {
+			res, err = db.Open().Browse(folio.Request{Album: "studio", After: tc.after, Limit: 5})
+		}
+		delta := db.ArchiveReads() - before
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if delta > 3 {
+			t.Fatalf("%s: ArchiveReads delta = %d, want <= 3", tc.name, delta)
+		}
+		if res.Count != 2 || len(res.Items) != 1 || res.Items[0].ID != "c" {
+			t.Fatalf("%s: unexpected result %+v", tc.name, res)
+		}
+	}
+}
+
+func TestConcurrentBrowseExportAndApply(t *testing.T) {
+	db := folio.New()
+	_, err := db.Apply("live", folio.Batch{
+		Items: []folio.Item{
+			{ID: "x1", Title: "One", Rank: 2, Scope: folio.Everyone},
+			{ID: "x2", Title: "Two", Rank: 1, Scope: folio.Everyone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	bookmark, err := db.Legacy("live", "", 1, 0)
+	if err != nil {
+		t.Fatalf("legacy: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			sc := folio.Everyone
+			if i == 7 {
+				sc = folio.Removed
+			}
+			_, _ = db.Apply("live", folio.Batch{
+				Items: []folio.Item{{ID: "x2", Title: "Two", Rank: 1, Scope: sc}},
+			})
+		}
+	}()
+
+	reader := db.Open()
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				res, err := reader.Browse(folio.Request{Album: "live", After: bookmark, Limit: 2})
+				if err != nil {
+					t.Errorf("browse: %v", err)
+					return
+				}
+				if res.Revision != 1 || res.Count < 1 || res.Count > 2 || len(res.Items) != res.Count {
+					t.Errorf("inconsistent browse: %+v", res)
+					return
+				}
+				exp, err := reader.Export(folio.Request{Album: "live", After: bookmark})
+				if err != nil {
+					t.Errorf("export: %v", err)
+					return
+				}
+				if exp.Revision != 1 || exp.Count < 1 || exp.Count > 2 || len(exp.Items) != exp.Count {
+					t.Errorf("inconsistent export: %+v", exp)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
