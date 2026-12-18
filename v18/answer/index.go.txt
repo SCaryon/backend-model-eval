@@ -1,0 +1,120 @@
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"atelier/desk/internal/contract"
+	"slices"
+	"sync"
+)
+
+type entry struct {
+	span Range
+	rows []*catalog.Record
+}
+type Index struct {
+	mu     sync.Mutex
+	recent []entry
+}
+
+// Pins retain immutable journal rows. The header and selected labels are
+// copied when returning a page. Never cache a candidate's request buffer.
+func (idx *Index) rows(b *book.Book, span Range) []*catalog.Record {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, e := range idx.recent {
+		if e.span == span {
+			return e.rows
+		}
+	}
+	first := make(map[string]bool)
+	last := make(map[string]*catalog.Record)
+	for _, f := range b.Frames(span.End) {
+		for i := range f.Items {
+			x := &f.Items[i]
+			k := x.Card.Key
+			visible := !x.Deleted && span.View.Contains(x.Card)
+			if f.Rev <= span.Base {
+				if visible {
+					first[k] = true
+				} else {
+					delete(first, k)
+				}
+				continue
+			}
+			prev := last[k]
+			if visible {
+				last[k] = x
+			} else if !first[k] {
+				delete(last, k)
+			} else if prev == nil || (!prev.Deleted && span.View.Contains(prev.Card)) {
+				last[k] = x
+			}
+		}
+	}
+	rows := make([]*catalog.Record, 0, len(last))
+	for _, x := range last {
+		rows = append(rows, x)
+	}
+	slices.SortFunc(rows, func(a, b *catalog.Record) int {
+		if a.At.Less(b.At) {
+			return -1
+		}
+		if b.At.Less(a.At) {
+			return 1
+		}
+		return 0
+	})
+	if len(idx.recent) == 40 {
+		idx.recent = idx.recent[1:]
+	}
+	idx.recent = append(idx.recent, entry{span, rows})
+	return rows
+}
+func (idx *Index) Pull(b *book.Book, q contract.Query) (contract.Page, error) {
+	if b.Status().Floor != 0 {
+		return Build(b, q)
+	}
+	p, err := resolve(q, b.Head())
+	if err != nil {
+		return contract.Page{}, err
+	}
+	if p.span.End > b.Head() || p.span.Base > p.span.End {
+		return contract.Page{}, contract.ErrGap
+	}
+	rows := idx.rows(b, p.span)
+	start := 0
+	if p.legacy {
+		start = p.offset
+		if start >= len(rows) {
+			return contract.Page{}, contract.ErrCursor
+		}
+	} else if p.after != (contract.Mark{}) {
+		j, found := slices.BinarySearchFunc(rows, p.after, func(a *catalog.Record, b contract.Mark) int {
+			if a.At.Less(b) {
+				return -1
+			}
+			if b.Less(a.At) {
+				return 1
+			}
+			return 0
+		})
+		if !found || j+1 >= len(rows) {
+			return contract.Page{}, contract.ErrCursor
+		}
+		start = j + 1
+	}
+	end := min(len(rows), start+q.Limit)
+	out := contract.Page{View: q.View, Base: q.Base, End: p.span.End, Start: q.Cursor, Remaining: len(rows) - end, Rows: make([]contract.Change, 0, end-start)}
+	for _, x := range rows[start:end] {
+		if x.Deleted || !p.span.View.Contains(x.Card) {
+			out.Rows = append(out.Rows, contract.Change{At: x.At, Erase: true, Card: x.Card.Tombstone()})
+		} else {
+			out.Rows = append(out.Rows, x.Change())
+		}
+	}
+	if out.Remaining > 0 {
+		out.Next = encode(p.span, rows[end-1].At)
+	}
+	return out, nil
+}
