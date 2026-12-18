@@ -1,0 +1,178 @@
+package desk_test
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"strings"
+	"testing"
+	"testing/iotest"
+
+	"atelier/desk"
+)
+
+func tapeBody(raw string) string {
+	return fmt.Sprintf("%d:%08x:%s", len(raw), crc32.ChecksumIEEE([]byte(raw)), raw)
+}
+
+func TestHandoffRecovery(t *testing.T) {
+	legacy := " \n" + `["r","册","x","2","9223372036854775807","1073741824"]` + "\t"
+	modern := `{"After":{"Pos":64,"Rev":3},"End":4,"Base":2,"View":{"Room":"r","Label":"x","Album":"册"}}`
+	maxRaw := modern + strings.Repeat(" ", 4096-len(modern))
+	cases := []struct {
+		body, end, problem, raw, prefix string
+		until                           uint64
+	}{
+		{"", "", "cut", "", "", 0},
+		{strings.Repeat("a", 4129), "", "size", "", "", 0},
+		{strings.Repeat("a", 4128), "\x1f", "header", "", "", 0},
+		{strings.Repeat("9", 100) + ":0000000A:", "\x1f", "header", "", "", 0},
+		{strings.Repeat("9", 100) + ":00000000:", "\x1f", "size", "", "", 0},
+		{"01:00000000:x", "\x1f", "header", "", "", 0},
+		{"9:00000000:x", "\x1f", "length", "", "", 0},
+		{"1:00000000:x", "\x1f", "checksum", "", "", 0},
+		{"0:00000000:", "\x1f", "payload", "", "", 0},
+		{tapeBody(legacy), "\x1f", "", legacy, "p1.", 1<<63 - 1},
+		{tapeBody(maxRaw), "\x1f", "", maxRaw, "p2.", 4},
+		{tapeBody(maxRaw + " "), "\x1f", "size", "", "", 0},
+		{"bad", "", "cut", "", "", 0},
+	}
+	var tape strings.Builder
+	tape.WriteString("杂\x1f")
+	var want []desk.Handoff
+	for _, c := range cases {
+		h := desk.Handoff{At: int64(tape.Len()), Problem: c.problem}
+		if c.prefix != "" {
+			h.Query = desk.Query{View: desk.View{Room: "r", Album: "册", Label: "x"}, Base: 2, Until: c.until, Limit: 50, Cursor: c.prefix + base64.RawURLEncoding.EncodeToString([]byte(c.raw))}
+		}
+		want = append(want, h)
+		tape.WriteString("\x1e" + c.body + c.end)
+	}
+	for _, r := range []io.Reader{strings.NewReader(tape.String()), iotest.OneByteReader(strings.NewReader(tape.String())), iotest.DataErrReader(strings.NewReader(tape.String()))} {
+		i := 0
+		err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+			if i >= len(want) || h != want[i] {
+				t.Fatalf("record %d: got offset %d, problem %q, query %+v", i, h.At, h.Problem, h.Query)
+			}
+			i++
+			return nil
+		})
+		if err != nil || i != len(want) {
+			t.Fatalf("records %d/%d, err %v", i, len(want), err)
+		}
+	}
+}
+
+func TestHandoffPayloadRules(t *testing.T) {
+	p := `{"View":{"Room":"r"},"Base":0,"End":2,"After":{"Rev":1,"Pos":1}}`
+	a := `["r","","","0","2","1"]`
+	invalid := []string{p + " {}", "null", a + "x"}
+	for _, v := range [][2]string{
+		{`"Base":0,`, ""}, {`"Base":0`, `"Base":0,"B\u0061se":0`}, {"Base", "base"}, {"Room", "room"}, {"Room", "Album"},
+		{`"r"`, `" r"`}, {`"r"`, "\"\xff\""},
+		{`"Room":"r"`, `"Room":"r","Room":"r"`}, {`"Room":"r"`, `"Room":"r","Album":null`},
+		{`"End":2`, `"End":9223372036854775808`}, {`"End":2`, `"End":2.0`},
+		{`"Base":0`, `"Base":2`}, {`"Rev":1`, `"Rev":0`}, {`"Rev":1`, `"Rev":3`},
+		{`"Pos":1`, `"Pos":65`}, {`"Pos":1`, `"Pos":0`}, {`"Pos":1`, `"Pos":1,"Other":1`},
+	} {
+		invalid = append(invalid, strings.Replace(p, v[0], v[1], 1))
+	}
+	for _, v := range [][2]string{{`"0"`, `"00"`}, {`"0"`, `0`}, {`"0"`, `"2"`}, {`"2"`, `"9223372036854775808"`}, {`"1"`, `"0"`}, {`"1"`, `"1073741825"`}, {`""`, `null`}, {`"1"]`, `"1",""]`}} {
+		invalid = append(invalid, strings.Replace(a, v[0], v[1], 1))
+	}
+	for _, raw := range invalid {
+		calls := 0
+		err := desk.ReadHandoff(strings.NewReader("\x1e"+tapeBody(raw)+"\x1f"), func(h desk.Handoff) error {
+			calls++
+			if h != (desk.Handoff{Problem: "payload"}) {
+				t.Errorf("payload %q: got %+v", raw, h)
+			}
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("payload %q: calls %d err %v", raw, calls, err)
+		}
+	}
+}
+
+type tapeReadFunc func([]byte) (int, error)
+
+func (f tapeReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestHandoffErrorOrdering(t *testing.T) {
+	readErr := errors.New("read")
+	stop := errors.New("stop")
+	for _, stopAt := range []int{0, 1, 2, 3} {
+		calls := 0
+		first, second := "\x1e!\x1f", "\x1e\x1e"
+		r := tapeReadFunc(func(buf []byte) (int, error) {
+			if stopAt != 0 && calls == stopAt {
+				t.Fatal("read after callback error")
+			}
+			if first != "" {
+				n := copy(buf, first)
+				first = first[n:]
+				return n, nil
+			}
+			if second == "\x1e\x1e" && calls != 1 {
+				t.Fatal("next read before delivery")
+			}
+			if second == "" {
+				t.Fatal("read after input error")
+			}
+			n := copy(buf, second)
+			second = second[n:]
+			if second == "" {
+				return n, readErr
+			}
+			return n, nil
+		})
+		expected := []desk.Handoff{{At: 0, Problem: "header"}, {At: 3, Problem: "cut"}, {At: 4, Problem: "cut"}}
+		err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+			if calls >= len(expected) || h != expected[calls] {
+				t.Fatalf("callback %d: %+v", calls, h)
+			}
+			calls++
+			if calls == stopAt {
+				return stop
+			}
+			return nil
+		})
+		want, n := readErr, 3
+		if stopAt != 0 {
+			want, n = stop, stopAt
+		}
+		if err != want || calls != n {
+			t.Fatalf("stop %d: calls %d err %v", stopAt, calls, err)
+		}
+	}
+}
+
+func TestHandoffResumesPull(t *testing.T) {
+	d := desk.New()
+	for i, key := range []string{"first", "second", "later"} {
+		_, err := d.Post(desk.Batch{Room: "r", Device: "d", Ticket: key, Edits: []desk.Edit{{Card: desk.Card{Key: key, Gen: uint64(i + 1), Album: "a"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{` ["r","","","0","2","1"] `, `{"End":2,"View":{"R\u006fom":"r"},"After":{"Rev":1,"Pos":1},"Base":0}`} {
+		calls := 0
+		err := desk.ReadHandoff(strings.NewReader("\x1e"+tapeBody(raw)+"\x1f"), func(h desk.Handoff) error {
+			calls++
+			if h.Problem != "" {
+				t.Fatal(h.Problem)
+			}
+			page, err := d.Pull(h.Query)
+			if err != nil || page.End != 2 || len(page.Rows) != 1 || page.Rows[0].Card.Key != "second" || page.Remaining != 0 {
+				t.Fatalf("resume got %+v, err %v", page, err)
+			}
+			return nil
+		})
+		if calls != 1 || err != nil {
+			t.Fatalf("calls %d, err %v", calls, err)
+		}
+	}
+}

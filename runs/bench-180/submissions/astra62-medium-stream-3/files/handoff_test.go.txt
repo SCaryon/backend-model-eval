@@ -1,0 +1,117 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+func tapeBody(s string) string {
+	return fmt.Sprintf("%d:%08x:%s", len(s), crc32.ChecksumIEEE([]byte(s)), s)
+}
+
+func TestTapeRecovery(t *testing.T) {
+	legacy := " \n" + `["展","","","0","9223372036854775807","1073741824"]` + "\t"
+	modern := `{"After":{"Pos":64,"Rev":2},"End":3,"View":{"Label":"L","Ro\u006fm":"展","Album":"A"},"Base":1}`
+	tape := "杂\x1f"
+	var want []desk.Handoff
+	add := func(body, end, problem string, q desk.Query) {
+		want = append(want, desk.Handoff{At: int64(len(tape)), Problem: problem, Query: q})
+		tape += "\x1e" + body + end
+	}
+	zero := desk.Query{}
+	add("", "", "cut", zero)
+	add(strings.Repeat("a", 4129), "", "size", zero)
+	add(strings.Repeat("1", 4128), "", "cut", zero)
+	for _, s := range []string{"", "00:00000000:", "-1:00000000:", "1:0000000F:", "5000:0000000x:", strings.Repeat("9", 100) + "x:00000000:"} {
+		add(s, "\x1f", "header", zero)
+	}
+	add(strings.Repeat("9", 100)+":00000000:", "\x1f", "size", zero)
+	add("0:00000000:x", "\x1f", "length", zero)
+	add("1:00000000:x", "\x1f", "checksum", zero)
+	for _, v := range []struct {
+		s, prefix string
+		q         desk.Query
+	}{
+		{legacy, "p1.", desk.Query{View: desk.View{Room: "展"}, Until: 1<<63 - 1, Limit: 50}},
+		{modern + strings.Repeat(" ", 4096-len(modern)), "p2.", desk.Query{View: desk.View{Room: "展", Album: "A", Label: "L"}, Base: 1, Until: 3, Limit: 50}},
+	} {
+		v.q.Cursor = v.prefix + base64.RawURLEncoding.EncodeToString([]byte(v.s))
+		add(tapeBody(v.s), "\x1f", "", v.q)
+	}
+	add(tapeBody(strings.Repeat(" ", 4097)), "\x1f", "size", zero)
+	add("", "", "cut", zero)
+	for _, r := range []io.Reader{strings.NewReader(tape), iotest.OneByteReader(strings.NewReader(tape)), iotest.DataErrReader(strings.NewReader(tape))} {
+		var got []desk.Handoff
+		err := desk.ReadHandoff(r, func(h desk.Handoff) error { got = append(got, h); return nil })
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("err=%v records=%d want %d", err, len(got), len(want))
+		}
+	}
+}
+
+func TestTapeInvalidPayload(t *testing.T) {
+	old := `["r","","","0","2","1"]`
+	current := `{"View":{"Room":"r"},"Base":0,"End":2,"After":{"Rev":1,"Pos":1}}`
+	for _, s := range []string{old + " null", old + "\v", strings.Replace(old, "r", "\xff", 1), strings.Replace(old, "r", " r", 1), strings.Replace(old, `"0"`, `"00"`, 1), strings.Replace(old, `"0"`, `"2"`, 1), strings.Replace(old, `"1"`, `"0"`, 1), strings.Replace(old, `"1"`, `"1073741825"`, 1), strings.Replace(old, `"2"`, `"9223372036854775808"`, 1), strings.Replace(old, `""`, "null", 1), strings.Replace(old, `"1"`, "1", 1), old[:len(old)-1] + `,""]`,
+		strings.Replace(current, `"Base":0,`, "", 1), strings.Replace(current, "Base", "base", 1), strings.Replace(current, `"Base":0`, `"Base":0,"B\u0061se":0`, 1), strings.Replace(current, `"Room":"r"`, `"Room":"r","Room":"r"`, 1), strings.Replace(current, `"Room":"r"`, `"Room":"r","Album":null`, 1), strings.Replace(current, `"Rev":1`, `"Rev":1,"extra":0`, 1), strings.Replace(current, "End\":2", "End\":9223372036854775808", 1), strings.Replace(current, "Rev\":1", "Rev\":0", 1), strings.Replace(current, "Rev\":1", "Rev\":3", 1), strings.Replace(current, "Pos\":1", "Pos\":65", 1), strings.Replace(current, "Pos\":1", "Pos\":1.0", 1)} {
+		var got []desk.Handoff
+		err := desk.ReadHandoff(strings.NewReader("\x1e"+tapeBody(s)+"\x1f"), func(h desk.Handoff) error { got = append(got, h); return nil })
+		if err != nil || !reflect.DeepEqual(got, []desk.Handoff{{Problem: "payload"}}) {
+			t.Errorf("%q: %v %v", s, got, err)
+		}
+	}
+}
+
+type tapeReadFunc func([]byte) (int, error)
+
+func (f tapeReadFunc) Read(b []byte) (int, error) { return f(b) }
+
+func TestTapeReadOrder(t *testing.T) {
+	readErr := errors.New("read")
+	stop := errors.New("callback")
+	for _, stopAt := range []int{0, 1, 2, 3} {
+		calls, reads := 0, 0
+		chunks := []string{"\x1e!\x1f", "\x1e\x1e"}
+		r := tapeReadFunc(func(p []byte) (int, error) {
+			if reads >= len(chunks) || reads == 1 && calls != 1 {
+				t.Fatal("unexpected read", reads, calls)
+			}
+			// Readers may be asked for a single byte.
+			n := copy(p, chunks[reads])
+			chunks[reads] = chunks[reads][n:]
+			if chunks[reads] == "" {
+				reads++
+			}
+			if reads == 2 {
+				return n, readErr
+			}
+			return n, nil
+		})
+		want := []desk.Handoff{{Problem: "header"}, {At: 3, Problem: "cut"}, {At: 4, Problem: "cut"}}
+		err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+			if calls >= len(want) || h != want[calls] {
+				t.Fatalf("record %d: %+v", calls, h)
+			}
+			calls++
+			if calls == stopAt {
+				return stop
+			}
+			return nil
+		})
+		expected, count := readErr, 3
+		if stopAt != 0 {
+			expected, count = stop, stopAt
+		}
+		if err != expected || calls != count {
+			t.Fatalf("stop %d: %v, calls %d", stopAt, err, calls)
+		}
+	}
+}

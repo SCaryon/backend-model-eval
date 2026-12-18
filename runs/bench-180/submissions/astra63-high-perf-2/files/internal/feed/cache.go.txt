@@ -1,0 +1,93 @@
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"slices"
+	"sync"
+)
+
+// Indexes are local to one room. Keep a bounded FIFO of manifests and
+// one historical projection shared by selections with the same endpoint.
+const (
+	maxRanges   = 64
+	maxPointers = 512 << 10
+)
+
+type Cache struct {
+	build   sync.Mutex
+	history *catalog.Table
+	rev     uint64
+
+	mu    sync.RWMutex
+	rows  map[Range]manifest
+	queue []Range
+	size  int
+}
+
+// Reset runs under the room's exclusive lock after advancing the floor.
+func (c *Cache) Reset() {
+	c.history = nil
+	c.rows = nil
+	c.queue = nil
+	c.size = 0
+}
+
+func (c *Cache) lookup(span Range) (manifest, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	rows, ok := c.rows[span]
+	return rows, ok
+}
+
+func (c *Cache) projection(b *book.Book, span Range) (*catalog.Table, error) {
+	rev := span.Base
+	if rev == 0 {
+		rev = span.End
+	}
+	if c.history != nil && c.rev == rev {
+		return c.history, nil
+	}
+	t, err := b.Snap(rev)
+	// The head table is mutable across commits.
+	if err == nil && rev < b.Head() {
+		c.rev, c.history = rev, t
+	}
+	return t, err
+}
+
+// The caller holds the room read lock. Posting cannot change a resolved
+// range. Serialize builds to bound scratch space without blocking hits.
+func (c *Cache) get(b *book.Book, span Range) (manifest, error) {
+	if rows, ok := c.lookup(span); ok {
+		return rows, nil
+	}
+	c.build.Lock()
+	defer c.build.Unlock()
+	if rows, ok := c.lookup(span); ok {
+		return rows, nil
+	}
+	t, err := c.projection(b, span)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := collect(b, span, t)
+	if err != nil || cap(rows) > maxPointers {
+		return rows, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rows == nil {
+		c.rows = make(map[Range]manifest)
+	}
+	for len(c.queue) >= maxRanges || c.size+cap(rows) > maxPointers {
+		old := c.queue[0]
+		c.size -= cap(c.rows[old])
+		delete(c.rows, old)
+		c.queue = slices.Delete(c.queue, 0, 1)
+	}
+	c.rows[span] = rows
+	c.queue = append(c.queue, span)
+	c.size += cap(rows)
+	return rows, nil
+}

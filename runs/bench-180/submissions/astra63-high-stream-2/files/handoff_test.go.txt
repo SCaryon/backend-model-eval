@@ -1,0 +1,292 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+const (
+	tapeLegacy = `["r","","","0","1","1"]`
+	tapeModern = `{"View":{"Room":"r"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`
+)
+
+func tapeFrame(raw string) string {
+	return fmt.Sprintf("\x1e%d:%08x:%s\x1f", len(raw), crc32.ChecksumIEEE([]byte(raw)), raw)
+}
+
+func tapeQuery(prefix, raw string, v desk.View, base, end uint64) desk.Query {
+	return desk.Query{
+		View: v, Base: base, Until: end, Limit: 50,
+		Cursor: prefix + base64.RawURLEncoding.EncodeToString([]byte(raw)),
+	}
+}
+
+func checkTape(t *testing.T, r io.Reader, want ...desk.Handoff) []desk.Handoff {
+	t.Helper()
+	var got []desk.Handoff
+	err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+		got = append(got, h)
+		return nil
+	})
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("got %d records, err %v, want %d records and nil", len(got), err, len(want))
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("record %d: got %+v, want %+v", i, got[i], w)
+		}
+	}
+	return got
+}
+
+func TestHandoffPull(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "西厅", Album: "a:b", Label: "蓝"}
+	for i, keys := range [][]string{{"first"}, {"second", "third"}, {"later"}} {
+		b := desk.Batch{Room: v.Room, Device: "press", Ticket: fmt.Sprint(i)}
+		for _, k := range keys {
+			b.Edits = append(b.Edits, desk.Edit{Card: desk.Card{Key: k, Gen: 1, Album: v.Album, Labels: []string{v.Label}}})
+		}
+		if _, err := d.Post(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old := " \n" + `[ "西\u5385","a:b","蓝","1", "2","\u0031" ]` + "\r"
+	current := "\t" + `{"After":{"Pos":1,"Rev":2},"End":2, "Base":1,"Vi\u0065w":{"Label":"蓝","Room":"西厅","Album":"a:b"}}` + " "
+	first := tapeFrame(old)
+	got := checkTape(t, strings.NewReader(first+tapeFrame(current)),
+		desk.Handoff{Query: tapeQuery("p1.", old, v, 1, 2)},
+		desk.Handoff{At: int64(len(first)), Query: tapeQuery("p2.", current, v, 1, 2)})
+	for _, h := range got {
+		page, err := d.Pull(h.Query)
+		if err != nil || page.Start != h.Query.Cursor || page.End != 2 || len(page.Rows) != 1 || page.Rows[0].Card.Key != "third" {
+			t.Fatalf("resume at %d: %+v, %v", h.At, page, err)
+		}
+	}
+}
+
+func TestHandoffBoundaries(t *testing.T) {
+	checkTape(t, strings.NewReader("垃圾\x1f\x1f"))
+	prefix := "纸\xff\x1f\x1e\x1e999:00000000:[\"中"
+	middle := tapeFrame(tapeLegacy) + "\x1f\x00\x1e\x1f"
+	last := tapeFrame(tapeModern)
+	data := prefix + middle + last + "\x1e"
+	v := desk.View{Room: "r"}
+	for name, r := range map[string]io.Reader{
+		"single read":   strings.NewReader(data),
+		"bytewise":      iotest.OneByteReader(strings.NewReader(data)),
+		"data with EOF": iotest.DataErrReader(strings.NewReader(data)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkTape(t, r,
+				desk.Handoff{At: 5, Problem: "cut"},
+				desk.Handoff{At: 6, Problem: "cut"},
+				desk.Handoff{At: int64(len(prefix)), Query: tapeQuery("p1.", tapeLegacy, v, 0, 1)},
+				desk.Handoff{At: int64(len(prefix+middle) - 2), Problem: "header"},
+				desk.Handoff{At: int64(len(prefix + middle)), Query: tapeQuery("p2.", tapeModern, v, 0, 1)},
+				desk.Handoff{At: int64(len(data) - 1), Problem: "cut"})
+		})
+	}
+}
+
+func TestHandoffProblemOrder(t *testing.T) {
+	huge := strings.Repeat("9", 200)
+	for _, tc := range []struct{ name, body, problem string }{
+		{"missing length", ":00000000:", "header"},
+		{"leading zero", "01:00000000:a", "header"},
+		{"signed length", "+1:00000000:a", "header"},
+		{"spaced length", " 1:00000000:a", "header"},
+		{"short CRC", "0:0000000:", "header"},
+		{"long CRC", "0:000000000:", "header"},
+		{"uppercase CRC", "1:E8B7BE43:a", "header"},
+		{"nonhex CRC", "0:0000000g:", "header"},
+		{"missing separator", "0:00000000", "header"},
+		{"wrong separator", "1:00000000;a", "header"},
+		{"invalid huge length", huge + "x:00000000:", "header"},
+		{"huge with bad CRC", huge + ":ABCDEFGH:", "header"},
+		{"huge length", huge + ":00000000:", "size"},
+		{"declared size", "4097:00000000:", "size"},
+		{"too few", "4096:00000000:bad", "length"},
+		{"too many", "0:00000000:bad", "length"},
+		{"bad checksum", "3:00000000:bad", "checksum"},
+		{"zero length", "0:00000000:", "payload"},
+		{"body at limit", strings.Repeat("x", 4128), "header"},
+		{"body over limit", strings.Repeat("x", 4129), "size"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := "\x1e" + tc.body + "\x1f"
+			checkTape(t, strings.NewReader(bad+tapeFrame(tapeLegacy)),
+				desk.Handoff{Problem: tc.problem},
+				desk.Handoff{At: int64(len(bad)), Query: tapeQuery("p1.", tapeLegacy, desk.View{Room: "r"}, 0, 1)})
+		})
+	}
+}
+
+func TestHandoffSizeAndResync(t *testing.T) {
+	raw := tapeModern + strings.Repeat(" ", 4096-len(tapeModern))
+	checkTape(t, strings.NewReader(tapeFrame(raw)), desk.Handoff{Query: tapeQuery("p2.", raw, desk.View{Room: "r"}, 0, 1)})
+	checkTape(t, strings.NewReader(tapeFrame(raw+" ")), desk.Handoff{Problem: "size"})
+	checkTape(t, strings.NewReader("\x1e"+strings.Repeat("9", 4128)), desk.Handoff{Problem: "cut"})
+	checkTape(t, strings.NewReader("\x1e"+strings.Repeat("9", 4129)), desk.Handoff{Problem: "size"})
+	// Generate a long, unfinished record without keeping it in memory.
+	const size = 32 << 20
+	zeros := tapeReadFunc(func(p []byte) (int, error) {
+		clear(p)
+		return len(p), nil
+	})
+	long := io.MultiReader(strings.NewReader("\x1e"), io.LimitReader(zeros, size), strings.NewReader(tapeFrame(tapeLegacy)))
+	checkTape(t, long,
+		desk.Handoff{Problem: "size"},
+		desk.Handoff{At: size + 1, Query: tapeQuery("p1.", tapeLegacy, desk.View{Room: "r"}, 0, 1)})
+}
+
+func TestHandoffPayloadLimits(t *testing.T) {
+	const maxRev = 9223372036854775807
+	for _, tc := range []struct {
+		raw, prefix, room string
+		base, end         uint64
+	}{
+		{`["~~~???","","","9223372036854775806","9223372036854775807","1073741824"]`, "p1.", "~~~???", maxRev - 1, maxRev},
+		{`{"View":{"Room":"r"},"Base":9007199254740993,"End":9223372036854775807,"After":{"Rev":9007199254740994,"Pos":64}}`, "p2.", "r", 9007199254740993, maxRev},
+		{`{"View":{"Room":"\ud800","Album":""},"Base":0,"End":3,"After":{"Rev":1,"Pos":2}}`, "p2.", "\ufffd", 0, 3},
+	} {
+		checkTape(t, strings.NewReader(tapeFrame(tc.raw)), desk.Handoff{Query: tapeQuery(tc.prefix, tc.raw, desk.View{Room: tc.room}, tc.base, tc.end)})
+	}
+}
+
+func TestHandoffInvalidPayload(t *testing.T) {
+	bad := []string{
+		"null", "true", "[", tapeLegacy + " null", tapeModern + "{}", "\v" + tapeLegacy,
+		`["r","","","0","1"]`, `["r","","","0","1","1",""]`,
+		`["r",null,"","0","1","1"]`, `["r","","",0,"1","1"]`,
+		`["r","","","00","1","1"]`, `["r","","","0","02","1"]`,
+		`["r","","","0","1","01"]`, `["r","","","0","1","+1"]`,
+		`["r","","","0","1","0"]`, `["r","","","0","1","1073741825"]`,
+		`["r","","","0","9223372036854775808","1"]`,
+		`["r","","","2","2","1"]`, `["r","","","2","1","1"]`,
+		`["","","","0","1","1"]`, `["r"," a","","0","1","1"]`,
+		strings.Replace(tapeLegacy, "r", "\xff", 1),
+	}
+	for _, change := range [][2]string{
+		{`"Base":0,`, ""}, {`"Base"`, `"base"`}, {`"Base":0`, `"Base":null`},
+		{`"Base":0`, `"Base":0,"B\u0061se":0`}, {`"End":1`, `"End":1,"Extra":0`},
+		{`"Room":"r"`, `"Room":"r","Room":"r"`}, {`"Room"`, `"room"`},
+		{`"Room":"r"`, `"Room":"r","Label":null`}, {`"Room":"r"`, `"Room":"r","other":1`},
+		{`"Room":"r"`, `"Room":"r","Label":"x\nz"`}, {`"Room":"r"`, `"Room":"r","Album":2`},
+		{`"r"`, `"r "`}, {`"r"`, `"` + strings.Repeat("三", 33) + `"`}, {`"r"`, "\"\xff\""},
+		{`"Pos":1`, `"Pos":1,"P\u006fs":1`}, {`"Pos":1`, `"Pos":1,"extra":1`},
+		{`"Pos"`, `"pos"`}, {`"Pos":1`, `"Pos":65`}, {`"Pos":1`, `"Pos":0`},
+		{`"Pos":1`, `"Pos":"1"`}, {`"Pos":1`, `"Pos":1.0`},
+		{`"Rev":1`, `"Rev":0`}, {`"Rev":1`, `"Rev":2`},
+		{`"Base":0,"End":1`, `"Base":1,"End":2`},
+		{`"Base":0`, `"Base":-0`}, {`"End":1`, `"End":1e0`},
+		{`"End":1`, `"End":9223372036854775808`},
+	} {
+		bad = append(bad, strings.Replace(tapeModern, change[0], change[1], 1))
+	}
+	for _, raw := range bad {
+		t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+			checkTape(t, strings.NewReader(tapeFrame(raw)), desk.Handoff{Problem: "payload"})
+		})
+	}
+}
+
+type tapeReadFunc func([]byte) (int, error)
+
+func (f tapeReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestHandoffEmitBeforeRead(t *testing.T) {
+	first := tapeFrame(tapeLegacy)
+	data := first + "\x1ebad\x1e"
+	var got []desk.Handoff
+	i := 0
+	r := tapeReadFunc(func(p []byte) (int, error) {
+		if (i == len(first) && len(got) != 1) || (i == len(data) && len(got) != 2) {
+			return 0, errors.New("read ahead before delivering the boundary")
+		}
+		if i == len(data) {
+			return 0, io.EOF
+		}
+		if len(p) == 0 {
+			return 0, nil
+		}
+		p[0] = data[i]
+		i++
+		return 1, nil
+	})
+	err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+		got = append(got, h)
+		return nil
+	})
+	if err != nil || len(got) != 3 || got[0].Query != tapeQuery("p1.", tapeLegacy, desk.View{Room: "r"}, 0, 1) ||
+		got[1] != (desk.Handoff{At: int64(len(first)), Problem: "cut"}) || got[2] != (desk.Handoff{At: int64(len(data) - 1), Problem: "cut"}) {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+}
+
+func TestHandoffReadAndCallbackErrors(t *testing.T) {
+	readErr := errors.New("reader failed")
+	stop := errors.New("stop")
+	good := tapeFrame(tapeLegacy)
+	data := good + "\x1e\x1f\x1ex"
+	want := []desk.Handoff{
+		{Query: tapeQuery("p1.", tapeLegacy, desk.View{Room: "r"}, 0, 1)},
+		{At: int64(len(good)), Problem: "header"},
+		{At: int64(len(good) + 2), Problem: "cut"},
+	}
+	for _, tc := range []struct {
+		name    string
+		final   error
+		stopAt  int
+		wantErr error
+	}{
+		{"process bytes before error", readErr, 0, readErr},
+		{"stop on good record", nil, 1, stop},
+		{"stop on bad record", readErr, 2, stop},
+		{"stop on final cut", readErr, 3, stop},
+		{"stop at EOF", io.EOF, 3, stop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := data
+			calls := 0
+			readPastStop := false
+			r := tapeReadFunc(func(p []byte) (int, error) {
+				if tc.stopAt != 0 && calls >= tc.stopAt || len(left) == 0 {
+					readPastStop = true
+					return 0, io.EOF
+				}
+				n := copy(p, left)
+				left = left[n:]
+				if len(left) == 0 {
+					return n, tc.final
+				}
+				return n, nil
+			})
+			err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+				calls++
+				if calls > len(want) || h != want[calls-1] {
+					t.Errorf("callback %d: %+v", calls, h)
+				}
+				if calls == tc.stopAt {
+					return stop
+				}
+				return nil
+			})
+			count := tc.stopAt
+			if count == 0 {
+				count = len(want)
+			}
+			if err != tc.wantErr || calls != count || readPastStop {
+				t.Fatalf("got %d callbacks, err %v, extra read %t, want %d and %v", calls, err, readPastStop, count, tc.wantErr)
+			}
+		})
+	}
+}

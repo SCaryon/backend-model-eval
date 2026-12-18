@@ -1,0 +1,474 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+var exportView = desk.View{Room: "hall", Album: "ink", Label: "blue"}
+
+func printEdit(key string, gen uint64, album, label string) desk.Edit {
+	c := desk.Card{Key: key, Gen: gen, Album: album, Title: "版画 " + key, Rank: -int(gen), Labels: []string{label, "z"}}
+	return desk.Edit{Card: c}
+}
+
+func bluePrint(key string, gen uint64) desk.Edit {
+	return printEdit(key, gen, "ink", "blue")
+}
+
+func removePrint(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+
+func exportRow(rev uint64, pos int, edit desk.Edit) desk.Change {
+	return desk.Change{At: desk.Mark{Rev: rev, Pos: pos}, Erase: edit.Erase, Card: edit.Card}
+}
+
+func postPrints(t *testing.T, d *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	_, err := d.Post(desk.Batch{Room: exportView.Room, Device: "press", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exportHistory(t *testing.T) *desk.Desk {
+	t.Helper()
+	d := desk.New()
+	postPrints(t, d, "start",
+		bluePrint("stay", 1), bluePrint("move", 1), bluePrint("drop", 1), bluePrint("edit", 1),
+		printEdit("enter", 1, "wall", "blue"), printEdit("other", 1, "ink", "red"))
+	postPrints(t, d, "switch",
+		bluePrint("edit", 2), printEdit("move", 2, "wall", "blue"), bluePrint("new", 1),
+		removePrint("drop", 2), bluePrint("enter", 2), bluePrint("move", 3),
+		bluePrint("brief", 1), printEdit("move", 4, "ink", "red"), removePrint("brief", 2),
+		removePrint("drop", 3), printEdit("move", 5, "wall", "blue"))
+	postPrints(t, d, "finish", bluePrint("edit", 3), removePrint("move", 6), printEdit("other", 2, "ink", "red"))
+	return d
+}
+
+func exportDelta() []desk.Change {
+	// move left twice. The label change at (2,8) is its last departure,
+	// even though it later switched albums and was eventually erased.
+	return []desk.Change{
+		exportRow(2, 3, bluePrint("new", 1)),
+		exportRow(2, 4, removePrint("drop", 2)),
+		exportRow(2, 5, bluePrint("enter", 2)),
+		exportRow(2, 8, removePrint("move", 4)),
+		exportRow(3, 1, bluePrint("edit", 3)),
+	}
+}
+
+func checkExport(t *testing.T, d *desk.Desk, q desk.Query, end uint64, want []desk.Change) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatalf("Pull(%+v): %v", q, err)
+	}
+	n := min(len(want), q.Limit)
+	expected := desk.Page{View: q.View, Base: q.Base, End: end, Start: q.Cursor, Rows: want[:n], Remaining: len(want) - n}
+	if expected.Remaining > 0 {
+		if !strings.HasPrefix(p.Next, "p2.") {
+			t.Fatalf("missing p2 continuation: %+v", p)
+		}
+		expected.Next = p.Next
+	}
+	if !p.Same(expected) {
+		t.Fatalf("got %+v, want %+v", p, expected)
+	}
+	return p
+}
+
+func exportError(t *testing.T, d *desk.Desk, q desk.Query, want error) {
+	t.Helper()
+	if _, err := d.Pull(q); !errors.Is(err, want) {
+		t.Fatalf("Pull(%+v) error %v, want %v", q, err, want)
+	}
+}
+
+func reopenExport(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	data, err := d.Save(exportView.Room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := desk.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reopened
+}
+
+func TestExportPinnedAcrossTrimAndOpen(t *testing.T) {
+	d := exportHistory(t)
+	delta := exportDelta()
+	full := []desk.Change{exportRow(1, 1, bluePrint("stay", 1)), delta[0], delta[2], delta[4]}
+	q := desk.Query{View: exportView, Base: 1, Limit: 2}
+	p := checkExport(t, d, q, 3, delta)
+	f := desk.Query{View: exportView, Limit: 1}
+	first := checkExport(t, d, f, 3, full)
+	p.Rows[0].Card.Labels[0] = "red"
+	p.Rows[1] = desk.Change{}
+	first.Rows[0].Card.Labels[0] = "red"
+	checkExport(t, d, q, 3, delta)
+	checkExport(t, d, f, 3, full)
+
+	postPrints(t, d, "later", removePrint("enter", 3), bluePrint("late", 1))
+	checkExport(t, d, f, 4, []desk.Change{full[0], full[1], full[3], exportRow(4, 2, bluePrint("late", 1))})
+	q.Cursor, q.Limit = p.Next, 1
+	next := checkExport(t, d, q, 3, delta[2:])
+	if err := d.Trim(exportView.Room, 1); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenExport(t, d)
+	q.Cursor, q.Limit, q.Until = next.Next, 100, 3
+	checkExport(t, d, q, 3, delta[3:])
+	f.Cursor, f.Limit = first.Next, 100
+	checkExport(t, d, f, 3, full[1:])
+	if err := d.Trim(exportView.Room, 3); err != nil {
+		t.Fatal(err)
+	}
+	exportError(t, d, q, desk.ErrGap)
+	checkExport(t, d, f, 3, full[1:])
+	d = reopenExport(t, d)
+	checkExport(t, d, f, 3, full[1:])
+	checkExport(t, d, desk.Query{View: exportView, Base: 3, Until: 3, Limit: 1}, 3, nil)
+	checkExport(t, d, desk.Query{View: exportView, Base: 3, Limit: 10}, 4,
+		[]desk.Change{exportRow(4, 1, removePrint("enter", 3)), exportRow(4, 2, bluePrint("late", 1))})
+	if err := d.Trim(exportView.Room, 4); err != nil {
+		t.Fatal(err)
+	}
+	exportError(t, d, f, desk.ErrGap)
+}
+
+func TestExportViewBoundaries(t *testing.T) {
+	d := exportHistory(t)
+	all := desk.View{Room: exportView.Room}
+	q := desk.Query{View: all, Until: 2, Limit: 20}
+	rows := []desk.Change{
+		exportRow(1, 1, bluePrint("stay", 1)),
+		exportRow(1, 6, printEdit("other", 1, "ink", "red")),
+		exportRow(2, 1, bluePrint("edit", 2)),
+		exportRow(2, 3, bluePrint("new", 1)),
+		exportRow(2, 5, bluePrint("enter", 2)),
+		exportRow(2, 11, printEdit("move", 5, "wall", "blue")),
+	}
+	checkExport(t, d, q, 2, rows)
+	q.View.Label = "blue"
+	checkExport(t, d, q, 2, append([]desk.Change{rows[0]}, rows[2:]...))
+	q.View = exportView
+	checkExport(t, d, q, 2, []desk.Change{rows[0], rows[2], rows[3], rows[4]})
+	q.View.Label = ""
+	checkExport(t, d, q, 2, rows[:5])
+	q.Base = 1
+	checkExport(t, d, q, 2, []desk.Change{rows[2], rows[3], exportRow(2, 4, removePrint("drop", 2)), rows[4], exportRow(2, 11, removePrint("move", 5))})
+	q.View, q.Base, q.Until = all, 2, 3
+	checkExport(t, d, q, 3, []desk.Change{exportRow(3, 1, bluePrint("edit", 3)), exportRow(3, 2, removePrint("move", 6)), exportRow(3, 3, printEdit("other", 2, "ink", "red"))})
+	q.View = exportView
+	checkExport(t, d, q, 3, exportDelta()[4:])
+	q.View.Room, q.Base, q.Until = "empty", 0, 0
+	checkExport(t, d, q, 0, nil)
+}
+
+func exportCursor(prefix, body string) string {
+	return prefix + "." + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+func TestExportPortableCursors(t *testing.T) {
+	d := exportHistory(t)
+	postPrints(t, d, "later", removePrint("edit", 4))
+	rows := exportDelta()
+	q := desk.Query{View: exportView, Base: 1, Limit: 1, Cursor: exportCursor("p1", `["hall","ink","blue","1","3","2"]`)}
+	p := checkExport(t, d, q, 3, rows[2:])
+	data, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimPrefix(p.Next, "p2."))
+	var token struct {
+		View      desk.View
+		Base, End uint64
+		After     desk.Mark
+	}
+	if err != nil || json.Unmarshal(data, &token) != nil || token.View != q.View || token.Base != 1 || token.End != 3 || token.After != rows[2].At {
+		t.Fatalf("bad p2 token %q (%s)", p.Next, data)
+	}
+	q.Cursor, q.Limit = p.Next, 10
+	checkExport(t, d, q, 3, rows[3:])
+	q.Cursor = exportCursor("p2", ` { "After":{"Pos":4,"Rev":2}, "End":3, "Base":1,
+		"View":{"Label":"blue","Room":"hall","Album":"ink"} } `)
+	checkExport(t, d, q, 3, rows[2:])
+	q = desk.Query{View: desk.View{Room: "hall"}, Limit: 1, Cursor: exportCursor("p2", `{"View":{"Room":"hall"},"Base":0,"End":1,"After":{"Rev":1,"Pos":4}}`)}
+	checkExport(t, d, q, 1, []desk.Change{exportRow(1, 5, printEdit("enter", 1, "wall", "blue")), exportRow(1, 6, printEdit("other", 1, "ink", "red"))})
+}
+
+func TestExportRejectsInvalidContinuations(t *testing.T) {
+	d := exportHistory(t)
+	q := desk.Query{View: exportView, Base: 1, Limit: 2}
+	const modern = `{"View":{"Room":"hall","Album":"ink","Label":"blue"},"Base":1,"End":3,"After":{"Rev":2,"Pos":4}}`
+	const old = `["hall","ink","blue","1","3","2"]`
+	for _, body := range []string{
+		`["hall","ink","blue","1","3"]`, `["hall","ink","blue","1","3","2",""]`,
+		`["hall","ink","blue","1","3",2]`, `["hall","ink","blue","1","3",null]`,
+		`["hall","ink","blue","01","3","2"]`, `["hall","ink","blue","1","03","2"]`,
+		`["hall","ink","blue","1","3","02"]`, `["hall","ink","blue","1","3","0"]`,
+		`["hall","ink","blue","1","3","5"]`, `["hall","ink","blue","1","3","6"]`,
+		`["hall","ink","red","1","3","2"]`, `["hall","ink","blue","0","3","2"]`,
+	} {
+		q.Cursor = exportCursor("p1", body)
+		exportError(t, d, q, desk.ErrCursor)
+	}
+	for _, change := range [][2]string{
+		{`"Base":1,`, ""}, {`"Base":1`, `"Base":1,"Base":1`}, {`"End"`, `"end"`},
+		{`"End":3`, `"End":"3"`}, {`"Base":1`, `"Extra":0,"Base":1`},
+		{`"Label":"blue"`, `"Label":"blue","Label":"blue"`}, {`"Room"`, `"room"`},
+		{`"Album":"ink"`, `"Album":"ink","X":0`}, {`"Label":"blue"`, `"Label":null`},
+		{`"Rev":2`, `"Rev":2,"Rev":2`}, {`"Pos"`, `"pos"`}, {`"Pos":4`, `"Pos":4,"X":1`},
+		{`"Pos":4`, `"Pos":null`}, {`"Pos":4`, `"Pos":"4"`}, {`"Pos":4`, `"Pos":4.0`},
+		{`"Pos":4`, `"Pos":2`},                 // superseded departure
+		{`"Pos":4`, `"Pos":7`},                 // transient appearance
+		{`"Rev":2,"Pos":4`, `"Rev":3,"Pos":1`}, // final entry
+	} {
+		q.Cursor = exportCursor("p2", strings.Replace(modern, change[0], change[1], 1))
+		exportError(t, d, q, desk.ErrCursor)
+	}
+	for _, token := range []string{exportCursor("p2", modern), exportCursor("p1", old)} {
+		for _, sep := range []string{"\r", "\n"} {
+			q.Cursor = token[:7] + sep + token[7:]
+			exportError(t, d, q, desk.ErrCursor)
+		}
+		q.Cursor, q.Until = token, 2
+		exportError(t, d, q, desk.ErrCursor)
+		q.Until = 0
+	}
+	q = desk.Query{View: desk.View{Room: "hall"}, Limit: 1}
+	for _, body := range []string{
+		`{"View":{"Room":"hall"},"End":3,"After":{"Rev":1,"Pos":1}}`,
+		`{"View":{"Room":"hall"},"Base":null,"End":3,"After":{"Rev":1,"Pos":1}}`,
+		`{"View":{"Room":"hall","Album":null},"Base":0,"End":3,"After":{"Rev":1,"Pos":1}}`,
+	} {
+		q.Cursor = exportCursor("p2", body)
+		exportError(t, d, q, desk.ErrCursor)
+	}
+	if err := d.Trim("hall", 2); err != nil {
+		t.Fatal(err)
+	}
+	q = desk.Query{View: exportView, Base: 1, Limit: 1}
+	q.Cursor = exportCursor("p2", strings.Replace(modern, `"Pos":4`, `"Pos":7`, 1))
+	exportError(t, d, q, desk.ErrGap)
+	q.Cursor = exportCursor("p1", old)
+	exportError(t, d, q, desk.ErrGap)
+	q.View.Label = "red"
+	exportError(t, d, q, desk.ErrCursor)
+	q.View = exportView
+	q.Cursor = exportCursor("p2", modern+"{}")
+	exportError(t, d, q, desk.ErrCursor)
+}
+
+func TestExportConcurrentReaders(t *testing.T) {
+	d := exportHistory(t)
+	want := exportDelta()
+	start := make(chan struct{})
+	const readers = 31 // plus one writer
+	results := make(chan error, readers)
+	for i := range readers {
+		go func() {
+			<-start
+			q := desk.Query{View: exportView, Base: 1, Until: 3}
+			for n := 0; n < len(want); {
+				q.Limit = 1 + (i+n)%3
+				p, err := d.Pull(q)
+				stop := min(n+q.Limit, len(want))
+				expected := desk.Page{View: q.View, Base: 1, End: 3, Start: q.Cursor, Next: p.Next, Rows: want[n:stop], Remaining: len(want) - stop}
+				if err != nil || !p.Same(expected) || (p.Next == "") != (stop == len(want)) {
+					results <- fmt.Errorf("reader %d at %d: %+v %v", i, n, p, err)
+					return
+				}
+				for j := range p.Rows {
+					if len(p.Rows[j].Card.Labels) > 0 {
+						p.Rows[j].Card.Labels[0] = "changed"
+					}
+					p.Rows[j] = desk.Change{}
+				}
+				q.Cursor, n = p.Next, stop
+			}
+			results <- nil
+		}()
+	}
+	close(start)
+	postPrints(t, d, "concurrent", removePrint("new", 2), bluePrint("move", 7))
+	if err := d.Trim("hall", 1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for range readers {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-deadline:
+			t.Fatal("readers failed to finish")
+		}
+	}
+	checkExport(t, d, desk.Query{View: exportView, Base: 1, Until: 3, Limit: 100}, 3, want)
+}
+
+func TestExportArchivedReceipts(t *testing.T) {
+	d := desk.New()
+	a := desk.Batch{Room: "hall", Device: "one:two", Ticket: "three", Edits: []desk.Edit{
+		bluePrint("a", 1), bluePrint("b", 1), bluePrint("a", 2), removePrint("b", 2), removePrint("b", 3),
+	}}
+	a.Edits[0].Card.Labels = []string{"z", "blue", "z"}
+	b := desk.Batch{Room: "hall", Device: "one", Ticket: "two:three", Edits: []desk.Edit{
+		bluePrint("b", 4), printEdit("a", 3, "wall", "red"),
+	}}
+	accept := func(batch desk.Batch, want desk.Receipt) {
+		t.Helper()
+		if got, err := d.Post(batch); err != nil || got != want {
+			t.Fatalf("Post(%+v) = %+v, %v, want %+v", batch, got, err, want)
+		}
+	}
+	first := desk.Receipt{Rev: 1, Added: 2, Changed: 1, Removed: 1, Live: 1}
+	second := desk.Receipt{Rev: 2, Added: 1, Changed: 1, Live: 2}
+	accept(a, first)
+	a.Edits[0] = bluePrint("a", 1)
+	a.Edits[3].Card.Labels = []string{}
+	accept(b, second)
+	b.Edits[0].Card.Labels[0] = "mutated"
+	checkExport(t, d, desk.Query{View: exportView, Limit: 5}, 2, []desk.Change{exportRow(2, 1, bluePrint("b", 4))})
+	b.Edits[0] = bluePrint("b", 4)
+	postPrints(t, d, "clear", removePrint("a", 4), removePrint("b", 5))
+	for _, floor := range []uint64{1, 3, 3} {
+		if err := d.Trim("hall", floor); err != nil {
+			t.Fatal(err)
+		}
+		d = reopenExport(t, d)
+		accept(a, first)
+		accept(b, second)
+		reordered := b
+		reordered.Edits = []desk.Edit{b.Edits[1], b.Edits[0]}
+		if _, err := d.Post(reordered); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("reordered retry: %v", err)
+		}
+		want := desk.Info{Head: 3, Floor: floor, Keys: 2, Receipts: 3, Retained: 3 - int(floor)}
+		if got, err := d.Status("hall"); err != nil || got != want {
+			t.Fatalf("status %+v %v, want %+v", got, err, want)
+		}
+	}
+	retry := desk.Batch{Room: "hall", Device: "one", Ticket: "retry", Edits: []desk.Edit{bluePrint("c", 1), bluePrint("b", 5)}}
+	if _, err := d.Post(retry); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("stale edit after trim: %v", err)
+	}
+	retry.Edits[1] = bluePrint("b", 6)
+	accept(retry, desk.Receipt{Rev: 4, Added: 2, Live: 2})
+}
+
+func TestExportInterruptedDelivery(t *testing.T) {
+	d := exportHistory(t)
+	v, err := desk.Connect(exportView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := d.Pull(desk.Query{View: exportView, Until: 1, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Take(base); err != nil {
+		t.Fatal(err)
+	}
+	pause := func() {
+		t.Helper()
+		state, err := v.Pause()
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err = desk.Resume(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkScreen := func(rev uint64) {
+		t.Helper()
+		s, err := d.Preview(exportView, rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diff, err := desk.Compare(v.Display(), s)
+		if err != nil || diff.Have != rev || len(diff.Details) != 0 {
+			t.Fatalf("display at %d: %+v %v", rev, diff, err)
+		}
+	}
+	for _, full := range []bool{true, false} {
+		q, err := v.Request(2, full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, blob, err := d.Dispatch(q, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, pages, err := desk.Unpack(blob)
+		if err != nil || len(pages) < 2 {
+			t.Fatalf("pages %d: %v", len(pages), err)
+		}
+		p := pages[0]
+		if err := v.Take(p); err != nil {
+			t.Fatal(err)
+		}
+		pause()
+		checkScreen(1)
+		want := desk.Progress{Rev: 1, Staging: true, Base: q.Base, End: 3, Cursor: p.Next, Received: 2, Remaining: p.Remaining}
+		if err := v.Take(p); err != nil || v.Inspect() != want {
+			t.Fatalf("retry: %+v %v", v.Inspect(), err)
+		}
+		bad := pages[1].Clone()
+		bad.Remaining++
+		if err := v.Take(bad); !errors.Is(err, desk.ErrOrder) || v.Inspect() != want {
+			t.Fatalf("bad continuation: %+v %v", v.Inspect(), err)
+		}
+		checkScreen(1)
+		if full {
+			v.Discard()
+			pause()
+			if got := v.Inspect(); got != (desk.Progress{Rev: 1}) {
+				t.Fatal(got)
+			}
+			checkScreen(1)
+			continue
+		}
+		for _, page := range pages[1:] {
+			if err := v.Take(page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pause()
+		if err := v.Take(pages[len(pages)-1]); err != nil || v.Inspect() != (desk.Progress{Rev: 3}) {
+			t.Fatalf("tail retry: %+v %v", v.Inspect(), err)
+		}
+		checkScreen(3)
+	}
+}
+
+func TestExportOldPagesAfterManyRevisions(t *testing.T) {
+	d := desk.New()
+	postPrints(t, d, "initial", bluePrint("z", 1), bluePrint("a", 1))
+	q := desk.Query{View: exportView, Limit: 1}
+	original := []desk.Change{exportRow(1, 1, bluePrint("z", 1)), exportRow(1, 2, bluePrint("a", 1))}
+	first := checkExport(t, d, q, 1, original)
+	// Keep the old continuation while repeatedly replacing the same key.
+	for rev := uint64(2); rev <= 90; rev++ {
+		postPrints(t, d, fmt.Sprint(rev), bluePrint("a", rev))
+		rows := []desk.Change{original[0], exportRow(rev, 1, bluePrint("a", rev))}
+		p := checkExport(t, d, q, rev, rows)
+		next := q
+		next.Cursor = p.Next
+		checkExport(t, d, next, rev, rows[1:])
+	}
+	q.Cursor = first.Next
+	checkExport(t, d, q, 1, original[1:])
+	q.Cursor, q.Base, q.Until = "", 10, 50
+	checkExport(t, d, q, 50, []desk.Change{exportRow(50, 1, bluePrint("a", 50))})
+}

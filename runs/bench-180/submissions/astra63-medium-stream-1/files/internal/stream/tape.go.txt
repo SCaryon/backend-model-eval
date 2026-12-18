@@ -1,0 +1,126 @@
+package stream
+
+import (
+	"bytes"
+	"hash/crc32"
+	"io"
+	"math"
+	"unicode/utf8"
+
+	"atelier/desk/internal/contract"
+	"atelier/desk/internal/feed"
+)
+
+type Handoff struct {
+	At      int64
+	Query   contract.Query
+	Problem string
+}
+
+const (
+	start      = 0x1e
+	end        = 0x1f
+	maxBody    = 4128
+	maxPayload = 4096
+)
+
+// Read delivers records before requesting more input. One extra byte
+// remembers overflow while we discard the rest of a damaged record.
+func Read(r io.Reader, emit func(Handoff) error) error {
+	var block [8192]byte
+	body := make([]byte, 0, maxBody+1)
+	var offset int64
+	var at int64 = -1
+	finish := func(complete bool) error {
+		h := Handoff{At: at}
+		switch {
+		case len(body) > maxBody:
+			h.Problem = "size"
+		case !complete:
+			h.Problem = "cut"
+		default:
+			h.Problem = parse(body, &h.Query)
+		}
+		return emit(h)
+	}
+	for {
+		n, err := r.Read(block[:])
+		for _, b := range block[:n] {
+			switch b {
+			case start, end:
+				if at >= 0 {
+					if e := finish(b == end); e != nil {
+						return e
+					}
+					at = -1
+					body = body[:0]
+				}
+				if b == start {
+					at = offset
+				}
+			default:
+				if at >= 0 && len(body) <= maxBody {
+					body = append(body, b)
+				}
+			}
+			offset++
+		}
+		if err != nil {
+			if at >= 0 {
+				if e := finish(false); e != nil {
+					return e
+				}
+			}
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func parse(body []byte, q *contract.Query) string {
+	digits, rest, ok := bytes.Cut(body, []byte(":"))
+	if !ok || len(digits) == 0 || len(digits) > 1 && digits[0] == '0' || len(rest) < 9 || rest[8] != ':' {
+		return "header"
+	}
+	// Keep checking syntax even once the declared size exceeds the limit.
+	length := 0
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return "header"
+		}
+		if length <= maxPayload {
+			length = length*10 + int(b-'0')
+		}
+	}
+	var checksum uint32
+	for _, b := range rest[:8] {
+		checksum <<= 4
+		switch {
+		case b >= '0' && b <= '9':
+			checksum |= uint32(b - '0')
+		case b >= 'a' && b <= 'f':
+			checksum |= uint32(b - 'a' + 10)
+		default:
+			return "header"
+		}
+	}
+	raw := rest[9:]
+	switch {
+	case length > maxPayload:
+		return "size"
+	case length != len(raw):
+		return "length"
+	case crc32.ChecksumIEEE(raw) != checksum:
+		return "checksum"
+	case !utf8.Valid(raw):
+		return "payload"
+	}
+	span, cursor, err := feed.CursorRange(raw)
+	if err != nil || span.End > math.MaxInt64 {
+		return "payload"
+	}
+	*q = contract.Query{View: span.View, Base: span.Base, Until: span.End, Limit: 50, Cursor: cursor}
+	return ""
+}

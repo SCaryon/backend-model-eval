@@ -1,0 +1,120 @@
+// Package feed produces complete and incremental delivery manifests.
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"atelier/desk/internal/contract"
+	"cmp"
+	"slices"
+	"sync"
+)
+
+type Range struct {
+	View contract.View
+	Base uint64
+	End  uint64
+}
+
+type manifest struct {
+	span Range
+	rows []*catalog.Record
+}
+
+// Cache belongs to one room. The room read lock protects the journal,
+// while mu serializes construction so concurrent misses share work.
+// Only immutable records survive a Post. Trim drops all cached references.
+type Cache struct {
+	mu         sync.Mutex
+	entries    []manifest
+	slots      int
+	historical *catalog.Table
+	rev        uint64
+}
+
+func (c *Cache) snapshot(b *book.Book, rev uint64) (*catalog.Table, error) {
+	if c.historical != nil && rev == c.rev {
+		return c.historical, nil
+	}
+	t, err := b.Snap(rev)
+	// The head projection is updated in place on the next commit.
+	if err == nil && rev != b.Head() {
+		c.historical, c.rev = t, rev
+	}
+	return t, err
+}
+
+func (c *Cache) collect(b *book.Book, span Range) ([]*catalog.Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.entries {
+		if m.span == span {
+			return m.rows, nil
+		}
+	}
+	rev := span.Base
+	if rev == 0 {
+		rev = span.End
+	}
+	t, err := c.snapshot(b, rev)
+	if err != nil {
+		return nil, err
+	}
+	var rows []*catalog.Record
+	if span.Base == 0 {
+		rows = t.Select(span.View)
+	} else {
+		rows, err = delta(b, t, span)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(rows, func(a, b *catalog.Record) int {
+		if n := cmp.Compare(a.At.Rev, b.At.Rev); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.At.Pos, b.At.Pos)
+	})
+	// Bound both empty selections and the backing arrays of large results.
+	const maxSlots = 1 << 20
+	if cap(rows) <= maxSlots {
+		for len(c.entries) >= 64 || c.slots+cap(rows) > maxSlots {
+			c.slots -= cap(c.entries[0].rows)
+			c.entries = slices.Delete(c.entries, 0, 1)
+		}
+		c.entries = append(c.entries, manifest{span, rows})
+		c.slots += cap(rows)
+	}
+	return rows, nil
+}
+
+func delta(b *book.Book, initial *catalog.Table, span Range) ([]*catalog.Record, error) {
+	changed := make(map[string]*catalog.Record)
+	err := b.Walk(span.Base, span.End, func(r *catalog.Record) {
+		key := r.Card.Key
+		if span.View.Contains(r.Card) {
+			changed[key] = r
+			return
+		}
+		// Keep the first outside record after each exit. A re-entry
+		// overwrites it, so the last exit supplies both mark and generation.
+		prior := changed[key]
+		if prior != nil && !span.View.Contains(prior.Card) {
+			return
+		}
+		start, ok := initial.Lookup(key)
+		if ok && span.View.Contains(start.Card) {
+			changed[key] = r
+		} else {
+			delete(changed, key)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*catalog.Record, 0, len(changed))
+	for _, r := range changed {
+		out = append(out, r)
+	}
+	return out, nil
+}

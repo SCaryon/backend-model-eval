@@ -1,0 +1,388 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func exhibit(key string, gen uint64, album string, labels ...string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Labels: labels, Title: "展品 " + key, Rank: -2}}
+}
+
+func withdraw(key string, gen uint64) desk.Edit {
+	return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+}
+
+func publish(t *testing.T, d *desk.Desk, room, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(desk.Batch{Room: room, Device: "studio", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(ticket, err)
+	}
+	return r
+}
+
+func reopenRoom(t *testing.T, d *desk.Desk, room string) *desk.Desk {
+	t.Helper()
+	data, err := d.Save(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := desk.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func marked(rev uint64, pos int, e desk.Edit) desk.Change {
+	return desk.Change{At: desk.Mark{Rev: rev, Pos: pos}, Erase: e.Erase, Card: e.Card}
+}
+
+func checkPage(t *testing.T, d *desk.Desk, q desk.Query, end uint64, left int, want ...desk.Change) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil || p.View != q.View || p.Base != q.Base || p.End != end || p.Start != q.Cursor ||
+		p.Remaining != left || (left == 0) != (p.Next == "") || len(p.Rows) != len(want) {
+		t.Fatalf("Pull(%+v) = %+v, %v, want end %d, %d rows and %d remaining", q, p, err, end, len(want), left)
+	}
+	if left > 0 && !strings.HasPrefix(p.Next, "p2.") {
+		t.Fatalf("expected p2 cursor, got %q", p.Next)
+	}
+	for i, row := range p.Rows {
+		w := want[i]
+		if row.At != w.At || row.Erase != w.Erase || !row.Card.Equal(w.Card) {
+			t.Fatalf("row %d = %+v, want %+v", i, row, w)
+		}
+	}
+	return p
+}
+
+func checkPullError(t *testing.T, d *desk.Desk, q desk.Query, want error) {
+	t.Helper()
+	if p, err := d.Pull(q); !errors.Is(err, want) {
+		t.Fatalf("Pull(%+v) = %+v, %v, want %v", q, p, err, want)
+	}
+}
+
+func handoff(prefix, body string) string {
+	return prefix + "." + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+func TestSelectedDeltaAndPortablePages(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "expo", Album: "ink", Label: "red"}
+	in := func(k string, gen uint64) desk.Edit { return exhibit(k, gen, "ink", "red") }
+	publish(t, d, v.Room, "open", in("stay", 1), in("z", 1), in("a", 1), in("b", 1), exhibit("enter", 1, "oil", "red"))
+	publish(t, d, v.Room, "move",
+		exhibit("z", 2, "oil", "red"), in("temp", 1), in("z", 3),
+		withdraw("b", 2), withdraw("b", 3), in("a", 2),
+		exhibit("z", 4, "ink", "blue"), exhibit("temp", 2, "ink", "blue"), in("enter", 2))
+	publish(t, d, v.Room, "close", withdraw("z", 5), in("a", 3), in("new", 1))
+	want := []desk.Change{
+		marked(2, 4, withdraw("b", 2)), marked(2, 7, withdraw("z", 4)), marked(2, 9, in("enter", 2)),
+		marked(3, 2, in("a", 3)), marked(3, 3, in("new", 1)),
+	}
+	q := desk.Query{View: v, Base: 1, Limit: 2}
+	first := checkPage(t, d, q, 3, 3, want[:2]...)
+	// The write at (2,6) was superseded, so its mark cannot serve as a cursor.
+	q.Cursor = handoff("p2", `{"View":{"Room":"expo","Album":"ink","Label":"red"},"Base":1,"End":3,"After":{"Rev":2,"Pos":6}}`)
+	checkPullError(t, d, q, desk.ErrCursor)
+	publish(t, d, v.Room, "later", withdraw("enter", 3), in("more", 1))
+	q.Cursor = first.Next
+	q.Limit = 1
+	checkPage(t, d, q, 3, 2, want[2])
+	for i := range 80 {
+		other := desk.View{Room: v.Room, Label: fmt.Sprintf("other-%d", i)}
+		checkPage(t, d, desk.Query{View: other, Limit: 2}, 4, 0)
+	}
+	checkPage(t, d, q, 3, 2, want[2])
+	if err := d.Trim(v.Room, 1); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenRoom(t, d, v.Room)
+	q.Limit = 3
+	checkPage(t, d, q, 3, 0, want[2:]...)
+	q.Cursor = handoff("p1", `["expo","ink","red","1","3","2"]`)
+	checkPage(t, d, q, 3, 0, want[2:]...)
+	q.Cursor = handoff("p1", `["expo","ink","red","1","3","1"]`)
+	middle := checkPage(t, d, q, 3, 1, want[1:4]...)
+	q.Cursor, q.Until = middle.Next, 3
+	checkPage(t, d, q, 3, 0, want[4])
+	q.Cursor, q.Limit = "", 100
+	checkPage(t, d, q, 3, 0, want...)
+	q.Base = 0
+	old := checkPage(t, d, q, 3, 0, marked(1, 1, in("stay", 1)), want[2], want[3], want[4])
+	old.Rows[0].Card.Labels[0] = "wrong"
+	old.Rows[1].Card.Key = "wrong"
+	q.Limit = 1
+	pinned := checkPage(t, d, q, 3, 3, marked(1, 1, in("stay", 1)))
+	if err := d.Trim(v.Room, 3); err != nil {
+		t.Fatal(err)
+	}
+	q.Cursor, q.Until, q.Limit = pinned.Next, 0, 5
+	checkPage(t, d, q, 3, 0, want[2:]...)
+	checkPullError(t, d, desk.Query{View: v, Base: 1, Cursor: handoff("p1", `["expo","ink","red","1","3","2"]`), Limit: 2}, desk.ErrGap)
+	checkPullError(t, d, desk.Query{View: v, Base: 1, Cursor: first.Next, Limit: 2}, desk.ErrGap)
+	checkPullError(t, d, desk.Query{View: v, Base: 1, Until: 3, Limit: 100}, desk.ErrGap)
+	checkPage(t, d, desk.Query{View: v, Base: 3, Limit: 10}, 4, 0, marked(4, 1, withdraw("enter", 3)), marked(4, 2, in("more", 1)))
+}
+
+func TestCursorWireFormatAndPrecedence(t *testing.T) {
+	v := desk.View{Room: "archive"}
+	d := desk.New()
+	card := func(k string) desk.Edit { return exhibit(k, 1, "ink") }
+	publish(t, d, v.Room, "start", card("z"), card("a"), card("c"), card("d"))
+	publish(t, d, v.Room, "next", withdraw("a", 2))
+	q := desk.Query{View: v, Limit: 2}
+	current := ` { "After": {"Pos":1, "Rev":1}, "End":1, "View":{"Room":"archive"}, "Base":0 } `
+	legacy := `["archive","","","0","1","1"]`
+	for _, cursor := range []string{handoff("p1", legacy), handoff("p2", current)} {
+		q.Cursor = cursor
+		p := checkPage(t, d, q, 1, 1, marked(1, 2, card("a")), marked(1, 3, card("c")))
+		q.Cursor = p.Next
+		checkPage(t, d, q, 1, 0, marked(1, 4, card("d")))
+		q.Cursor = cursor
+		wrong := q
+		wrong.Until = 2
+		checkPullError(t, d, wrong, desk.ErrCursor)
+		wrong = q
+		wrong.View.Label = "red"
+		checkPullError(t, d, wrong, desk.ErrCursor)
+		wrong = q
+		wrong.Base = 1
+		checkPullError(t, d, wrong, desk.ErrCursor)
+		q.Cursor = cursor[:6] + "\r\n" + cursor[6:]
+		checkPullError(t, d, q, desk.ErrCursor)
+	}
+	for _, body := range []string{
+		`["archive","","","0","1"]`, `["archive","","","0","1","1",""]`,
+		`["archive",null,"","0","1","1"]`, `["archive","","","0","1",1]`,
+		`["archive","","","00","1","1"]`, `["archive","","","0","01","1"]`,
+		`["archive","","","0","1","01"]`, `["archive","","","0","1","0"]`, `["archive","","","0","1","4"]`,
+	} {
+		q.Cursor = handoff("p1", body)
+		checkPullError(t, d, q, desk.ErrCursor)
+	}
+	for _, change := range [][2]string{
+		{`, "Base":0`, ``}, {`"Base":0`, `"Base":null`}, {`"Base":0`, `"base":0`},
+		{`"Base":0`, `"Base":0,"Base":0`}, {`"End":1`, `"End":"1"`},
+		{`"End":1`, `"End":1,"extra":1`}, {`"Room"`, `"room"`},
+		{`"Room"`, `"Album":null,"Room"`}, {`"Room"`, `"Other":"","Room"`},
+		{`"Room"`, `"Room":"archive","Room"`}, {`"Pos":1`, `"pos":1`},
+		{`"Pos":1`, `"Pos":1,"Pos":1`}, {`"Pos":1`, `"Pos":1,"X":0`},
+		{`"Pos":1`, `"Pos":4`}, {`"Pos":1`, `"Pos":5`}, {`"Rev":1`, `"Rev":null`},
+	} {
+		q.Cursor = handoff("p2", strings.Replace(current, change[0], change[1], 1))
+		checkPullError(t, d, q, desk.ErrCursor)
+	}
+	if err := d.Trim(v.Room, 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, cursor := range []string{handoff("p1", legacy), handoff("p2", current)} {
+		q.Cursor = cursor
+		checkPullError(t, d, q, desk.ErrGap)
+		q.Until = 2
+		checkPullError(t, d, q, desk.ErrCursor)
+		q.Until = 0
+	}
+	q.Cursor = handoff("p2", strings.Replace(current, `"Base":0`, `"Base":null`, 1))
+	checkPullError(t, d, q, desk.ErrCursor)
+}
+
+func TestArchivedTicketsAndAtomicPost(t *testing.T) {
+	d := desk.New()
+	const room = "tickets"
+	first := desk.Batch{Room: room, Device: "a:b", Ticket: "c", Edits: []desk.Edit{
+		exhibit("a", 1, "one", "z", "a", "z"), exhibit("b", 1, "one"), withdraw("gone", 4),
+	}}
+	second := desk.Batch{Room: room, Device: "a", Ticket: "b:c", Edits: []desk.Edit{
+		withdraw("a", 2), exhibit("a", 3, "two"), exhibit("a", 4, "two"), withdraw("b", 2), withdraw("b", 3),
+	}}
+	accept := func(b desk.Batch, want desk.Receipt) {
+		t.Helper()
+		if got, err := d.Post(b); err != nil || got != want {
+			t.Fatalf("Post: %+v, %v, want %+v", got, err, want)
+		}
+	}
+	r1 := desk.Receipt{Rev: 1, Added: 2, Live: 2}
+	r2 := desk.Receipt{Rev: 2, Added: 1, Changed: 1, Removed: 2, Live: 1}
+	accept(first, r1)
+	first.Edits[0].Card.Labels[1] = "changed"
+	first.Edits[0].Card.Labels = []string{"a", "z"}
+	first.Edits[1].Card.Labels = []string{}
+	wantA := marked(1, 1, exhibit("a", 1, "one", "a", "z"))
+	q := desk.Query{View: desk.View{Room: room}, Until: 1, Limit: 1}
+	p := checkPage(t, d, q, 1, 1, wantA)
+	p.Rows[0].Card.Labels[0] = "changed"
+	p.Rows[0].At.Pos = 99
+	checkPage(t, d, q, 1, 1, wantA)
+	accept(second, r2)
+	publish(t, d, room, "grow", exhibit("c", 1, "three"), exhibit("d", 1, "three"))
+	publish(t, d, room, "same", exhibit("c", 2, "three"))
+	for _, floor := range []uint64{1, 2, 2, 4} {
+		if err := d.Trim(room, floor); err != nil {
+			t.Fatal(err)
+		}
+		d = reopenRoom(t, d, room)
+		accept(first, r1)
+		accept(second, r2)
+		bad := first
+		bad.Edits = []desk.Edit{first.Edits[1], first.Edits[0], first.Edits[2]}
+		if _, err := d.Post(bad); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("reordered ticket: %v", err)
+		}
+		bad.Edits[0].Card.Gen = 0
+		if _, err := d.Post(bad); !errors.Is(err, desk.ErrInput) {
+			t.Fatalf("malformed retry: %v", err)
+		}
+		want := desk.Info{Floor: floor, Head: 4, Keys: 5, Live: 3, Albums: 2, Receipts: 4, Retained: 4 - int(floor)}
+		if got, err := d.Status(room); err != nil || got != want {
+			t.Fatalf("status %+v, %v, want %+v", got, err, want)
+		}
+	}
+	retry := desk.Batch{Room: room, Device: "a", Ticket: "same", Edits: []desk.Edit{withdraw("c", 3), exhibit("gone", 4, "two")}}
+	for _, stale := range []desk.Edit{exhibit("gone", 4, "two"), withdraw("b", 2), exhibit("c", 3, "two")} {
+		retry.Edits[1] = stale
+		if _, err := d.Post(retry); !errors.Is(err, desk.ErrStale) {
+			t.Fatalf("stale %v: %v", stale, err)
+		}
+	}
+	retry.Edits[1] = exhibit("gone", 5, "two")
+	accept(retry, desk.Receipt{Rev: 5, Added: 1, Removed: 1, Live: 3})
+	other := first
+	other.Room = "separate"
+	accept(other, r1)
+}
+
+// Readers must see a whole batch, even as other callers advance the head.
+// Changing a returned page must not affect readers continuing the same range.
+func TestConcurrentPinnedExports(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "shift"}
+	post := func(gen uint64) error {
+		b := desk.Batch{Room: v.Room, Device: "one", Ticket: fmt.Sprint(gen)}
+		for _, key := range []string{"z", "b", "a", "c"} {
+			b.Edits = append(b.Edits, exhibit(key, gen, "ink", "red"))
+		}
+		if r, err := d.Post(b); err != nil || r.Rev != gen || r.Live != 4 {
+			return fmt.Errorf("post %d: %+v, %v", gen, r, err)
+		}
+		return nil
+	}
+	if err := post(1); err != nil {
+		t.Fatal(err)
+	}
+	run := func(lane int) error {
+		if lane == 0 {
+			for rev := uint64(2); rev <= 24; rev++ {
+				if err := post(rev); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for turn := 0; turn < 8; turn++ {
+			q := desk.Query{View: v, Limit: 1 + turn%3}
+			if lane%2 == 1 {
+				q.View.Label = "red"
+			}
+			if lane%3 == 0 {
+				q.Until = 1
+			}
+			var keys []string
+			end := q.Until
+			for page := 0; page < 4; page++ {
+				p, err := d.Pull(q)
+				if err != nil {
+					return err
+				}
+				if page == 0 && q.Until == 0 {
+					end = p.End
+				}
+				if end == 0 || end > 24 || p.End != end || p.View != q.View || p.Start != q.Cursor || len(p.Rows) != min(q.Limit, 4-len(keys)) {
+					return fmt.Errorf("inconsistent page %+v", p)
+				}
+				for _, row := range p.Rows {
+					keys = append(keys, row.Card.Key)
+					if row.At != (desk.Mark{Rev: end, Pos: len(keys)}) || row.Card.Gen != end || row.Erase || !slices.Equal(row.Card.Labels, []string{"red"}) {
+						return fmt.Errorf("revision %d: %+v", end, row)
+					}
+					row.Card.Labels[0] = "changed"
+				}
+				if p.Remaining != 4-len(keys) || (p.Next == "") != (len(keys) == 4) {
+					return fmt.Errorf("bad remaining: %+v", p)
+				}
+				if p.Next == "" {
+					break
+				}
+				q.Cursor, q.Limit = p.Next, 2
+			}
+			if !slices.Equal(keys, []string{"z", "b", "a", "c"}) {
+				return fmt.Errorf("order %v", keys)
+			}
+		}
+		return nil
+	}
+	start := make(chan struct{})
+	done := make(chan error, 32)
+	for i := range 32 {
+		go func() { <-start; done <- run(i) }()
+	}
+	close(start)
+	timeout := time.After(5 * time.Second)
+	for range 32 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-timeout:
+			t.Fatal("concurrent exports stalled")
+		}
+	}
+}
+
+func TestFirstGenerationHandover(t *testing.T) {
+	data := []byte(`{"Format":"atelier/1","Room":"hall","Cut":1,"Batches":[
+		{"Room":"hall","Device":"p","Ticket":"1","Edits":[
+			{"Card":{"Key":"hidden","Gen":1,"Album":"oil"}},
+			{"Card":{"Key":"z","Gen":1,"Album":"ink","Labels":["red","blue","red"]}},
+			{"Card":{"Key":"b","Gen":1,"Album":"ink"}},
+			{"Card":{"Key":"a","Gen":1,"Album":"ink"}}]},
+		{"Room":"hall","Device":"p","Ticket":"2","Edits":[
+			{"Erase":true,"Card":{"Key":"b","Gen":2}}]}
+	]}`)
+	if _, err := desk.Load("different", data); !errors.Is(err, desk.ErrImage) {
+		t.Fatal(err)
+	}
+	d, err := desk.Load("hall", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := desk.View{Room: "hall", Album: "ink"}
+	q := desk.Query{View: v, Limit: 1, Cursor: handoff("p1", `["hall","ink","","0","1","1"]`)}
+	p := checkPage(t, d, q, 1, 1, marked(1, 3, desk.Edit{Card: desk.Card{Key: "b", Gen: 1, Album: "ink"}}))
+	d = reopenRoom(t, d, v.Room)
+	q.Cursor, q.Limit = p.Next, 10
+	checkPage(t, d, q, 1, 0, marked(1, 4, desk.Edit{Card: desk.Card{Key: "a", Gen: 1, Album: "ink"}}))
+	q.Cursor, q.Base = "", 1
+	checkPage(t, d, q, 2, 0, marked(2, 1, withdraw("b", 2)))
+	q.Base = 2
+	checkPage(t, d, q, 2, 0)
+	s, err := d.Preview(v, 1)
+	if err != nil || s.Rev != 1 || len(s.Cards) != 3 || s.Cards[0].Key != "a" || s.Cards[1].Key != "b" || s.Cards[2].Key != "z" ||
+		!slices.Equal(s.Cards[2].Labels, []string{"blue", "red"}) ||
+		!slices.Equal(s.Sections, []desk.Section{{Album: "ink", First: "a", Count: 3}}) {
+		t.Fatalf("legacy preview %+v, %v", s, err)
+	}
+	s.Cards[2].Labels[0] = "changed"
+	v.Label = "blue"
+	checkPage(t, d, desk.Query{View: v, Limit: 1}, 2, 0, marked(1, 2, desk.Edit{Card: desk.Card{Key: "z", Gen: 1, Album: "ink", Labels: []string{"blue", "red"}}}))
+}

@@ -1,0 +1,213 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestArchivedTicketDirectory(t *testing.T) {
+	a := printEdit("a", 1, "ink", "z", "a", "z")
+	b := printEdit("b", 1, "ink")
+	first := desk.Batch{Room: printView.Room, Device: "floor/one", Ticket: "two", Edits: []desk.Edit{a, b}}
+	second := desk.Batch{Room: printView.Room, Device: "floor", Ticket: "one/two", Edits: []desk.Edit{
+		{Erase: true, Card: desk.Card{Key: "a", Gen: 2}}, printEdit("b", 2, "oil")}}
+	legacy, err := json.Marshal(map[string]any{"Format": "atelier/1", "Room": printView.Room, "Cut": 1, "Batches": []desk.Batch{first, second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := desk.Open(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Edits[0].Card.Labels = []string{"a", "z"}
+	first.Edits[1].Card.Labels = []string{}
+	for _, floor := range []uint64{1, 2, 2} {
+		if err := d.Trim(first.Room, floor); err != nil {
+			t.Fatal(err)
+		}
+		d = reopenPrints(t, d)
+		for _, retry := range []struct {
+			batch desk.Batch
+			want  desk.Receipt
+		}{
+			{first, desk.Receipt{Rev: 1, Added: 2, Live: 2}},
+			{second, desk.Receipt{Rev: 2, Changed: 1, Removed: 1, Live: 1}},
+		} {
+			if got, err := d.Post(retry.batch); err != nil || got != retry.want {
+				t.Fatalf("retry after trim %d got %+v, %v; want %+v", floor, got, err, retry.want)
+			}
+		}
+		wrong := first
+		wrong.Edits = []desk.Edit{first.Edits[1], first.Edits[0]}
+		if _, err := d.Post(wrong); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("reordered retry: %v", err)
+		}
+	}
+	stale := desk.Batch{Room: first.Room, Device: first.Device, Ticket: "fresh", Edits: []desk.Edit{printEdit("new", 1, "ink"), a}}
+	if _, err := d.Post(stale); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("stale resurrection: %v", err)
+	}
+	want := desk.Info{Head: 2, Floor: 2, Live: 1, Keys: 2, Albums: 1, Receipts: 2}
+	if got, err := d.Status(first.Room); err != nil || got != want {
+		t.Fatalf("failed batch changed status: %+v, %v; want %+v", got, err, want)
+	}
+	stale.Edits[1] = printEdit("a", 3, "ink")
+	if got, err := d.Post(stale); err != nil || got != (desk.Receipt{Rev: 3, Added: 2, Live: 3}) {
+		t.Fatalf("corrected batch: %+v, %v", got, err)
+	}
+}
+
+func samePrintDisplay(a, b desk.Sheet) bool {
+	return a.View == b.View && a.Rev == b.Rev && slices.Equal(a.Sections, b.Sections) && slices.EqualFunc(a.Cards, b.Cards, desk.Card.Equal)
+}
+
+func TestReopenDuringFullReplacement(t *testing.T) {
+	d := desk.New()
+	view := desk.View{Room: printView.Room}
+	postPrints(t, d, "before", printEdit("old", 1, "oil"))
+	dock, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := desk.Query{View: view, Limit: 1}
+	if err := dock.Take(printPage(t, d, q)); err != nil {
+		t.Fatal(err)
+	}
+	old := dock.Display()
+	postPrints(t, d, "after", desk.Edit{Erase: true, Card: desk.Card{Key: "old", Gen: 2}}, printEdit("a", 1, "ink"), printEdit("b", 1, "ink"), printEdit("c", 1, "ink"))
+	q, err = dock.Request(1, true)
+	if err != nil || q.Base != 0 {
+		t.Fatal(q, err)
+	}
+	first := printPage(t, d, q)
+	if err := dock.Take(first); err != nil {
+		t.Fatal(err)
+	}
+	restart := func() {
+		t.Helper()
+		data, err := dock.Pause()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dock, err = desk.Resume(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	restart()
+	if got := dock.Display(); !samePrintDisplay(old, got) {
+		t.Fatalf("unfinished replacement changed display: %+v", got)
+	}
+	want := desk.Progress{Rev: 1, Staging: true, Base: 0, End: 2, Cursor: first.Next, Received: 1, Remaining: 2}
+	retry := first.Clone()
+	retry.Rows[0].Card.Labels = []string{}
+	if err := dock.Take(retry); err != nil || dock.Inspect() != want {
+		t.Fatalf("retry after restart: %+v %v", dock.Inspect(), err)
+	}
+	if _, err := dock.Request(2, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("refresh during staging: %v", err)
+	}
+	dock.Discard()
+	restart()
+	if got := dock.Inspect(); got != (desk.Progress{Rev: 1}) || !samePrintDisplay(dock.Display(), old) {
+		t.Fatalf("discard: %+v", got)
+	}
+	if err := dock.Take(first); err != nil || dock.Inspect() != want {
+		t.Fatalf("restarted first page: %+v %v", dock.Inspect(), err)
+	}
+	q, err = dock.Request(1, false)
+	if err != nil || q.Cursor != first.Next || q.Base != 0 || q.Until != 2 {
+		t.Fatal(q, err)
+	}
+	middle := printPage(t, d, q)
+	q.Cursor = middle.Next
+	last := printPage(t, d, q)
+	if err := dock.Take(last); !errors.Is(err, desk.ErrOrder) || dock.Inspect() != want {
+		t.Fatalf("skipped page: %+v %v", dock.Inspect(), err)
+	}
+	if err := dock.Take(middle); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	changed := middle.Clone()
+	changed.Rows[0].Card.Title = "changed"
+	if err := dock.Take(changed); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("altered replay: %v", err)
+	}
+	if err := dock.Take(middle); err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(last); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if err := dock.Take(last); err != nil {
+		t.Fatalf("last page replay: %v", err)
+	}
+	modified := last.Clone()
+	modified.Rows[0].At.Pos++
+	if err := dock.Take(modified); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("altered tail replay: %v", err)
+	}
+	expected, err := d.Preview(view, 2)
+	if err != nil || !samePrintDisplay(dock.Display(), expected) || dock.Inspect() != (desk.Progress{Rev: 2}) {
+		t.Fatalf("completed replacement: %+v %+v %v", dock.Display(), dock.Inspect(), err)
+	}
+}
+
+func TestParallelFrozenPages(t *testing.T) {
+	d := desk.New()
+	var edits []desk.Edit
+	for i := 0; i < 37; i++ {
+		edits = append(edits, printEdit(fmt.Sprint(i), 1, "ink", "paper"))
+	}
+	postPrints(t, d, "initial", edits...)
+	p := printPage(t, d, desk.Query{View: printView, Limit: 1})
+	start := make(chan struct{})
+	results := make(chan error, 32)
+	for lane := 0; lane < 32; lane++ {
+		go func() {
+			<-start
+			q := desk.Query{View: printView, Limit: 1 + lane%9, Cursor: p.Next}
+			for i := 1; i < len(edits); {
+				page, err := d.Pull(q)
+				wantLen := min(len(edits)-i, q.Limit)
+				if err != nil || page.End != 1 || page.Start != q.Cursor || len(page.Rows) != wantLen || page.Remaining != len(edits)-i-wantLen || (page.Next == "") != (page.Remaining == 0) {
+					results <- fmt.Errorf("lane %d position %d: %+v %v", lane, i, page, err)
+					return
+				}
+				for _, row := range page.Rows {
+					if row.Erase || row.At != (desk.Mark{Rev: 1, Pos: i + 1}) || !row.Card.Equal(edits[i].Card) {
+						results <- fmt.Errorf("lane %d position %d got %+v", lane, i, row)
+						return
+					}
+					row.Card.Labels[0] = "unpacked"
+					i++
+				}
+				q.Cursor = page.Next
+			}
+			results <- nil
+		}()
+	}
+	close(start)
+	postPrints(t, d, "replace", printEdit("5", 2, "oil"), printEdit("6", 2, "oil"))
+	if err := d.Trim(printView.Room, 1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for range 32 {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline:
+			t.Fatal("readers did not finish")
+		}
+	}
+}

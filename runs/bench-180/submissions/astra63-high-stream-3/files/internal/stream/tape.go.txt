@@ -1,0 +1,125 @@
+package stream
+
+import (
+	"atelier/desk/internal/contract"
+	"atelier/desk/internal/feed"
+	"bytes"
+	"hash/crc32"
+	"io"
+)
+
+type Handoff struct {
+	At      int64
+	Query   contract.Query
+	Problem string
+}
+
+const (
+	startByte  = 0x1e
+	endByte    = 0x1f
+	maxRecord  = 4128
+	maxPayload = 4096
+)
+
+// Read delivers each record at its closing boundary, even when the next
+// start byte or a read error is the only indication that it ended.
+func Read(r io.Reader, emit func(Handoff) error) error {
+	var buf [8192]byte
+	var offset int64
+	at := int64(-1)
+	// One extra byte distinguishes overflow from an exactly full record.
+	record := make([]byte, 0, maxRecord+1)
+	for {
+		n, readErr := r.Read(buf[:])
+		for i, b := range buf[:n] {
+			if b != startByte && b != endByte {
+				if at >= 0 && len(record) < cap(record) {
+					record = append(record, b)
+				}
+				continue
+			}
+
+			if at >= 0 {
+				if err := emit(decode(at, record, b == endByte)); err != nil {
+					return err
+				}
+				record = record[:0]
+				at = -1
+			}
+			if b == startByte {
+				at = offset + int64(i)
+			}
+		}
+		offset += int64(n)
+		if readErr != nil {
+			if at >= 0 {
+				if err := emit(decode(at, record, false)); err != nil {
+					return err
+				}
+			}
+			if readErr == io.EOF {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+func decode(at int64, record []byte, complete bool) Handoff {
+	h := Handoff{At: at}
+	switch {
+	case len(record) > maxRecord:
+		h.Problem = "size"
+	case !complete:
+		h.Problem = "cut"
+	default:
+		h.Query, h.Problem = parse(record)
+	}
+	return h
+}
+
+func parse(record []byte) (contract.Query, string) {
+	digits, rest, ok := bytes.Cut(record, []byte(":"))
+	if !ok || len(digits) == 0 || (len(digits) > 1 && digits[0] == '0') {
+		return contract.Query{}, "header"
+	}
+	length := 0
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return contract.Query{}, "header"
+		}
+		// Keep validating the field after it grows too large to use.
+		if length <= maxPayload {
+			length = length*10 + int(b-'0')
+		}
+	}
+	check, payload, ok := bytes.Cut(rest, []byte(":"))
+	if !ok || len(check) != 8 {
+		return contract.Query{}, "header"
+	}
+	var sum uint32
+	for _, b := range check {
+		sum <<= 4
+		switch {
+		case '0' <= b && b <= '9':
+			sum |= uint32(b - '0')
+		case 'a' <= b && b <= 'f':
+			sum |= uint32(b - 'a' + 10)
+		default:
+			return contract.Query{}, "header"
+		}
+	}
+	switch {
+	case length > maxPayload:
+		return contract.Query{}, "size"
+	case length != len(payload):
+		return contract.Query{}, "length"
+	case sum != crc32.ChecksumIEEE(payload):
+		return contract.Query{}, "checksum"
+	}
+	q, err := feed.HandoffQuery(payload)
+	if err != nil {
+		return contract.Query{}, "payload"
+	}
+	return q, ""
+}

@@ -1,0 +1,225 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func printEdit(key string, gen uint64, album string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Title: key, Labels: []string{"ink"}}}
+}
+
+func publishPrints(t *testing.T, d *desk.Desk, ticket string, edits ...desk.Edit) {
+	t.Helper()
+	if _, err := d.Post(desk.Batch{Room: "press", Device: "editor", Ticket: ticket, Edits: edits}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reopenPress(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	blob, err := d.Save("press")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := desk.Load("press", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fresh
+}
+
+func sameExportRows(a, b []desk.Change) bool {
+	return slices.EqualFunc(a, b, func(x, y desk.Change) bool { return x.At == y.At && x.Erase == y.Erase && x.Card.Equal(y.Card) })
+}
+
+func cursorText(prefix, body string) string {
+	return prefix + "." + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+func TestFilteredManifestAtShiftChange(t *testing.T) {
+	d := desk.New()
+	v := desk.View{Room: "press", Album: "west", Label: "ink"}
+	put := func(k string, g uint64) desk.Edit { return printEdit(k, g, "west") }
+	move := func(k string, g uint64) desk.Edit { return printEdit(k, g, "east") }
+	a := put("a", 1)
+	publishPrints(t, d, "first", a, put("b", 1), put("steady", 1), move("visitor", 1))
+	a.Card.Labels[0] = "caller"
+	b := put("b", 2)
+	b.Card.Labels = []string{"paper"}
+	publishPrints(t, d, "second", move("a", 2), put("a", 3), b, put("visitor", 2), move("a", 4), move("a", 5), move("visitor", 3), put("new", 1), put("new", 2))
+	publishPrints(t, d, "third", put("last", 7))
+	q := desk.Query{View: v, Base: 1, Limit: 1}
+	p, err := d.Pull(q)
+	dropped := func(k string, g uint64, pos int) desk.Change {
+		return desk.Change{At: desk.Mark{Rev: 2, Pos: pos}, Erase: true, Card: desk.Card{Key: k, Gen: g}}
+	}
+	if err != nil || p.View != v || p.Base != 1 || p.End != 3 || p.Remaining != 3 || p.Start != "" || !strings.HasPrefix(p.Next, "p2.") || !sameExportRows(p.Rows, []desk.Change{dropped("b", 2, 3)}) {
+		t.Fatalf("first page %+v, %v", p, err)
+	}
+	firstCursor := p.Next
+	publishPrints(t, d, "later", put("a", 6), put("last", 8), move("new", 3))
+	if err := d.Trim("press", 1); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPress(t, d)
+	for _, cursor := range []string{firstCursor, cursorText("p1", `["press","west","ink","1","3","1"]`)} {
+		q.Cursor = cursor
+		q.Limit = 2
+		p, err = d.Pull(q)
+		want := []desk.Change{dropped("a", 4, 5), {At: desk.Mark{Rev: 2, Pos: 9}, Card: put("new", 2).Card}}
+		if err != nil || p.View != v || p.Base != 1 || p.End != 3 || p.Start != cursor || p.Remaining != 1 || !strings.HasPrefix(p.Next, "p2.") || !sameExportRows(p.Rows, want) {
+			t.Fatalf("continued %+v, %v", p, err)
+		}
+		p.Rows[1].Card.Labels[0] = "caller"
+		q.Cursor = p.Next
+		q.Until = 3
+		q.Limit = 10
+		p, err = d.Pull(q)
+		if err != nil || p.End != 3 || p.Remaining != 0 || p.Next != "" || p.Start != q.Cursor || !sameExportRows(p.Rows, []desk.Change{{At: desk.Mark{Rev: 3, Pos: 1}, Card: put("last", 7).Card}}) {
+			t.Fatalf("tail %+v, %v", p, err)
+		}
+		q.Until = 0
+	}
+	if err := d.Trim("press", 2); err != nil {
+		t.Fatal(err)
+	}
+	q.Cursor = firstCursor
+	if _, err := d.Pull(q); !errors.Is(err, desk.ErrGap) {
+		t.Fatalf("expired start: %v", err)
+	}
+}
+
+func TestCursorSchemaAndPosition(t *testing.T) {
+	d := desk.New()
+	publishPrints(t, d, "one", printEdit("a", 1, "west"), printEdit("a", 2, "west"), printEdit("b", 1, "west"))
+	q := desk.Query{View: desk.View{Room: "press"}, Limit: 1}
+	const valid = `{ "After":{"Pos":2,"Rev":1},"End":1,"View":{"Room":"press"},"Base":0 }`
+	q.Cursor = cursorText("p2", valid)
+	if p, err := d.Pull(q); err != nil || len(p.Rows) != 1 || p.Rows[0].Card.Key != "b" || p.Start != q.Cursor || p.Next != "" {
+		t.Fatalf("portable mark: %+v %v", p, err)
+	}
+	for _, cursor := range []string{q.Cursor, cursorText("p1", `["press","","","0","1","1"]`)} {
+		for _, wrong := range []desk.Query{
+			{View: q.View, Base: 1, Limit: 1},
+			{View: q.View, Until: 2, Limit: 1},
+			{View: desk.View{Room: "press", Label: "ink"}, Limit: 1},
+			{View: desk.View{Room: "press", Album: "west"}, Limit: 1},
+		} {
+			wrong.Cursor = cursor
+			if _, err := d.Pull(wrong); !errors.Is(err, desk.ErrCursor) {
+				t.Errorf("cursor accepted for different request %+v: %v", wrong, err)
+			}
+		}
+	}
+	for _, r := range [][2]string{
+		{`,"Base":0`, ""}, {`"Base":0`, `"base":0`}, {`"Base":0`, `"Base":null`}, {`"End":1`, `"End":"1"`},
+		{`"End":1`, `"End":1,"End":1`}, {`"Room":"press"`, `"Room":"press","Album":null`}, {`"Room":"press"`, `"Room":"press","x":false`}, {`"Room":"press"`, `"Room":"press","Room":"press"`},
+		{`"Pos":2`, `"Pos":2,"Pos":2`}, {`"Pos":2`, `"Pos":null`}, {`"Pos":2`, `"Pos":1`}, {`"Pos":2`, `"Pos":3`}, {`"Pos":2`, `"pos":2`},
+	} {
+		body := strings.Replace(valid, r[0], r[1], 1)
+		q.Cursor = cursorText("p2", body)
+		if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+			t.Errorf("accepted %s: %v", body, err)
+		}
+	}
+	for _, body := range []string{`["press","","","0","1","0"]`, `["press","","","0","1","2"]`, `["press","","","0","1","01"]`, `["press","","","0","1",1]`, `["press",null,"","0","1","1"]`, `["press","","","0","1"]`} {
+		q.Cursor = cursorText("p1", body)
+		if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+			t.Errorf("accepted %s: %v", body, err)
+		}
+	}
+	for _, prefix := range []string{"p1", "p2"} {
+		body := valid
+		if prefix == "p1" {
+			body = `["press","","","0","1","1"]`
+		}
+		clean := cursorText(prefix, body)
+		for _, br := range []string{"\r", "\n"} {
+			q.Cursor = clean[:5] + br + clean[5:]
+			if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+				t.Errorf("%s with line break: %v", prefix, err)
+			}
+		}
+	}
+	publishPrints(t, d, "two", printEdit("b", 2, "west"))
+	if err := d.Trim("press", 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body string
+		want error
+	}{
+		{valid, desk.ErrGap}, {strings.Replace(valid, `"Pos":2`, `"Pos":3`, 1), desk.ErrGap},
+		{strings.Replace(valid, "press", "east", 1), desk.ErrCursor}, {strings.Replace(valid, `,"Base":0`, "", 1), desk.ErrCursor},
+	} {
+		q.Cursor = cursorText("p2", tc.body)
+		if _, err := d.Pull(q); !errors.Is(err, tc.want) {
+			t.Errorf("expired %s: got %v want %v", tc.body, err, tc.want)
+		}
+	}
+}
+
+func TestPinnedFullExportAcrossCompaction(t *testing.T) {
+	d := desk.New()
+	edits := make([]desk.Edit, 40)
+	for i := range edits {
+		edits[i] = printEdit(fmt.Sprintf("work%02d", 39-i), 1, "west")
+	}
+	publishPrints(t, d, "initial", edits...)
+	q := desk.Query{View: desk.View{Room: "press"}, Limit: 3}
+	first, err := d.Pull(q)
+	if err != nil || first.End != 1 || first.Remaining != 37 || first.Next == "" || len(first.Rows) != 3 {
+		t.Fatalf("first %+v %v", first, err)
+	}
+	publishPrints(t, d, "update", printEdit("work31", 2, "east"), desk.Edit{Erase: true, Card: desk.Card{Key: "work11", Gen: 3}})
+	if err := d.Trim("press", 1); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPress(t, d)
+	done := make(chan error, 32)
+	for lane := 0; lane < 32; lane++ {
+		go func() {
+			query := q
+			query.Cursor = first.Next
+			offset := 3
+			for offset < len(edits) {
+				query.Limit = 1 + (offset+lane)%11
+				p, err := d.Pull(query)
+				n := min(query.Limit, len(edits)-offset)
+				if err != nil || p.End != 1 || p.Base != 0 || p.View != q.View || p.Start != query.Cursor || p.Remaining != len(edits)-offset-n || (p.Next == "") != (p.Remaining == 0) || len(p.Rows) != n {
+					done <- fmt.Errorf("lane %d offset %d page %+v, %v", lane, offset, p, err)
+					return
+				}
+				for j, row := range p.Rows {
+					i := offset + j
+					if row.Erase || row.At != (desk.Mark{Rev: 1, Pos: i + 1}) || !row.Card.Equal(edits[i].Card) {
+						done <- fmt.Errorf("lane %d offset %d row %+v", lane, i, row)
+						return
+					}
+					p.Rows[j].Card.Labels[0] = "caller"
+				}
+				query.Cursor = p.Next
+				offset += n
+			}
+			done <- nil
+		}()
+	}
+	timeout := time.After(5 * time.Second)
+	for range 32 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-timeout:
+			t.Fatal("readers did not finish")
+		}
+	}
+}

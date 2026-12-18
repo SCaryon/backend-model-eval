@@ -1,0 +1,141 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+func tapeRecord(p string) string {
+	return fmt.Sprintf("\x1e%d:%08x:%s\x1f", len(p), crc32.ChecksumIEEE([]byte(p)), p)
+}
+
+func TestHandoffContinuation(t *testing.T) {
+	d := desk.New()
+	for _, key := range []string{"a", "b", "c"} {
+		_, err := d.Post(desk.Batch{Room: "展厅", Device: "d", Ticket: key, Edits: []desk.Edit{{Card: desk.Card{Key: key, Gen: 1, Album: "x"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ prefix, raw string }{
+		{"p1.", " \n" + `["展厅","x","","0","3","1"]` + "\t"},
+		{"p2.", `{"After":{"Pos":1,"Rev":1},"End":3,"Base":0,"View":{"Album":"x","R\u006fom":"展厅"}}`},
+	} {
+		want := desk.Query{View: desk.View{Room: "展厅", Album: "x"}, Until: 3, Limit: 50, Cursor: tc.prefix + base64.RawURLEncoding.EncodeToString([]byte(tc.raw))}
+		input := "外\x1f" + tapeRecord(tc.raw)
+		calls := 0
+		err := desk.ReadHandoff(iotest.OneByteReader(strings.NewReader(input)), func(h desk.Handoff) error {
+			calls++
+			if h != (desk.Handoff{At: 4, Query: want}) {
+				t.Fatalf("handoff = %+v", h)
+			}
+			page, err := d.Pull(h.Query)
+			if err != nil || len(page.Rows) != 2 || page.Rows[0].Card.Key != "b" || page.Rows[1].Card.Key != "c" {
+				t.Fatalf("page = %+v, err = %v", page, err)
+			}
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("calls = %d, err = %v", calls, err)
+		}
+	}
+}
+
+func TestHandoffRecovery(t *testing.T) {
+	var input strings.Builder
+	var want []desk.Handoff
+	add := func(record, problem string) {
+		want = append(want, desk.Handoff{At: int64(input.Len()), Problem: problem})
+		input.WriteString(record)
+	}
+	input.WriteString("noise")
+	add("\x1e"+strings.Repeat("a", 4129), "size")
+	add("\x1e"+strings.Repeat("a", 4128), "cut")
+	add("\x1e"+strings.Repeat("9", 100)+":FFFFFFFF:\x1f", "header")
+	add("\x1e"+strings.Repeat("9", 100)+":00000000:\x1f", "size")
+	add("\x1e01:00000000:x\x1f", "header")
+	add("\x1e1:00000000:\x1f", "length")
+	add("\x1e1:00000000:x\x1f", "checksum")
+	for _, p := range []string{
+		`["r","","","0","1",null]`, `["r","","","00","1","1"]`, `["r","","","0","1","1073741825"]`,
+		`["r","","","1","1","1"]`, `["r","","","0","9223372036854775808","1"]`, `[" r","","","0","1","1"]`,
+		"[\"\xff\",\"\",\"\",\"0\",\"1\",\"1\"]",
+	} {
+		add(tapeRecord(p), "payload")
+	}
+	good := `{"View":{"Room":"r"},"Base":1,"End":3,"After":{"Rev":2,"Pos":1}}`
+	for _, change := range [][2]string{{"Room", "room"}, {`"r"`, `"r","R\u006fom":"r"`}, {`"r"`, `"r","Label":null`}, {`"Base":1,`, ""}, {"1,\"End", "1.0,\"End"}, {"Rev\":2", "Rev\":1"}, {"Rev\":2", "Rev\":4"}, {"Pos\":1", "Pos\":65"}, {"Pos\":1", "Pos\":1,\"x\":0"}} {
+		add(tapeRecord(strings.Replace(good, change[0], change[1], 1)), "payload")
+	}
+	add(tapeRecord(good+"{}"), "payload")
+	padded := good + strings.Repeat(" ", 4096-len(good))
+	add(tapeRecord(padded+" "), "size")
+	add(tapeRecord(padded), "")
+	want[len(want)-1].Query = desk.Query{View: desk.View{Room: "r"}, Base: 1, Until: 3, Limit: 50, Cursor: "p2." + base64.RawURLEncoding.EncodeToString([]byte(padded))}
+	add("\x1e", "cut")
+	var got []desk.Handoff
+	err := desk.ReadHandoff(iotest.DataErrReader(strings.NewReader(input.String())), func(h desk.Handoff) error { got = append(got, h); return nil })
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, err %v\nwant %+v", got, err, want)
+	}
+}
+
+type handoffReader func([]byte) (int, error)
+
+func (f handoffReader) Read(b []byte) (int, error) { return f(b) }
+
+func TestHandoffReadOrder(t *testing.T) {
+	failure := errors.New("input")
+	stop := errors.New("callback")
+	for _, abortAt := range []int{0, 1, 2, 3} {
+		calls, reads := 0, 0
+		r := handoffReader(func(b []byte) (int, error) {
+			reads++
+			switch reads {
+			case 1:
+				return copy(b, "\x1e"), nil
+			case 2:
+				return copy(b, "\x1f"), nil
+			case 3:
+				if calls == 1 {
+					return copy(b, "\x1e"), nil
+				}
+			case 4:
+				if calls == 1 {
+					return copy(b, "\x1e"), failure
+				}
+			}
+			return 0, io.ErrUnexpectedEOF
+		})
+		err := desk.ReadHandoff(r, func(h desk.Handoff) error {
+			calls++
+			expected := []desk.Handoff{{Problem: "header"}, {At: 2, Problem: "cut"}, {At: 3, Problem: "cut"}}
+			if calls > 3 || h != expected[calls-1] {
+				t.Fatalf("callback %d: %+v", calls, h)
+			}
+			if calls == abortAt {
+				return stop
+			}
+			return nil
+		})
+		wantCalls, wantErr := abortAt, stop
+		if abortAt == 0 {
+			wantCalls, wantErr = 3, failure
+		}
+		wantReads := 4
+		if abortAt == 1 {
+			wantReads = 2
+		}
+		if calls != wantCalls || reads != wantReads || err != wantErr {
+			t.Fatalf("abort %d: calls %d reads %d error %v", abortAt, calls, reads, err)
+		}
+	}
+}

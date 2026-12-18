@@ -1,0 +1,129 @@
+// Package feed produces complete and incremental delivery manifests.
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"atelier/desk/internal/contract"
+	"cmp"
+	"slices"
+	"sync"
+)
+
+type Range struct {
+	View contract.View
+	Base uint64
+	End  uint64
+}
+
+// Cache belongs to one room. The room read lock keeps the journal stable
+// during construction. Appends cannot change a resolved range. Trim resets
+// the cache under the room write lock before any further lookups.
+type Cache struct {
+	mu       sync.Mutex
+	rows     map[Range][]*catalog.Record
+	fifo     []Range
+	count    int
+	base     uint64
+	snapshot *catalog.Table
+}
+
+func (c *Cache) Reset() {
+	c.rows = nil
+	c.fifo = nil
+	c.count = 0
+	c.snapshot = nil
+}
+
+func (c *Cache) collect(b *book.Book, span Range) ([]*catalog.Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rows, ok := c.rows[span]; ok {
+		return rows, nil
+	}
+	var rows []*catalog.Record
+	if span.Base == 0 {
+		t, err := b.Snap(span.End)
+		if err != nil {
+			return nil, err
+		}
+		rows = t.Select(span.View)
+	} else {
+		if span.Base > span.End || span.End > b.Head() {
+			return nil, contract.ErrGap
+		}
+		if span.Base == span.End {
+			_, err := b.Snap(span.Base)
+			return nil, err
+		}
+		// A nonempty delta always starts before Head, so this table cannot
+		// be the mutable working projection.
+		if c.snapshot == nil || c.base != span.Base {
+			t, err := b.Snap(span.Base)
+			if err != nil {
+				return nil, err
+			}
+			c.base, c.snapshot = span.Base, t
+		}
+		var err error
+		rows, err = delta(b, c.snapshot, span)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(rows, func(a, b *catalog.Record) int {
+		if n := cmp.Compare(a.At.Rev, b.At.Rev); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.At.Pos, b.At.Pos)
+	})
+	// Bound both the number of small selections and the total pointer storage.
+	const maxRows = 512 * 1024
+	if cap(rows) <= maxRows {
+		if c.rows == nil {
+			c.rows = make(map[Range][]*catalog.Record)
+		}
+		for len(c.rows) >= 64 || c.count+cap(rows) > maxRows {
+			old := c.fifo[0]
+			c.fifo = c.fifo[1:]
+			c.count -= cap(c.rows[old])
+			delete(c.rows, old)
+		}
+		c.fifo = append(c.fifo, span)
+		c.rows[span] = rows
+		c.count += cap(rows)
+	}
+	return rows, nil
+}
+
+// Keep the last visible write or the first outside record following it.
+// Re-entry replaces an earlier exit. Keys absent at both ends are omitted.
+func delta(b *book.Book, base *catalog.Table, span Range) ([]*catalog.Record, error) {
+	changed := make(map[string]*catalog.Record)
+	visible := func(r *catalog.Record) bool { return !r.Deleted && span.View.Contains(r.Card) }
+	err := b.Walk(span.Base, span.End, func(r *catalog.Record) {
+		key := r.Card.Key
+		if visible(r) {
+			changed[key] = r
+			return
+		}
+		prior := changed[key]
+		if prior != nil && !visible(prior) {
+			return
+		}
+		initial, ok := base.Lookup(key)
+		if ok && visible(&initial) {
+			changed[key] = r
+		} else {
+			delete(changed, key)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]*catalog.Record, 0, len(changed))
+	for _, r := range changed {
+		rows = append(rows, r)
+	}
+	return rows, nil
+}

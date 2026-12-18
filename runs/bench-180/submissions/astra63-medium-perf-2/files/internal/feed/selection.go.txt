@@ -1,0 +1,118 @@
+// Package feed produces complete and incremental delivery manifests.
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"atelier/desk/internal/contract"
+	"cmp"
+	"slices"
+	"sync"
+)
+
+type Range struct {
+	View contract.View
+	Base uint64
+	End  uint64
+}
+
+// Cache belongs to one room and is dropped under its write lock on Trim.
+// Posts never change a resolved range. Only immutable records escape the
+// cache lock, so pages can be copied concurrently.
+type Cache struct {
+	mu         sync.Mutex
+	rows       map[Range][]*catalog.Record
+	order      []Range
+	count      int
+	historical *catalog.Table
+	rev        uint64
+}
+
+func (c *Cache) snapshot(b *book.Book, rev uint64) (*catalog.Table, error) {
+	if c.historical != nil && c.rev == rev {
+		return c.historical, nil
+	}
+	t, err := b.Snap(rev)
+	// The head table is mutable and may advance between calls.
+	if err == nil && rev != b.Head() {
+		c.historical = t
+		c.rev = rev
+	}
+	return t, err
+}
+
+// Keep the last visible write or the first departure following it.
+// A record outside the view represents a tombstone even for album moves.
+func delta(b *book.Book, span Range, base *catalog.Table) ([]*catalog.Record, error) {
+	changed := make(map[string]*catalog.Record)
+	err := b.Walk(span.Base, span.End, func(r *catalog.Record) {
+		k := r.Card.Key
+		if span.View.Contains(r.Card) {
+			changed[k] = r
+			return
+		}
+		if prev := changed[k]; prev != nil && !span.View.Contains(prev.Card) {
+			return
+		}
+		if initial, ok := base.Lookup(k); ok && span.View.Contains(initial.Card) {
+			changed[k] = r
+		} else {
+			delete(changed, k)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*catalog.Record, 0, len(changed))
+	for _, r := range changed {
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (c *Cache) collect(b *book.Book, span Range) ([]*catalog.Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rows, ok := c.rows[span]; ok {
+		return rows, nil
+	}
+	rev := span.Base
+	if rev == 0 {
+		rev = span.End
+	}
+	t, err := c.snapshot(b, rev)
+	if err != nil {
+		return nil, err
+	}
+	var out []*catalog.Record
+	if span.Base == 0 {
+		out = t.Select(span.View)
+	} else {
+		out, err = delta(b, span, t)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(out, func(a, b *catalog.Record) int {
+		if n := cmp.Compare(a.At.Rev, b.At.Rev); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.At.Pos, b.At.Pos)
+	})
+	// Bound both metadata and pointer storage, retaining at least the newest manifest.
+	const maxRanges = 64
+	const maxRefs = 1 << 20
+	if c.rows == nil {
+		c.rows = make(map[Range][]*catalog.Record)
+	}
+	for len(c.order) > 0 && (len(c.order) >= maxRanges || c.count+cap(out) > maxRefs) {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		c.count -= cap(c.rows[oldest])
+		delete(c.rows, oldest)
+	}
+	c.order = append(c.order, span)
+	c.rows[span] = out
+	c.count += cap(out)
+	return out, nil
+}

@@ -1,0 +1,275 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func exhibit(key string, gen uint64, album string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Labels: []string{"ink"}}}
+}
+
+func commitExhibit(t *testing.T, d *desk.Desk, device, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	r, err := d.Post(desk.Batch{Room: "hall", Device: device, Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func openExhibit(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	data, err := d.Save("hall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := desk.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opened
+}
+
+func readExhibit(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func offlineToken(prefix, body string) string {
+	return prefix + "." + base64.RawURLEncoding.EncodeToString([]byte(body))
+}
+
+func TestSelectedDeltaAfterReopen(t *testing.T) {
+	d := desk.New()
+	commitExhibit(t, d, "a", "1", exhibit("left", 1, "A"), exhibit("stay", 1, "A"))
+	commitExhibit(t, d, "a", "2",
+		exhibit("left", 2, "B"), exhibit("temp", 1, "A"),
+		exhibit("left", 3, "A"), exhibit("temp", 2, "B"),
+		exhibit("left", 4, "B"), exhibit("left", 5, "C"),
+		exhibit("stay", 2, "A"), exhibit("new", 1, "A"),
+	)
+	q := desk.Query{View: desk.View{Room: "hall", Album: "A", Label: "ink"}, Base: 1, Limit: 1}
+	first := readExhibit(t, d, q)
+	want := desk.Change{At: desk.Mark{Rev: 2, Pos: 5}, Erase: true, Card: desk.Card{Key: "left", Gen: 4}}
+	if len(first.Rows) != 1 || first.Rows[0].At != want.At || !first.Rows[0].Erase || !first.Rows[0].Card.Equal(want.Card) || first.Remaining != 2 || first.Next == "" || first.End != 2 {
+		t.Fatal(first)
+	}
+	commitExhibit(t, d, "a", "3", exhibit("new", 2, "B"))
+	if err := d.Trim("hall", 1); err != nil {
+		t.Fatal(err)
+	}
+	d = openExhibit(t, d)
+	for _, cursor := range []string{first.Next, offlineToken("p1", `["hall","A","ink","1","2","1"]`)} {
+		q.Cursor = cursor
+		middle := readExhibit(t, d, q)
+		if middle.End != 2 || middle.Base != 1 || middle.Start != cursor || middle.Remaining != 1 || !strings.HasPrefix(middle.Next, "p2.") || len(middle.Rows) != 1 || middle.Rows[0].At != (desk.Mark{Rev: 2, Pos: 7}) || !reflect.DeepEqual(middle.Rows[0].Card, exhibit("stay", 2, "A").Card) {
+			t.Fatal(middle)
+		}
+		middle.Rows[0].Card.Labels[0] = "damaged"
+		q.Cursor = middle.Next
+		q.Limit = 10
+		last := readExhibit(t, d, q)
+		if last.End != 2 || last.Next != "" || last.Remaining != 0 || len(last.Rows) != 1 || last.Rows[0].At != (desk.Mark{Rev: 2, Pos: 8}) || !reflect.DeepEqual(last.Rows[0].Card, exhibit("new", 1, "A").Card) {
+			t.Fatal(last)
+		}
+		q.Limit = 1
+	}
+	if err := d.Trim("hall", 2); err != nil {
+		t.Fatal(err)
+	}
+	q.Cursor = first.Next
+	if _, err := d.Pull(q); !errors.Is(err, desk.ErrGap) {
+		t.Fatal(err)
+	}
+}
+
+func TestOfflineCursorValidation(t *testing.T) {
+	d := desk.New()
+	commitExhibit(t, d, "d", "1", exhibit("one", 1, "A"), exhibit("two", 1, "A"))
+	q := desk.Query{View: desk.View{Room: "hall"}, Limit: 1}
+	good := `{"View":{"Room":"hall"},"Base":0,"End":1,"After":{"Rev":1,"Pos":1}}`
+	q.Cursor = offlineToken("p2", good)
+	if p := readExhibit(t, d, q); len(p.Rows) != 1 || p.Rows[0].Card.Key != "two" {
+		t.Fatal(p)
+	}
+	for _, pair := range [][2]string{
+		{`"Base":0,`, ""},
+		{`"Base":0`, `"Base":null`},
+		{`"End":1`, `"End":"1"`},
+		{`"Pos":1`, `"pos":1`},
+		{`"Pos":1`, `"Pos":1,"Pos":1`},
+		{`"Room":"hall"`, `"Room":"hall","Other":0`},
+		{`"Pos":1`, `"Pos":2`},
+		{`"Room":"hall"`, `"Room":"elsewhere"`},
+	} {
+		body := strings.Replace(good, pair[0], pair[1], 1)
+		q.Cursor = offlineToken("p2", body)
+		if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+	q.Cursor = offlineToken("p2", good) + "\n"
+	if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+		t.Fatal(err)
+	}
+}
+
+func TestArchivedReceiptAddressAndOrder(t *testing.T) {
+	d := desk.New()
+	a, b := exhibit("a", 1, "A"), exhibit("b", 1, "A")
+	a.Card.Labels = []string{"z", "ink", "ink"}
+	r := commitExhibit(t, d, "a/b", "c", a, b)
+	s := commitExhibit(t, d, "a", "b/c", exhibit("c", 1, "B"))
+	for _, rev := range []uint64{1, 2} {
+		if err := d.Trim("hall", rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d = openExhibit(t, d)
+	a.Card.Labels = []string{"ink", "z"}
+	if got := commitExhibit(t, d, "a/b", "c", a, b); got != r || got.Live != 2 {
+		t.Fatal(got)
+	}
+	if got := commitExhibit(t, d, "a", "b/c", exhibit("c", 1, "B")); got != s || got.Live != 3 {
+		t.Fatal(got)
+	}
+	_, err := d.Post(desk.Batch{Room: "hall", Device: "a/b", Ticket: "c", Edits: []desk.Edit{b, a}})
+	if !errors.Is(err, desk.ErrReused) {
+		t.Fatal(err)
+	}
+}
+
+func TestFullRefreshAcrossShift(t *testing.T) {
+	d := desk.New()
+	commitExhibit(t, d, "d", "1", exhibit("old", 1, "A"))
+	q := desk.Query{View: desk.View{Room: "hall"}, Limit: 1}
+	dock, err := desk.Connect(q.View)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(readExhibit(t, d, q)); err != nil {
+		t.Fatal(err)
+	}
+	commitExhibit(t, d, "d", "2", exhibit("second", 1, "A"), exhibit("third", 1, "A"))
+	p := readExhibit(t, d, q)
+	if p.End != 2 || p.Remaining != 2 || len(p.Rows) != 1 || p.Rows[0].Card.Key != "old" {
+		t.Fatal(p)
+	}
+	if err := dock.Take(p); err != nil {
+		t.Fatal(err)
+	}
+	state, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dock, err = desk.Resume(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := dock.Inspect()
+	if !progress.Staging || progress.Rev != 1 || progress.Base != 0 || progress.End != 2 || progress.Received != 1 || progress.Remaining != 2 || progress.Cursor != p.Next {
+		t.Fatal(progress)
+	}
+	if err := dock.Take(p); err != nil {
+		t.Fatal(err)
+	}
+	altered := p
+	altered.Rows = append([]desk.Change{}, p.Rows...)
+	altered.Rows[0].Card.Title = "wrong"
+	if err := dock.Take(altered); !errors.Is(err, desk.ErrOrder) {
+		t.Fatal(err)
+	}
+	if got := dock.Display(); got.Rev != 1 || len(got.Cards) != 1 || got.Cards[0].Key != "old" || dock.Inspect() != progress {
+		t.Fatal(got, dock.Inspect())
+	}
+	commitExhibit(t, d, "d", "3", exhibit("second", 2, "B"))
+	if err := d.Trim("hall", 2); err != nil {
+		t.Fatal(err)
+	}
+	d = openExhibit(t, d)
+	q.Cursor = p.Next
+	q.Limit = 2
+	p = readExhibit(t, d, q)
+	if p.Start != q.Cursor || p.Next != "" || p.End != 2 || len(p.Rows) != 2 || p.Rows[0].Card.Key != "second" || p.Rows[0].Card.Gen != 1 || p.Rows[1].Card.Key != "third" {
+		t.Fatal(p)
+	}
+	if err := dock.Take(p); err != nil {
+		t.Fatal(err)
+	}
+	state, err = dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dock, err = desk.Resume(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dock.Take(p); err != nil {
+		t.Fatal(err)
+	}
+	want, err := d.Preview(q.View, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dock.Display(); !reflect.DeepEqual(got, want) {
+		t.Fatal(got, want)
+	}
+	dock.Discard()
+	if err := dock.Take(p); !errors.Is(err, desk.ErrOrder) {
+		t.Fatal(err)
+	}
+}
+
+func TestParallelManifestOwnership(t *testing.T) {
+	d := desk.New()
+	commitExhibit(t, d, "writer", "1", exhibit("blue", 1, "A"), exhibit("red", 1, "B"))
+	q := desk.Query{View: desk.View{Room: "hall"}, Limit: 1}
+	first := readExhibit(t, d, q)
+	if first.Remaining != 1 || first.Next == "" {
+		t.Fatal(first)
+	}
+	commitExhibit(t, d, "writer", "2", exhibit("red", 2, "A"))
+	for lane := 0; lane < 32; lane++ {
+		t.Run(strconv.Itoa(lane), func(t *testing.T) {
+			t.Parallel()
+			query := q
+			want := exhibit("red", 2, "A").Card
+			end := uint64(2)
+			switch lane % 4 {
+			case 0:
+				query.Cursor = first.Next
+				want = exhibit("red", 1, "B").Card
+				end = 1
+			case 1:
+				query.Base = 1
+			case 2:
+				query.View.Album = "A"
+				query.View.Label = "ink"
+				query.Base = 1
+			case 3:
+				query.Until = 1
+				query.View.Album = "B"
+				end = 1
+				want = exhibit("red", 1, "B").Card
+			}
+			for i := 0; i < 3; i++ {
+				p := readExhibit(t, d, query)
+				if p.View != query.View || p.Start != query.Cursor || p.Base != query.Base || p.End != end || p.Remaining != 0 || p.Next != "" || len(p.Rows) != 1 || p.Rows[0].Erase || !p.Rows[0].Card.Equal(want) {
+					t.Fatal(p)
+				}
+				p.Rows[0].Card.Labels[0] = "edited by caller"
+				p.Rows[0].Card.Key = "other"
+			}
+		})
+	}
+}

@@ -1,0 +1,130 @@
+// Package feed produces complete and incremental delivery manifests.
+package feed
+
+import (
+	"atelier/desk/internal/book"
+	"atelier/desk/internal/catalog"
+	"atelier/desk/internal/contract"
+	"cmp"
+	"slices"
+	"sync"
+)
+
+type Range struct {
+	View contract.View
+	Base uint64
+	End  uint64
+}
+
+// A manifest only borrows immutable records. An out-of-view record denotes
+// the edit that caused an exit, even if that edit was a put in another album.
+type manifest []*catalog.Record
+
+func order(a, b *catalog.Record) int {
+	if n := cmp.Compare(a.At.Rev, b.At.Rev); n != 0 {
+		return n
+	}
+	return cmp.Compare(a.At.Pos, b.At.Pos)
+}
+
+// Cache belongs to one room and is discarded on trim. A resolved range
+// never changes on append. Serialize cold builds to bound scratch space.
+type Cache struct {
+	mu      sync.Mutex
+	lists   map[Range]manifest
+	queue   []Range
+	slots   int
+	baseRev uint64
+	base    *catalog.Table
+}
+
+func (c *Cache) remember(span Range, rows manifest) {
+	// Bound both pointer storage (4 MiB on 64-bit) and sparse selections.
+	const maxSlots = 1 << 19
+	if cap(rows) > maxSlots {
+		return
+	}
+	if c.lists == nil {
+		c.lists = make(map[Range]manifest)
+	}
+	for len(c.queue) >= 128 || c.slots+cap(rows) > maxSlots {
+		old := c.queue[0]
+		c.queue = c.queue[1:]
+		c.slots -= cap(c.lists[old])
+		delete(c.lists, old)
+	}
+	c.lists[span] = rows
+	c.queue = append(c.queue, span)
+	c.slots += cap(rows)
+}
+
+func (c *Cache) collect(b *book.Book, span Range) (manifest, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rows, ok := c.lists[span]; ok {
+		return rows, nil
+	}
+	var rows manifest
+	if span.Base == 0 {
+		all := Range{View: contract.View{Room: span.View.Room}, End: span.End}
+		if source, ok := c.lists[all]; ok {
+			for _, r := range source {
+				if span.View.Contains(r.Card) {
+					rows = append(rows, r)
+				}
+			}
+			c.remember(span, rows)
+			return rows, nil
+		}
+		t, err := b.Snap(span.End)
+		if err != nil {
+			return nil, err
+		}
+		rows = t.Select(span.View)
+	} else if span.Base < span.End {
+		// Only cache a historical snapshot, never the mutable head.
+		if c.baseRev != span.Base {
+			t, err := b.Snap(span.Base)
+			if err != nil {
+				return nil, err
+			}
+			c.baseRev, c.base = span.Base, t
+		}
+		var err error
+		rows, err = delta(b, span, c.base)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(rows, order)
+	c.remember(span, rows)
+	return rows, nil
+}
+
+func delta(b *book.Book, span Range, base *catalog.Table) (manifest, error) {
+	changed := make(map[string]*catalog.Record)
+	err := b.Walk(span.Base, span.End, func(r *catalog.Record) {
+		key := r.Card.Key
+		if span.View.Contains(r.Card) {
+			changed[key] = r
+			return
+		}
+		// Repeated edits outside the view must not move an exit mark.
+		if last := changed[key]; last != nil && !span.View.Contains(last.Card) {
+			return
+		}
+		if first, ok := base.Lookup(key); ok && span.View.Contains(first.Card) {
+			changed[key] = r
+		} else {
+			delete(changed, key)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows := make(manifest, 0, len(changed))
+	for _, r := range changed {
+		rows = append(rows, r)
+	}
+	return rows, nil
+}

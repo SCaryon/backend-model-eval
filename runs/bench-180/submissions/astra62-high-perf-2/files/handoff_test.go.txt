@@ -1,0 +1,177 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/json"
+	"errors"
+	"slices"
+	"testing"
+)
+
+func TestArchivedReceiptIdentityAndAtomicRetry(t *testing.T) {
+	live := printEdit("z", 1, "west")
+	live.Card.Labels = []string{"z", "a", "z"}
+	other := printEdit("k", 1, "east")
+	other.Card.Labels = nil
+	first := desk.Batch{Room: "press", Device: "unit/a", Ticket: "b", Edits: []desk.Edit{live, other}}
+	erase := desk.Edit{Card: desk.Card{Key: "z", Gen: 2}, Erase: true}
+	second := desk.Batch{Room: "press", Device: "unit", Ticket: "a/b", Edits: []desk.Edit{erase, printEdit("k", 4, "west")}}
+	raw, err := json.Marshal(struct {
+		Format, Room string
+		Cut          int
+		Batches      []desk.Batch
+	}{"atelier/1", "press", 1, []desk.Batch{first, second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := desk.Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishPrints(t, d, "third", printEdit("j", 9, "west"), printEdit("k", 5, "east"))
+	for _, cut := range []uint64{2, 3} {
+		if err := d.Trim("press", cut); err != nil {
+			t.Fatal(err)
+		}
+		d = reopenPress(t, d)
+		first.Edits[0].Card.Labels = []string{"a", "z"}
+		first.Edits[1].Card.Labels = []string{}
+		for _, tc := range []struct {
+			b desk.Batch
+			r desk.Receipt
+		}{
+			{first, desk.Receipt{Rev: 1, Added: 2, Live: 2}},
+			{second, desk.Receipt{Rev: 2, Removed: 1, Changed: 1, Live: 1}},
+		} {
+			got, err := d.Post(tc.b)
+			if err != nil || got != tc.r {
+				t.Fatalf("receipt after cut %d: %+v %v", cut, got, err)
+			}
+		}
+		swapped := first
+		swapped.Edits = []desk.Edit{other, first.Edits[0]}
+		if _, err := d.Post(swapped); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("reordered replay: %v", err)
+		}
+	}
+	bad := desk.Batch{Room: "press", Device: "editor", Ticket: "retry", Edits: []desk.Edit{printEdit("q", 1, "west"), printEdit("z", 2, "west")}}
+	if _, err := d.Post(bad); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("tombstone generation: %v", err)
+	}
+	info, err := d.Status("press")
+	if err != nil || info != (desk.Info{Head: 3, Floor: 3, Keys: 3, Live: 2, Receipts: 3, Albums: 2}) {
+		t.Fatalf("failed batch changed state: %+v %v", info, err)
+	}
+	bad.Edits[1].Card.Gen = 3
+	if got, err := d.Post(bad); err != nil || got != (desk.Receipt{Rev: 4, Added: 2, Live: 4}) {
+		t.Fatalf("corrected batch: %+v %v", got, err)
+	}
+}
+
+func sameExhibit(a, b desk.Sheet) bool {
+	return a.View == b.View && a.Rev == b.Rev && slices.Equal(a.Sections, b.Sections) && slices.EqualFunc(a.Cards, b.Cards, desk.Card.Equal)
+}
+
+func TestFullRefreshSurvivesViewerRestart(t *testing.T) {
+	d := desk.New()
+	old := printEdit("old", 1, "west")
+	old.Card.Labels = nil
+	publishPrints(t, d, "initial", old)
+	view := desk.View{Room: "press"}
+	viewer, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull := func(q desk.Query) desk.Page {
+		t.Helper()
+		p, err := d.Pull(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	take := func(p desk.Page) {
+		t.Helper()
+		if err := viewer.Take(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restart := func() {
+		t.Helper()
+		state, err := viewer.Pause()
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewer, err = desk.Resume(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	take(pull(desk.Query{View: view, Limit: 1}))
+	prior := viewer.Display()
+	unlabelled := printEdit("a", 1, "west")
+	unlabelled.Card.Labels = nil
+	publishPrints(t, d, "replace", desk.Edit{Erase: true, Card: desk.Card{Key: "old", Gen: 2}}, printEdit("c", 1, "west"), unlabelled, printEdit("b", 1, "east"))
+	q, err := viewer.Request(1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pull(q)
+	take(first)
+	restart()
+	progress := desk.Progress{Rev: 1, Base: 0, End: 2, Received: 1, Remaining: 2, Cursor: first.Next, Staging: true}
+	check := func() {
+		t.Helper()
+		if got := viewer.Inspect(); got != progress || !sameExhibit(viewer.Display(), prior) {
+			t.Fatalf("staging %+v, display %+v", got, viewer.Display())
+		}
+	}
+	check()
+	take(first)
+	check()
+	if _, err := viewer.Request(1, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("full request while staging: %v", err)
+	}
+	forged := first
+	forged.Rows = slices.Clone(first.Rows)
+	forged.Rows[0].Card.Title += "!"
+	if err := viewer.Take(forged); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed retransmission: %v", err)
+	}
+	check()
+	viewer.Discard()
+	restart()
+	if viewer.Inspect() != (desk.Progress{Rev: 1}) || !sameExhibit(viewer.Display(), prior) {
+		t.Fatalf("discard after restart: %+v", viewer.Inspect())
+	}
+	take(first)
+	check()
+	q, err = viewer.Request(1, false)
+	if err != nil || q != (desk.Query{View: view, Until: 2, Cursor: first.Next, Limit: 1}) {
+		t.Fatalf("continuation %+v %v", q, err)
+	}
+	middle := pull(q)
+	q.Cursor = middle.Next
+	tail := pull(q)
+	if err := viewer.Take(tail); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("skipped page: %v", err)
+	}
+	check()
+	take(middle)
+	restart()
+	if len(middle.Rows) != 1 || middle.Rows[0].Card.Key != "a" {
+		t.Fatalf("unexpected middle page %+v", middle)
+	}
+	middle.Rows[0].Card.Labels = []string{}
+	take(middle)
+	take(tail)
+	restart()
+	take(tail)
+	want, err := d.Preview(view, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if viewer.Inspect() != (desk.Progress{Rev: 2}) || !sameExhibit(viewer.Display(), want) {
+		t.Fatalf("completed display %+v progress %+v", viewer.Display(), viewer.Inspect())
+	}
+}

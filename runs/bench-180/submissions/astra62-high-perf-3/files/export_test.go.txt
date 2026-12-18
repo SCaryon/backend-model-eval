@@ -1,0 +1,172 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/base64"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var printView = desk.View{Room: "loft", Album: "ink", Label: "paper"}
+
+func printEdit(key string, gen uint64, album string, labels ...string) desk.Edit {
+	return desk.Edit{Card: desk.Card{Key: key, Gen: gen, Album: album, Labels: labels, Title: key, Rank: -int(gen)}}
+}
+
+func postPrints(t *testing.T, d *desk.Desk, ticket string, edits ...desk.Edit) desk.Receipt {
+	t.Helper()
+	rc, err := d.Post(desk.Batch{Room: printView.Room, Device: "press", Ticket: ticket, Edits: edits})
+	if err != nil {
+		t.Fatalf("Post(%q): %v", ticket, err)
+	}
+	return rc
+}
+
+func printPage(t *testing.T, d *desk.Desk, q desk.Query) desk.Page {
+	t.Helper()
+	p, err := d.Pull(q)
+	if err != nil {
+		t.Fatalf("Pull(%+v): %v", q, err)
+	}
+	if p.View != q.View || p.Base != q.Base || p.Start != q.Cursor || (p.Next == "") != (p.Remaining == 0) {
+		t.Fatalf("unexpected envelope for %+v: %+v", q, p)
+	}
+	return p
+}
+
+func wireCursor(prefix, payload string) string {
+	return prefix + "." + base64.RawURLEncoding.EncodeToString([]byte(payload))
+}
+
+func checkRows(t *testing.T, p desk.Page, end uint64, remaining int, want ...desk.Change) {
+	t.Helper()
+	if p.End != end || p.Remaining != remaining || !slices.EqualFunc(p.Rows, want, func(a, b desk.Change) bool {
+		return a.At == b.At && a.Erase == b.Erase && a.Card.Equal(b.Card)
+	}) {
+		t.Fatalf("got page %+v, want end=%d remaining=%d rows=%+v", p, end, remaining, want)
+	}
+}
+
+func printRow(rev uint64, pos int, edit desk.Edit) desk.Change {
+	return desk.Change{At: desk.Mark{Rev: rev, Pos: pos}, Erase: edit.Erase, Card: edit.Card}
+}
+
+func reopenPrints(t *testing.T, d *desk.Desk) *desk.Desk {
+	t.Helper()
+	blob, err := d.Save(printView.Room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := desk.Open(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opened
+}
+
+func TestSelectedExportsAcrossShift(t *testing.T) {
+	d := desk.New()
+	inside := func(key string, gen uint64) desk.Edit { return printEdit(key, gen, "ink", "paper") }
+	outside := func(key string, gen uint64) desk.Edit { return printEdit(key, gen, "ink", "cloth") }
+	a, b, c, still := inside("a", 1), inside("b", 1), inside("c", 1), inside("still", 1)
+	postPrints(t, d, "start", a, b, c, still, outside("d", 1))
+	q := desk.Query{View: printView, Limit: 1}
+	head := printPage(t, d, q)
+	checkRows(t, head, 1, 3, printRow(1, 1, a))
+	// The caller owns all nested slices, including those in returned pages.
+	head.Rows[0].Card.Labels[0] = "changed"
+	head.Rows[0].Card.Key = "replaced"
+	a.Card.Labels[0] = "changed input"
+	a = inside("a", 1)
+	checkRows(t, printPage(t, d, q), 1, 3, printRow(1, 1, a))
+
+	drop := func(key string, gen uint64) desk.Edit {
+		return desk.Edit{Erase: true, Card: desk.Card{Key: key, Gen: gen}}
+	}
+	postPrints(t, d, "moves", outside("a", 2), inside("a", 3), printEdit("a", 4, "oil", "paper"), outside("a", 5),
+		inside("b", 2), drop("c", 2), inside("d", 2), inside("flash", 1), outside("flash", 2), drop("c", 3))
+	delta := desk.Query{View: printView, Base: 1, Limit: 1}
+	first := printPage(t, d, delta)
+	checkRows(t, first, 2, 3, printRow(2, 3, drop("a", 4)))
+	postPrints(t, d, "next", outside("b", 3), inside("a", 6))
+	if err := d.Trim(printView.Room, 1); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenPrints(t, d)
+	q.Cursor, q.Limit = head.Next, 3
+	checkRows(t, printPage(t, d, q), 1, 0, printRow(1, 2, b), printRow(1, 3, c), printRow(1, 4, still))
+
+	for _, cursor := range []string{first.Next, wireCursor("p1", `["loft","ink","paper","1","2","1"]`)} {
+		delta.Cursor, delta.Limit = cursor, 2
+		middle := printPage(t, d, delta)
+		checkRows(t, middle, 2, 1, printRow(2, 5, inside("b", 2)), printRow(2, 6, drop("c", 2)))
+		if !strings.HasPrefix(middle.Next, "p2.") {
+			t.Fatalf("expected p2 continuation, got %q", middle.Next)
+		}
+		delta.Cursor, delta.Limit = middle.Next, 100
+		checkRows(t, printPage(t, d, delta), 2, 0, printRow(2, 7, inside("d", 2)))
+	}
+	q.Cursor = ""
+	q.Until, q.Limit = 2, 100
+	checkRows(t, printPage(t, d, q), 2, 0, printRow(1, 4, still), printRow(2, 5, inside("b", 2)), printRow(2, 7, inside("d", 2)))
+	q.Until = 0
+	checkRows(t, printPage(t, d, q), 3, 0, printRow(1, 4, still), printRow(2, 7, inside("d", 2)), printRow(3, 2, inside("a", 6)))
+	if err := d.Trim(printView.Room, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pull(delta); !errors.Is(err, desk.ErrGap) {
+		t.Fatalf("retired delta: %v", err)
+	}
+}
+
+func TestPortableCursorValidation(t *testing.T) {
+	d := desk.New()
+	postPrints(t, d, "one", printEdit("a", 1, "ink"), printEdit("skip", 1, "oil"), printEdit("b", 1, "ink"), printEdit("c", 1, "ink"))
+	q := desk.Query{View: desk.View{Room: "loft", Album: "ink"}, Limit: 1}
+	const valid = `{ "After":{"Pos":1,"Rev":1}, "End":1, "View":{"Album":"ink","Room":"loft"}, "Base":0 }`
+	const old = `["loft","ink","","0","1","1"]`
+	for _, token := range []string{wireCursor("p2", valid), wireCursor("p1", old)} {
+		q.Cursor = token
+		p := printPage(t, d, q)
+		checkRows(t, p, 1, 1, printRow(1, 3, printEdit("b", 1, "ink")))
+	}
+	invalid := []string{wireCursor("p1", `["loft","ink",null,"0","1","1"]`), wireCursor("p1", `["loft","ink","","0","1",1]`)}
+	for _, count := range []string{"0", "01", "3", "4", "-1", "1.0"} {
+		invalid = append(invalid, wireCursor("p1", strings.TrimSuffix(old, `"1"]`)+`"`+count+`"]`))
+	}
+	for _, replace := range [][2]string{
+		{`"Base":0`, `"base":0`}, {`, "Base":0`, ""}, {`"Base":0`, `"Base":null`},
+		{`"Base":0`, `"Base":1,"Base":0`}, {`"End":1`, `"End":"1"`},
+		{`"Room":"loft"`, `"Room":"loft","Label":null`}, {`"Room":"loft"`, `"room":"loft"`},
+		{`"Album":"ink"`, `"Album":"oil"`}, {`"Room":"loft"`, `"Room":"loft","Room":"loft"`},
+		{`"Pos":1`, `"Pos":2`}, {`"Pos":1`, `"Pos":4`}, {`"Pos":1`, `"Pos":1,"Pos":1`},
+		{`"Pos":1`, `"Pos":1,"offset":1`}, {`"Rev":1`, `"Rev":null`}, {`"Rev":1`, `"Rev":1.5`},
+	} {
+		invalid = append(invalid, wireCursor("p2", strings.Replace(valid, replace[0], replace[1], 1)))
+	}
+	for _, token := range []string{wireCursor("p2", valid), wireCursor("p1", old)} {
+		for _, s := range []string{"\n", "\r"} {
+			invalid = append(invalid, token[:9]+s+token[9:])
+		}
+	}
+	for _, token := range invalid {
+		q.Cursor = token
+		if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+			t.Errorf("accepted malformed or misplaced cursor %q: %v", token, err)
+		}
+	}
+	postPrints(t, d, "two", printEdit("d", 1, "ink"))
+	if err := d.Trim(q.View.Room, 2); err != nil {
+		t.Fatal(err)
+	}
+	q.Cursor = wireCursor("p2", valid)
+	if _, err := d.Pull(q); !errors.Is(err, desk.ErrGap) {
+		t.Errorf("retired valid range: %v", err)
+	}
+	q.Until = 2
+	if _, err := d.Pull(q); !errors.Is(err, desk.ErrCursor) {
+		t.Errorf("wrong endpoint on retired range: %v", err)
+	}
+}

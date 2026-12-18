@@ -1,0 +1,182 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func sameCard(x, y desk.Card) bool {
+	if !slices.Equal(x.Labels, y.Labels) {
+		return false
+	}
+	x.Labels = nil
+	y.Labels = nil
+	return reflect.DeepEqual(x, y)
+}
+
+func equalDisplay(a, b desk.Sheet) bool {
+	return a.View == b.View && a.Rev == b.Rev && slices.Equal(a.Sections, b.Sections) && slices.EqualFunc(a.Cards, b.Cards, sameCard)
+}
+
+func rebootViewer(t *testing.T, v *desk.Dock) *desk.Dock {
+	t.Helper()
+	blob, err := v.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err = desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestViewerResumesFullReplacement(t *testing.T) {
+	d := desk.New()
+	view := desk.View{Room: "show"}
+	postWorks(t, d, "first", work("old", 1, "front"))
+	q := desk.Query{View: view, Limit: 1}
+	old := exportPage(t, d, q)
+	v, err := desk.Connect(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	take := func(p desk.Page) {
+		t.Helper()
+		if err := v.Take(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	take(old)
+	prior := v.Display()
+	postWorks(t, d, "next", desk.Edit{Erase: true, Card: desk.Card{Key: "old", Gen: 2}},
+		work("a", 1, "front"), work("b", 1, "rear"), work("c", 1, "front"))
+	first := exportPage(t, d, q)
+	if len(first.Rows) != 1 || first.Next == "" {
+		t.Fatal(first)
+	}
+	take(first)
+	v = rebootViewer(t, v)
+	first.Rows[0].Card.Labels = []string{}
+	take(first)
+	want := desk.Progress{Rev: 1, Staging: true, End: 2, Cursor: first.Next, Received: 1, Remaining: 2}
+	if v.Inspect() != want || !equalDisplay(v.Display(), prior) {
+		t.Fatal(v.Inspect(), v.Display())
+	}
+	if _, err := v.Request(2, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatal(err)
+	}
+	v.Discard()
+	v = rebootViewer(t, v)
+	request, err := v.Request(1, false)
+	if err != nil || request != (desk.Query{View: view, Limit: 1, Base: 1}) || !equalDisplay(v.Display(), prior) {
+		t.Fatal(request, v.Display(), err)
+	}
+	take(first)
+	request, err = v.Request(1, false)
+	if err != nil || request != (desk.Query{View: view, Limit: 1, Until: 2, Cursor: first.Next}) {
+		t.Fatal(request, err)
+	}
+	middle := exportPage(t, d, request)
+	take(middle)
+	v = rebootViewer(t, v)
+	take(middle)
+	q.Cursor = middle.Next
+	last := exportPage(t, d, q)
+	changed := middle
+	changed.Rows = slices.Clone(middle.Rows)
+	changed.Rows[0].Card.Title = "other"
+	wrongCount := last
+	wrongCount.Remaining++
+	for _, bad := range []desk.Page{first, changed, wrongCount} {
+		if err := v.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Fatal(bad, err)
+		}
+	}
+	if !equalDisplay(v.Display(), prior) || v.Inspect().Received != 2 {
+		t.Fatal(v.Inspect(), v.Display())
+	}
+	take(last)
+	v = rebootViewer(t, v)
+	take(last)
+	display, err := d.Preview(view, 2)
+	if err != nil || !equalDisplay(v.Display(), display) || v.Inspect() != (desk.Progress{Rev: 2}) {
+		t.Fatal(v.Display(), v.Inspect(), err)
+	}
+}
+
+func TestConcurrentPinnedExports(t *testing.T) {
+	d := desk.New()
+	var edits []desk.Edit
+	for i := 0; i < 40; i++ {
+		edits = append(edits, work(strconv.Itoa(i), 1, "wall", "ink"))
+	}
+	postWorks(t, d, "1", edits...)
+	view := desk.View{Room: "show", Label: "ink"}
+	first := exportPage(t, d, desk.Query{View: view, Limit: 3})
+	if first.End != 1 || first.Remaining != 37 || first.Next == "" {
+		t.Fatal(first)
+	}
+	start := make(chan struct{})
+	const readers = 24
+	done := make(chan error, readers+1)
+	for lane := 0; lane < readers; lane++ {
+		go func() {
+			<-start
+			q := desk.Query{View: view, Cursor: first.Next, Limit: 1 + lane%9}
+			for offset := 3; offset < 40; {
+				p, err := d.Pull(q)
+				n := min(q.Limit, 40-offset)
+				if err != nil || p.View != view || p.Base != 0 || p.End != 1 || p.Start != q.Cursor || len(p.Rows) != n || p.Remaining != 40-offset-n || (p.Next == "") != (p.Remaining == 0) {
+					done <- fmt.Errorf("lane %d offset %d: %+v %v", lane, offset, p, err)
+					return
+				}
+				for i, r := range p.Rows {
+					want := desk.Change{At: desk.Mark{Rev: 1, Pos: offset + i + 1}, Card: edits[offset+i].Card}
+					if !reflect.DeepEqual(r, want) {
+						done <- fmt.Errorf("lane %d: got %+v want %+v", lane, r, want)
+						return
+					}
+					p.Rows[i].Card.Labels[0] = "reader"
+				}
+				offset += n
+				q.Cursor = p.Next
+			}
+			done <- nil
+		}()
+	}
+	go func() {
+		<-start
+		for rev := 2; rev <= 9; rev++ {
+			_, err := d.Post(desk.Batch{Room: "show", Device: "other", Ticket: strconv.Itoa(rev), Edits: []desk.Edit{work("7", uint64(rev), "hall")}})
+			if err != nil {
+				done <- err
+				return
+			}
+			if err := d.Trim("show", 1); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	close(start)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for i := 0; i <= readers; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline.C:
+			t.Fatal("concurrent page delivery did not finish")
+		}
+	}
+}

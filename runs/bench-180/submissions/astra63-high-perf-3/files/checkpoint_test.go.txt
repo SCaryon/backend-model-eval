@@ -1,0 +1,234 @@
+package desk_test
+
+import (
+	"atelier/desk"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+)
+
+func TestShiftReceipts(t *testing.T) {
+	d := desk.New()
+	first := desk.Batch{Room: shiftRoom, Device: "press/one", Ticket: "file",
+		Edits: []desk.Edit{printEdit("x", 1), printEdit("y", 1), printEdit("x", 2), withdraw("y", 3), withdraw("y", 4)}}
+	first.Edits[0].Card.Labels = []string{"wall", "paper", "wall"}
+	first.Edits[1].Card.Labels = nil
+	second := desk.Batch{Room: shiftRoom, Device: "press", Ticket: "one/file",
+		Edits: []desk.Edit{printEdit("y", 5), printEdit("z", 1), withdraw("missing", 8)}}
+	r1 := desk.Receipt{Rev: 1, Added: 2, Changed: 1, Removed: 1, Live: 1}
+	r2 := desk.Receipt{Rev: 2, Added: 2, Live: 3}
+	check := func(b desk.Batch, want desk.Receipt) {
+		t.Helper()
+		if got, err := d.Post(b); err != nil || got != want {
+			t.Fatalf("Post(%s,%s) = %+v, %v, want %+v", b.Device, b.Ticket, got, err, want)
+		}
+	}
+	check(first, r1)
+	first.Edits[0].Card.Labels[0] = "mutated"
+	first.Edits[0].Card.Labels = []string{"paper", "wall"}
+	first.Edits[1].Card.Labels = []string{}
+	check(second, r2)
+	postShift(t, d, "removed", withdraw("x", 10), withdraw("y", 6), withdraw("z", 2))
+	for _, floor := range []uint64{1, 2, 3} {
+		if err := d.Trim(shiftRoom, floor); err != nil {
+			t.Fatal(err)
+		}
+		d = reopenShift(t, d)
+		check(first, r1)
+		check(second, r2)
+		swapped := first
+		swapped.Edits = append([]desk.Edit(nil), first.Edits...)
+		swapped.Edits[0], swapped.Edits[1] = swapped.Edits[1], swapped.Edits[0]
+		if _, err := d.Post(swapped); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("reordered ticket after trim %d: %v", floor, err)
+		}
+		changed := second
+		changed.Edits = append([]desk.Edit(nil), second.Edits...)
+		changed.Edits[0].Card.Title += "!"
+		if _, err := d.Post(changed); !errors.Is(err, desk.ErrReused) {
+			t.Fatalf("modified ticket after trim %d: %v", floor, err)
+		}
+		want := desk.Info{Head: 3, Floor: floor, Keys: 4, Receipts: 3, Retained: 3 - int(floor)}
+		if got, err := d.Status(shiftRoom); err != nil || got != want {
+			t.Fatalf("status = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	bad := desk.Batch{Room: shiftRoom, Device: "press", Ticket: "next", Edits: []desk.Edit{printEdit("new", 1), printEdit("missing", 8)}}
+	if _, err := d.Post(bad); !errors.Is(err, desk.ErrStale) {
+		t.Fatalf("forgotten tombstone: %v", err)
+	}
+	bad.Edits[1].Card.Gen++
+	check(bad, desk.Receipt{Rev: 4, Added: 2, Live: 2})
+	first.Room = "other"
+	check(first, r1)
+}
+
+func TestShiftTicketIdentity(t *testing.T) {
+	d := desk.New()
+	var batches []desk.Batch
+	for _, sep := range []string{":", "|", "/"} {
+		batches = append(batches,
+			desk.Batch{Room: shiftRoom, Device: "a" + sep + "b", Ticket: "c"},
+			desk.Batch{Room: shiftRoom, Device: "a", Ticket: "b" + sep + "c"})
+	}
+	for i := range batches {
+		b := &batches[i]
+		b.Edits = []desk.Edit{printEdit(b.Device+" "+b.Ticket, 1)}
+		if _, err := d.Post(*b); err != nil {
+			t.Fatal(b, err)
+		}
+	}
+	if err := d.Trim(shiftRoom, uint64(len(batches))); err != nil {
+		t.Fatal(err)
+	}
+	d = reopenShift(t, d)
+	for i, b := range batches {
+		want := desk.Receipt{Rev: uint64(i + 1), Added: 1, Live: i + 1}
+		if got, err := d.Post(b); err != nil || got != want {
+			t.Errorf("ticket (%q,%q) = %+v, %v, want %+v", b.Device, b.Ticket, got, err, want)
+		}
+	}
+}
+
+func TestShiftFirstFormat(t *testing.T) {
+	b := desk.Batch{Room: shiftRoom, Device: "press", Ticket: "one", Edits: []desk.Edit{printEdit("x", 1), printEdit("y", 1)}}
+	data, err := json.Marshal(map[string]any{
+		"Format": "atelier/1", "Room": shiftRoom, "Cut": 1,
+		"Batches": []desk.Batch{b, {Room: shiftRoom, Device: "press", Ticket: "two", Edits: []desk.Edit{withdraw("x", 2)}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := desk.Load(shiftRoom, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = reopenShift(t, d)
+	if r, err := d.Post(b); err != nil || r != (desk.Receipt{Rev: 1, Added: 2, Live: 2}) {
+		t.Fatal(r, err)
+	}
+	checkRows(t, shiftPage(t, d, desk.Query{View: printView(), Limit: 2}), 2, 0, atEdit(1, 2, printEdit("y", 1)))
+	checkRows(t, shiftPage(t, d, desk.Query{View: printView(), Limit: 2, Base: 1}), 2, 0, atEdit(2, 1, withdraw("x", 2)))
+}
+
+func resumeShift(t *testing.T, dock *desk.Dock) *desk.Dock {
+	t.Helper()
+	blob, err := dock.Pause()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := desk.Resume(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func TestShiftCheckpoint(t *testing.T) {
+	d := shiftHistory(t)
+	v := printView()
+	dock, err := desk.Connect(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	take := func(p desk.Page) {
+		t.Helper()
+		if err := dock.Take(p); err != nil {
+			t.Fatalf("Take(%+v): %v", p, err)
+		}
+	}
+	check := func(want desk.Progress) {
+		t.Helper()
+		if got := dock.Inspect(); got != want {
+			t.Fatalf("progress = %+v, want %+v", got, want)
+		}
+		sheet, err := d.Preview(v, want.Rev)
+		if err != nil || !reflect.DeepEqual(dock.Display(), sheet) {
+			t.Fatalf("display = %+v, want %+v (%v)", dock.Display(), sheet, err)
+		}
+	}
+	take(shiftPage(t, d, desk.Query{View: v, Until: 1, Limit: 10}))
+	check(desk.Progress{Rev: 1})
+	q := desk.Query{View: v, Base: 1, Limit: 2}
+	first := shiftPage(t, d, q)
+	take(first)
+	first.Rows[1].Card.Labels[0] = "spoiled"
+	dock = resumeShift(t, dock)
+	pending := desk.Progress{Rev: 1, Staging: true, Base: 1, End: 2, Received: 2, Remaining: 4, Cursor: first.Next}
+	check(pending)
+	if err := dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed page replay: %v", err)
+	}
+	first = shiftPage(t, d, q)
+	first.Rows[0].Card.Labels = []string{}
+	take(first)
+	check(pending)
+	if _, err := dock.Request(1, true); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("full during staging: %v", err)
+	}
+	q.Until, q.Cursor = 2, first.Next
+	if got, err := dock.Request(2, false); err != nil || got != q {
+		t.Fatal(got, err)
+	}
+	middle := shiftPage(t, d, q)
+	q.Cursor = middle.Next
+	last := shiftPage(t, d, q)
+	reversed := middle.Clone()
+	reversed.Rows[0], reversed.Rows[1] = reversed.Rows[1], reversed.Rows[0]
+	badCount := middle
+	badCount.Remaining++
+	for _, bad := range []desk.Page{last, reversed, badCount} {
+		if err := dock.Take(bad); !errors.Is(err, desk.ErrOrder) {
+			t.Fatalf("invalid continuation accepted: %+v, %v", bad, err)
+		}
+		check(pending)
+	}
+	take(middle)
+	dock = resumeShift(t, dock)
+	take(middle)
+	pending.Received, pending.Remaining, pending.Cursor = 4, 2, middle.Next
+	check(pending)
+	if err := dock.Take(first); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("replay of older page: %v", err)
+	}
+	take(last)
+	dock = resumeShift(t, dock)
+	check(desk.Progress{Rev: 2})
+	take(last)
+	altered := last.Clone()
+	altered.Rows[0].Card.Title += "!"
+	if err := dock.Take(altered); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("changed tail: %v", err)
+	}
+	check(desk.Progress{Rev: 2})
+	dock.Discard()
+	if err := dock.Take(last); !errors.Is(err, desk.ErrOrder) {
+		t.Fatalf("discarded tail: %v", err)
+	}
+
+	postShift(t, d, "new show", printEdit("later", 1))
+	full := shiftPage(t, d, desk.Query{View: v, Limit: 1})
+	take(full)
+	dock = resumeShift(t, dock)
+	refresh := desk.Progress{Rev: 2, Staging: true, End: 3, Received: 1, Remaining: 4, Cursor: full.Next}
+	check(refresh)
+	take(full)
+	check(refresh)
+	dock.Discard()
+	check(desk.Progress{Rev: 2})
+	if q, err := dock.Request(3, false); err != nil || q != (desk.Query{View: v, Base: 2, Limit: 3}) {
+		t.Fatal(q, err)
+	}
+	take(full)
+	check(refresh)
+	take(shiftPage(t, d, desk.Query{View: v, Cursor: full.Next, Limit: 10}))
+	check(desk.Progress{Rev: 3})
+	postShift(t, d, "empty delta", withdraw("absent", 1))
+	empty := shiftPage(t, d, desk.Query{View: v, Base: 3, Limit: 1})
+	checkRows(t, empty, 4, 0)
+	take(empty)
+	dock = resumeShift(t, dock)
+	take(empty)
+	check(desk.Progress{Rev: 4})
+}
