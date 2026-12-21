@@ -1,0 +1,127 @@
+package importexport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/jherrma/caldav-server/internal/domain/addressbook"
+)
+
+type pagedBookRepo struct {
+	stubAddressBookRepo
+	read func(uint, int, int) ([]addressbook.AddressObject, int64, error)
+	t    *testing.T
+}
+
+func (r *pagedBookRepo) ListObjects(ctx context.Context, id uint, limit, offset int, field, order string) ([]addressbook.AddressObject, int64, error) {
+	r.t.Helper()
+	if limit < 1 || limit > 100 || field != "name" || order != "asc" {
+		r.t.Fatalf("unexpected query: limit=%d sort=%s %s", limit, field, order)
+	}
+	return r.read(id, limit, offset)
+}
+
+func TestBackupStreamsCompletePages(t *testing.T) {
+	var dst bytes.Buffer
+	repo := &pagedBookRepo{t: t}
+	repo.books = []addressbook.AddressBook{
+		{ID: 1, Name: "Unreadable"}, {ID: 2, Name: "Partial"}, {ID: 3, Name: "Empty"}, {ID: 4, Name: "Last"},
+	}
+	var wantCards strings.Builder
+	count, previousSize, pages := 0, 0, 0
+	readFailed := errors.New("read failed")
+	repo.read = func(id uint, limit, offset int) ([]addressbook.AddressObject, int64, error) {
+		if id == 4 && offset == 1 && limit == 1 {
+			return nil, 50, nil
+		}
+		if id != 2 && offset != 0 {
+			t.Fatalf("read past short page for book %d at %d", id, offset)
+		}
+		switch id {
+		case 1:
+			return nil, 0, readFailed
+		case 2:
+			if offset != count {
+				t.Fatalf("got offset %d, want %d", offset, count)
+			}
+			if pages > 0 && dst.Len() <= previousSize {
+				t.Fatalf("no downstream progress before offset %d", offset)
+			}
+			previousSize = dst.Len()
+			if pages == 3 {
+				return []addressbook.AddressObject{{VCardData: "incomplete"}}, 0, readFailed
+			}
+			objects := make([]addressbook.AddressObject, limit)
+			for i := range objects {
+				card := fmt.Sprintf("FN:%d", count)
+				ending := []string{"", "\n", "\r\n"}[count%3]
+				objects[i].VCardData = card + ending
+				if ending == "" {
+					ending = "\r\n"
+				}
+				wantCards.WriteString(card + ending)
+				count++
+			}
+			pages++
+			return objects, 0, nil
+		case 3:
+			return nil, 50, nil
+		default:
+			return []addressbook.AddressObject{{VCardData: "last"}}, 50, nil
+		}
+	}
+
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+	if _, err := uc.Execute(context.Background(), 1, &dst); err != nil {
+		t.Fatal(err)
+	}
+	entries := readZipEntries(t, dst.Bytes())
+	var meta ExportMetadata
+	if err := json.Unmarshal([]byte(entries["metadata.json"]), &meta); err != nil {
+		t.Fatal(err)
+	}
+	wantBooks := []AddressBookMetadata{{Name: "Partial", ContactCount: count}, {Name: "Empty"}, {Name: "Last", ContactCount: 1}}
+	if pages != 3 || !reflect.DeepEqual(meta.AddressBooks, wantBooks) {
+		t.Fatalf("pages=%d, metadata=%+v", pages, meta.AddressBooks)
+	}
+	delete(entries, "metadata.json")
+	wantEntries := map[string]string{"addressbooks/Partial.vcf": wantCards.String(), "addressbooks/Empty.vcf": "", "addressbooks/Last.vcf": "last\r\n"}
+	if !reflect.DeepEqual(entries, wantEntries) {
+		t.Fatalf("unexpected files or contents for %v", keysOf(entries))
+	}
+}
+
+type failingDestination struct{ err error }
+
+func (dst failingDestination) Write([]byte) (int, error) { return 0, dst.err }
+
+func TestBackupReportsFinalWriteFailure(t *testing.T) {
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, &stubAddressBookRepo{})
+	want := errors.New("destination closed")
+	name, err := uc.Execute(context.Background(), 1, failingDestination{want})
+	if name != "" || !errors.Is(err, want) {
+		t.Fatalf("got filename %q and error %v", name, err)
+	}
+}
+
+func TestBackupStopsReadingOnPageWriteFailure(t *testing.T) {
+	repo := &pagedBookRepo{t: t}
+	repo.books = []addressbook.AddressBook{{ID: 1, Name: "Contacts"}}
+	repo.read = func(id uint, limit, offset int) ([]addressbook.AddressObject, int64, error) {
+		if offset != 0 {
+			t.Fatalf("read offset %d after destination failed", offset)
+		}
+		return make([]addressbook.AddressObject, limit), 1000, nil
+	}
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+	want := errors.New("page write failed")
+	if _, err := uc.Execute(context.Background(), 1, failingDestination{want}); !errors.Is(err, want) {
+		t.Fatalf("got error %v, want %v", err, want)
+	}
+}

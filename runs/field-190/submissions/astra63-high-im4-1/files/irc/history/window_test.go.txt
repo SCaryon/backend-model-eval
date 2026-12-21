@@ -1,0 +1,148 @@
+package history
+
+import (
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestWindowGrowthAndEviction(t *testing.T) {
+	const window = time.Minute
+	now := easyParse(timeFormat)
+	buf := NewHistoryBuffer(70, window)
+	buf.nowFunc = func() time.Time { return now }
+	checkCapacity := func(want int) {
+		t.Helper()
+		if len(buf.buffer) != want || cap(buf.buffer) != want {
+			t.Fatalf("ring length/capacity = %d/%d, want %d", len(buf.buffer), cap(buf.buffer), want)
+		}
+	}
+	checkCapacity(32)
+	// The first entry expires, but the second is exactly on the boundary.
+	first := now.Add(-window - time.Nanosecond)
+	for i := 0; i < 32; i++ {
+		item := Item{Nick: strconv.Itoa(i)}
+		item.Message.Time = first.Add(time.Duration(i))
+		buf.Add(item)
+	}
+	checkCapacity(32)
+	buf.Add(Item{Nick: "32"})
+	checkCapacity(32)
+	assertEqual(buf.LastDiscarded(), first, t)
+	buf.Add(Item{Type: Tagmsg, Tags: map[string]string{"+typing": "active"}})
+	checkCapacity(32)
+
+	// Grow a wrapped ring, then hit a non-power-of-two limit.
+	for i := 33; i <= 64; i++ {
+		buf.Add(Item{Nick: strconv.Itoa(i)})
+		checkCapacity(64)
+	}
+	items, complete := buf.Between(first, time.Time{}, true, 0)
+	assertEqual(complete, true, t)
+	assertEqual(len(items), 64, t)
+	for i, item := range items {
+		assertEqual(item.Nick, strconv.Itoa(i+1), t)
+	}
+	for i := 65; i <= 71; i++ {
+		buf.Add(Item{Nick: strconv.Itoa(i)})
+		checkCapacity(70)
+	}
+	assertEqual(buf.LastDiscarded(), now.Add(-window), t)
+	items, complete = buf.Between(first, time.Time{}, false, 2)
+	assertEqual(complete, false, t)
+	assertEqual(toNicks(items), []string{"70", "71"}, t)
+
+	now = now.Add(2 * window)
+	assertEqual(len(buf.Latest(0)), 70, t)
+}
+
+func TestWindowResize(t *testing.T) {
+	var buf Buffer
+	buf.Initialize(35, time.Minute)
+	now := easyParse(timeFormat)
+	buf.nowFunc = func() time.Time { return now }
+	for i := 0; i < 35; i++ {
+		buf.Add(Item{Nick: strconv.Itoa(i)})
+	}
+	now = now.Add(2 * time.Minute)
+	buf.Resize(100, time.Minute)
+	buf.Add(Item{Nick: "35"})
+	assertEqual(len(buf.Latest(0)), 35, t)
+	buf.Resize(100, 2*time.Minute)
+	buf.Add(Item{Nick: "36"})
+	assertEqual(len(buf.buffer), 64, t)
+	assertEqual(len(buf.Latest(0)), 36, t)
+	buf.Resize(3, time.Minute)
+	assertEqual(toNicks(buf.Latest(0)), []string{"34", "35", "36"}, t)
+	buf.Resize(4, 0)
+	buf.Add(Item{Nick: "37"})
+	buf.Add(Item{Nick: "38"})
+	assertEqual(toNicks(buf.Latest(0)), []string{"35", "36", "37", "38"}, t)
+	buf.Resize(0, time.Minute)
+	buf.Add(Item{Nick: "ignored"})
+	assertEqual(buf.Enabled(), false, t)
+	buf.Resize(100, time.Minute)
+	assertEqual(len(buf.buffer), 32, t)
+	assertEqual(len(buf.Latest(0)), 0, t)
+}
+
+func TestWindowDiscardOrder(t *testing.T) {
+	now := easyParse(timeFormat).In(time.FixedZone("UTC+8", 8*60*60))
+	buf := NewHistoryBuffer(4, 0)
+	buf.nowFunc = func() time.Time { return now }
+	buf.Add(Item{Nick: "first"})
+	for i := 1; i <= 3; i++ {
+		item := Item{Nick: strconv.Itoa(i)}
+		item.Message.Time = now.Add(-time.Duration(i) * time.Second)
+		buf.Add(item)
+	}
+	// An incoming timestamp far in the future must not age out the oldest item.
+	buf.Resize(10, time.Minute)
+	future := Item{Nick: "future"}
+	future.Message.Time = now.Add(time.Hour)
+	buf.Add(future)
+	assertEqual(len(buf.buffer), 8, t)
+	assertEqual(buf.LastDiscarded(), time.Time{}, t)
+	items := buf.Match(func(item Item) bool {
+		return item.Message.Time.Location() == time.UTC
+	}, true, 0)
+	assertEqual(toNicks(items), []string{"first"}, t)
+
+	// Shrink by insertion order, recording the maximum discarded timestamp.
+	buf.Resize(2, time.Minute)
+	assertEqual(toNicks(buf.Latest(0)), []string{"3", "future"}, t)
+	assertEqual(buf.LastDiscarded(), now.UTC(), t)
+	buf.Add(Item{Nick: "last"})
+	assertEqual(buf.LastDiscarded(), now.UTC(), t)
+	items, complete := buf.Between(now, time.Time{}, true, 0)
+	assertEqual(complete, true, t)
+	assertEqual(toNicks(items), []string{"future"}, t)
+}
+
+func TestWindowConcurrentResize(t *testing.T) {
+	buf := NewHistoryBuffer(100, time.Minute)
+	var wg sync.WaitGroup
+	for _, operation := range []func(){
+		func() { buf.Add(Item{Nick: "message"}) },
+		func() {
+			buf.Latest(3)
+			buf.Between(time.Time{}, time.Time{}, true, 2)
+		},
+		func() {
+			buf.Resize(0, 0)
+			buf.Resize(100, time.Minute)
+		},
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				operation()
+			}
+		}()
+	}
+	wg.Wait()
+	buf.Add(Item{Nick: "final"})
+	assertEqual(toNicks(buf.Latest(1)), []string{"final"}, t)
+}

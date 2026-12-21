@@ -1,0 +1,105 @@
+package importexport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/jherrma/caldav-server/internal/domain/addressbook"
+)
+
+type pageProbe struct {
+	stubAddressBookRepo
+	t        *testing.T
+	dst      *bytes.Buffer
+	lastSize int
+	offsets  []int
+}
+
+func (p *pageProbe) ListObjects(_ context.Context, id uint, limit, offset int, field, order string) ([]addressbook.AddressObject, int64, error) {
+	if limit != 100 || field != "name" || order != "asc" {
+		p.t.Fatalf("unexpected query %d %s %s", limit, field, order)
+	}
+	if id == 2 {
+		if offset != len(p.offsets)*100 || offset > 200 {
+			p.t.Fatalf("unexpected offset %d", offset)
+		}
+		p.offsets = append(p.offsets, offset)
+	}
+	if id == 2 && offset > 0 {
+		if p.dst.Len() <= p.lastSize {
+			p.t.Fatalf("no ZIP progress before offset %d", offset)
+		}
+		p.lastSize = p.dst.Len()
+	}
+	if id == 1 || (id == 2 && offset == 200) {
+		return []addressbook.AddressObject{{VCardData: "discard"}}, 999, io.ErrUnexpectedEOF
+	}
+	if id == 2 {
+		page := make([]addressbook.AddressObject, 100)
+		for i := range page {
+			page[i].VCardData = string(rune('A' + offset/100))
+		}
+		return page, 0, nil
+	}
+	if offset != 0 {
+		p.t.Fatal("read beyond short page")
+	}
+	return p.objects[id], 999, nil
+}
+
+func TestBackupStreamsCompletePages(t *testing.T) {
+	var dst bytes.Buffer
+	repo := &pageProbe{t: t, dst: &dst}
+	repo.books = []addressbook.AddressBook{{ID: 1, Name: "a/b"}, {ID: 2, Name: "a:b"}, {ID: 3, Name: "empty"}, {ID: 4, Name: "a/b"}}
+	repo.objects = map[uint][]addressbook.AddressObject{4: {{VCardData: "one\n"}, {VCardData: "two\r\n"}, {VCardData: "three"}}}
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+	if _, err := uc.Execute(context.Background(), 42, &dst); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(repo.offsets, []int{0, 100, 200}) {
+		t.Fatalf("unexpected offsets %v", repo.offsets)
+	}
+	entries := readZipEntries(t, dst.Bytes())
+	var meta ExportMetadata
+	if err := json.Unmarshal([]byte(entries["metadata.json"]), &meta); err != nil {
+		t.Fatal(err)
+	}
+	delete(entries, "metadata.json")
+	want := map[string]string{
+		"addressbooks/a-b.vcf":   strings.Repeat("A\r\n", 100) + strings.Repeat("B\r\n", 100),
+		"addressbooks/empty.vcf": "",
+		"addressbooks/a-b-2.vcf": "one\ntwo\r\nthree\r\n",
+	}
+	if !reflect.DeepEqual(entries, want) {
+		t.Fatalf("unexpected entries %q", entries)
+	}
+	counts := []AddressBookMetadata{{Name: "a:b", ContactCount: 200}, {Name: "empty"}, {Name: "a/b", ContactCount: 3}}
+	if !reflect.DeepEqual(meta.AddressBooks, counts) {
+		t.Fatalf("unexpected metadata %+v", meta.AddressBooks)
+	}
+}
+
+type failingBackupSink struct{}
+
+func (failingBackupSink) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestBackupOutputErrors(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		repo := &pageProbe{t: t, dst: &bytes.Buffer{}}
+		if full {
+			repo.books = []addressbook.AddressBook{{ID: 2, Name: "full"}}
+		}
+		uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+		// With no books, the small metadata entry stays buffered until Close.
+		_, err := uc.Execute(context.Background(), 42, failingBackupSink{})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("full page %v: got %v", full, err)
+		}
+	}
+}

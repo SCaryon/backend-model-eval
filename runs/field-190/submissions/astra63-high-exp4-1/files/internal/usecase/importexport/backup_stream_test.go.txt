@@ -1,0 +1,177 @@
+package importexport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jherrma/caldav-server/internal/domain/addressbook"
+	"github.com/jherrma/caldav-server/internal/domain/calendar"
+)
+
+type pagedBookRepo struct {
+	stubAddressBookRepo
+	t          *testing.T
+	failAt     map[uint]int
+	offsets    map[uint][]int
+	beforeRead func(uint, int)
+}
+
+func (r *pagedBookRepo) ListObjects(_ context.Context, id uint, limit, offset int, field, order string) ([]addressbook.AddressObject, int64, error) {
+	r.t.Helper()
+	if limit <= 0 || limit > 100 || field != "name" || order != "asc" {
+		r.t.Fatalf("invalid page request: limit=%d sort=%s %s", limit, field, order)
+	}
+	if r.beforeRead != nil {
+		r.beforeRead(id, offset)
+	}
+	if r.offsets == nil {
+		r.offsets = make(map[uint][]int)
+	}
+	r.offsets[id] = append(r.offsets[id], offset)
+	if at, ok := r.failAt[id]; ok && offset == at {
+		return nil, 0, errors.New("page unavailable")
+	}
+	rows := r.objects[id]
+	if offset > len(rows) || len(r.offsets[id]) > len(rows)+1 {
+		r.t.Fatalf("unexpected offset %d for book %d", offset, id)
+	}
+	// A stale total must not truncate the export or inflate the metadata.
+	return rows[offset:min(offset+limit, len(rows))], 1, nil
+}
+
+func backupContacts(n int) ([]addressbook.AddressObject, string) {
+	rows := make([]addressbook.AddressObject, n)
+	var want bytes.Buffer
+	for i := range rows {
+		card := fmt.Sprintf("BEGIN:VCARD\r\nFN:%04d\r\nEND:VCARD", i)
+		rows[i].VCardData = card + []string{"", "\n", "\r\n"}[i%3]
+		want.WriteString(card + []string{"\r\n", "\n", "\r\n"}[i%3])
+	}
+	return rows, want.String()
+}
+
+func checkBookMetadata(t *testing.T, entries map[string]string, want []AddressBookMetadata) ExportMetadata {
+	t.Helper()
+	var meta ExportMetadata
+	if err := json.Unmarshal([]byte(entries["metadata.json"]), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(meta.AddressBooks, want) {
+		t.Fatalf("address book metadata = %+v, want %+v", meta.AddressBooks, want)
+	}
+	return meta
+}
+
+func TestBackupStreamsPagesBeforeNextRead(t *testing.T) {
+	var dst bytes.Buffer
+	rows, want := backupContacts(307)
+	lastSize := 0
+	repo := &pagedBookRepo{
+		t: t,
+		stubAddressBookRepo: stubAddressBookRepo{
+			books:   []addressbook.AddressBook{{ID: 1, Name: "Team"}},
+			objects: map[uint][]addressbook.AddressObject{1: rows},
+		},
+		beforeRead: func(_ uint, offset int) {
+			if offset > 0 && dst.Len() <= lastSize {
+				t.Fatalf("no ZIP output before offset %d (still %d bytes)", offset, dst.Len())
+			}
+			lastSize = dst.Len()
+		},
+	}
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+	before := uc.Filename()
+	name, err := uc.Execute(context.Background(), 42, &dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := time.Parse("caldav-backup-2006-01-02.zip", name); err != nil {
+		t.Fatal(err)
+	}
+	if name != before && name != uc.Filename() {
+		t.Errorf("unexpected filename %q", name)
+	}
+	if !reflect.DeepEqual(repo.offsets[1], []int{0, 100, 200, 300}) {
+		t.Fatalf("offsets = %v", repo.offsets[1])
+	}
+	entries := readZipEntries(t, dst.Bytes())
+	if entries["addressbooks/Team.vcf"] != want {
+		t.Error("vCard data, order or line endings changed")
+	}
+	checkBookMetadata(t, entries, []AddressBookMetadata{{Name: "Team", ContactCount: 307}})
+}
+
+func TestBackupSkipsUnreadableBooksAndKeepsCompletedPages(t *testing.T) {
+	rows, want := backupContacts(200)
+	repo := &pagedBookRepo{
+		t: t,
+		stubAddressBookRepo: stubAddressBookRepo{
+			books: []addressbook.AddressBook{
+				{ID: 1, Name: "a/b"}, {ID: 2, Name: "a:b"},
+				{ID: 3, Name: "a/b"}, {ID: 4, Name: "Last"},
+			},
+			objects: map[uint][]addressbook.AddressObject{2: rows, 4: rows},
+		},
+		failAt: map[uint]int{1: 0, 2: 200},
+	}
+	var dst bytes.Buffer
+	calRepo := &stubCalendarRepo{
+		calendars: []*calendar.Calendar{{ID: 5, Name: "Work"}},
+		objects: map[uint][]*calendar.CalendarObject{
+			5: {{ICalData: "BEGIN:VEVENT\r\nUID:meeting\r\nEND:VEVENT\r\n"}},
+		},
+	}
+	uc := NewBackupExportUseCase(calRepo, repo)
+	if _, err := uc.Execute(context.Background(), 42, &dst); err != nil {
+		t.Fatal(err)
+	}
+	wantOffsets := map[uint][]int{1: {0}, 2: {0, 100, 200}, 3: {0}, 4: {0, 100, 200}}
+	if !reflect.DeepEqual(repo.offsets, wantOffsets) {
+		t.Fatalf("offsets = %v, want %v", repo.offsets, wantOffsets)
+	}
+	entries := readZipEntries(t, dst.Bytes())
+	empty, ok := entries["addressbooks/a-b-2.vcf"]
+	if len(entries) != 5 || !ok || empty != "" || entries["addressbooks/a-b.vcf"] != want || entries["addressbooks/Last.vcf"] != want {
+		t.Fatalf("wrong book contents or names: %v", keysOf(entries))
+	}
+	meta := checkBookMetadata(t, entries, []AddressBookMetadata{
+		{Name: "a:b", ContactCount: 200}, {Name: "a/b"}, {Name: "Last", ContactCount: 200},
+	})
+	if entries["calendars/Work.ics"] == "" || !reflect.DeepEqual(meta.Calendars, []CalendarMetadata{{Name: "Work", EventCount: 1}}) {
+		t.Fatalf("missing calendar or wrong metadata: %+v", meta.Calendars)
+	}
+}
+
+type failedBackupWriter struct{ err error }
+
+func (w failedBackupWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestBackupReportsOutputFailures(t *testing.T) {
+	writeErr := errors.New("destination full")
+	t.Run("during pagination", func(t *testing.T) {
+		rows, _ := backupContacts(201)
+		repo := &pagedBookRepo{t: t, stubAddressBookRepo: stubAddressBookRepo{
+			books:   []addressbook.AddressBook{{ID: 1, Name: "Team"}},
+			objects: map[uint][]addressbook.AddressObject{1: rows},
+		}}
+		uc := NewBackupExportUseCase(&stubCalendarRepo{}, repo)
+		_, err := uc.Execute(context.Background(), 42, failedBackupWriter{writeErr})
+		if !errors.Is(err, writeErr) || len(repo.offsets[1]) != 1 {
+			t.Fatalf("error = %v, reads = %v", err, repo.offsets)
+		}
+	})
+	t.Run("final ZIP flush", func(t *testing.T) {
+		// A metadata-only archive fits in the ZIP writer's buffer until Close.
+		uc := NewBackupExportUseCase(&stubCalendarRepo{}, &stubAddressBookRepo{})
+		_, err := uc.Execute(context.Background(), 42, failedBackupWriter{writeErr})
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("final write error = %v, want %v", err, writeErr)
+		}
+	})
+}

@@ -1,0 +1,359 @@
+// Copyright (c) 2018 Shivaram Lingamneni <slingamn@cs.stanford.edu>
+// released under the MIT license
+
+package history
+
+import (
+	"math/bits"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/oragono/oragono/irc/utils"
+)
+
+type ItemType uint
+
+const (
+	uninitializedItem ItemType = iota
+	Privmsg
+	Notice
+	Join
+	Part
+	Kick
+	Quit
+	Mode
+	Tagmsg
+	Nick
+)
+
+// a Tagmsg that consists entirely of transient tags is not stored
+var transientTags = map[string]bool{
+	"+draft/typing": true,
+	"+typing":       true, // future-proofing
+}
+
+// Item represents an event (e.g., a PRIVMSG or a JOIN) and its associated data
+type Item struct {
+	Type ItemType
+
+	Nick string
+	// this is the uncasefolded account name, if there's no account it should be set to "*"
+	AccountName string
+	// for non-privmsg items, we may stuff some other data in here
+	Message utils.SplitMessage
+	Tags    map[string]string
+	Params  [1]string
+}
+
+// HasMsgid tests whether a message has the message id `msgid`.
+func (item *Item) HasMsgid(msgid string) bool {
+	if item.Message.Msgid == msgid {
+		return true
+	}
+	for _, pair := range item.Message.Wrapped {
+		if pair.Msgid == msgid {
+			return true
+		}
+	}
+	return false
+}
+
+func (item *Item) isStorable() bool {
+	if item.Type == Tagmsg {
+		for name := range item.Tags {
+			if !transientTags[name] {
+				return true
+			}
+		}
+		return false // all tags were blacklisted
+	} else {
+		return true
+	}
+}
+
+type Predicate func(item Item) (matches bool)
+
+// Buffer is a ring buffer holding message/event history for a channel or user
+type Buffer struct {
+	sync.RWMutex
+
+	// ring buffer, see irc/whowas.go for conventions
+	buffer []Item
+	start  int
+	end    int
+
+	lastDiscarded time.Time
+
+	maxSize int
+	window  time.Duration
+	enabled uint32
+	nowFunc func() time.Time
+}
+
+func NewHistoryBuffer(size int, window time.Duration) (result *Buffer) {
+	result = new(Buffer)
+	result.Initialize(size, window)
+	return
+}
+
+const initialWindowSize = 32
+
+func (hist *Buffer) Initialize(size int, window time.Duration) {
+	hist.nowFunc = time.Now
+	hist.maxSize = size
+	hist.window = window
+	capacity := size
+	if window > 0 {
+		capacity = min(size, initialWindowSize)
+	}
+	hist.buffer = make([]Item, capacity)
+	hist.start = -1
+	hist.end = -1
+
+	hist.setEnabled(size)
+}
+
+func (hist *Buffer) setEnabled(size int) {
+	var enabled uint32
+	if size != 0 {
+		enabled = 1
+	}
+	atomic.StoreUint32(&hist.enabled, enabled)
+}
+
+// Enabled returns whether the buffer is currently storing messages
+// (a disabled buffer blackholes everything it sees)
+func (list *Buffer) Enabled() bool {
+	return atomic.LoadUint32(&list.enabled) != 0
+}
+
+// Add adds a history item to the buffer
+func (list *Buffer) Add(item Item) {
+	// fast path without a lock acquisition for when we are not storing history
+	if !list.Enabled() {
+		return
+	}
+
+	if !item.isStorable() {
+		return
+	}
+
+	if item.Message.Time.IsZero() {
+		item.Message.Time = list.nowFunc().UTC()
+	}
+
+	list.Lock()
+	defer list.Unlock()
+	capacity := len(list.buffer)
+	if capacity == 0 { // Resize may have disabled the buffer before we acquired the lock.
+		return
+	}
+	full := list.start >= 0 && list.start == list.end
+	if full && list.window > 0 && capacity < list.maxSize {
+		cutoff := list.nowFunc().Add(-list.window)
+		if !list.buffer[list.start].Message.Time.Before(cutoff) {
+			nextPower := uint(1) << bits.Len(uint(capacity))
+			list.resizeLocked(int(min(nextPower, uint(list.maxSize))))
+		}
+	}
+
+	var pos int
+	if list.start == -1 { // empty
+		pos = 0
+		list.start = 0
+		list.end = 1 % len(list.buffer)
+	} else if list.start != list.end { // partially full
+		pos = list.end
+		list.end = (list.end + 1) % len(list.buffer)
+	} else if list.start == list.end { // full
+		pos = list.end
+		list.end = (list.end + 1) % len(list.buffer)
+		list.start = list.end // advance start as well, overwriting first entry
+		// record the timestamp of the overwritten item
+		list.recordDiscard(pos)
+	}
+
+	list.buffer[pos] = item
+}
+
+// Reverse reverses an []Item, in-place.
+func Reverse(results []Item) {
+	for i, j := 0, len(results)-1; i < j; i, j = i+1, j-1 {
+		results[i], results[j] = results[j], results[i]
+	}
+}
+
+// Between returns all history items with a time `after` <= time <= `before`,
+// with an indication of whether the results are complete or are missing items
+// because some of that period was discarded. A zero value of `before` is considered
+// higher than all other times.
+func (list *Buffer) Between(after, before time.Time, ascending bool, limit int) (results []Item, complete bool) {
+	if !list.Enabled() {
+		return
+	}
+
+	list.RLock()
+	defer list.RUnlock()
+
+	if len(list.buffer) == 0 {
+		return
+	}
+
+	complete = after.Equal(list.lastDiscarded) || after.After(list.lastDiscarded)
+
+	satisfies := func(item Item) bool {
+		return (after.IsZero() || item.Message.Time.After(after)) && (before.IsZero() || item.Message.Time.Before(before))
+	}
+
+	return list.matchInternal(satisfies, ascending, limit), complete
+}
+
+// Match returns all history items such that `predicate` returns true for them.
+// Items are considered in reverse insertion order if `ascending` is false, or
+// in insertion order if `ascending` is true, up to a total of `limit` matches
+// if `limit` > 0 (unlimited otherwise).
+// `predicate` MAY be a closure that maintains its own state across invocations;
+// it MUST NOT acquire any locks or otherwise do anything weird.
+// Results are always returned in insertion order.
+func (list *Buffer) Match(predicate Predicate, ascending bool, limit int) (results []Item) {
+	if !list.Enabled() {
+		return
+	}
+
+	list.RLock()
+	defer list.RUnlock()
+
+	return list.matchInternal(predicate, ascending, limit)
+}
+
+// you must be holding the read lock to call this
+func (list *Buffer) matchInternal(predicate Predicate, ascending bool, limit int) (results []Item) {
+	if list.start == -1 {
+		return
+	}
+
+	var pos, stop int
+	if ascending {
+		pos = list.start
+		stop = list.prev(list.end)
+	} else {
+		pos = list.prev(list.end)
+		stop = list.start
+	}
+
+	for {
+		if predicate(list.buffer[pos]) {
+			results = append(results, list.buffer[pos])
+		}
+		if pos == stop || (limit != 0 && len(results) == limit) {
+			break
+		}
+		if ascending {
+			pos = list.next(pos)
+		} else {
+			pos = list.prev(pos)
+		}
+	}
+
+	// TODO sort by time instead?
+	if !ascending {
+		Reverse(results)
+	}
+	return
+}
+
+// Latest returns the items most recently added, up to `limit`. If `limit` is 0,
+// it returns all items.
+func (list *Buffer) Latest(limit int) (results []Item) {
+	matchAll := func(item Item) bool { return true }
+	return list.Match(matchAll, false, limit)
+}
+
+// LastDiscarded returns the latest time of any entry that was evicted
+// from the ring buffer.
+func (list *Buffer) LastDiscarded() time.Time {
+	list.RLock()
+	defer list.RUnlock()
+
+	return list.lastDiscarded
+}
+
+func (list *Buffer) prev(index int) int {
+	switch index {
+	case 0:
+		return len(list.buffer) - 1
+	default:
+		return index - 1
+	}
+}
+
+func (list *Buffer) next(index int) int {
+	switch index {
+	case len(list.buffer) - 1:
+		return 0
+	default:
+		return index + 1
+	}
+}
+
+// Resize shrinks or expands the buffer
+func (list *Buffer) Resize(size int, window time.Duration) {
+	list.Lock()
+	defer list.Unlock()
+
+	capacity := size
+	if window > 0 {
+		current := list.length()
+		if list.window > 0 {
+			current = len(list.buffer)
+		}
+		capacity = min(size, max(initialWindowSize, current))
+	}
+	list.resizeLocked(capacity)
+	list.window = window
+	list.maxSize = size
+	if list.nowFunc == nil {
+		list.nowFunc = time.Now
+	}
+	list.setEnabled(size)
+}
+
+func (list *Buffer) recordDiscard(pos int) {
+	if timestamp := list.buffer[pos].Message.Time; list.lastDiscarded.Before(timestamp) {
+		list.lastDiscarded = timestamp
+	}
+}
+
+// resizeLocked copies the newest entries in insertion order, unwrapping the ring.
+func (list *Buffer) resizeLocked(size int) {
+	if size == len(list.buffer) {
+		return
+	}
+	newBuffer := make([]Item, size)
+	count := list.length()
+	start := list.start
+	for count > size {
+		list.recordDiscard(start)
+		start = list.next(start)
+		count--
+	}
+	if count == 0 {
+		list.start, list.end = -1, -1
+	} else {
+		copied := copy(newBuffer[:count], list.buffer[start:])
+		copy(newBuffer[copied:count], list.buffer)
+		list.start, list.end = 0, count%size
+	}
+	list.buffer = newBuffer
+}
+
+func (hist *Buffer) length() int {
+	if hist.start == -1 {
+		return 0
+	} else if hist.start < hist.end {
+		return hist.end - hist.start
+	} else {
+		return len(hist.buffer) - (hist.start - hist.end)
+	}
+}

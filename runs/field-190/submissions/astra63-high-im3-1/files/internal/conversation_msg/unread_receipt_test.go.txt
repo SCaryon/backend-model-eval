@@ -1,0 +1,139 @@
+package conversation_msg
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
+)
+
+func TestReceiptRecomputesUnread(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		high, oldRead int64
+		want          int32
+	}{
+		{"stale count and read position", 13, 2, 6},
+		{"same read position", 18, 7, 11},
+		{"read beyond recorded maximum", 6, 5, 0},
+		{"count exceeds storage range", math.MaxInt32 + 10, 2, math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c, d := receiptSetup("chat", tc.high)
+			c.maxSeqRecorder.Set("other", 100)
+			d.state.HasReadSeq = tc.oldRead
+			d.state.MaxSeq = 50
+			d.seen = map[int64]bool{5: false, 6: false, 7: false, 8: false}
+			snapshot := d.state
+			if err := c.doUnreadCount(ctx, &snapshot, 7, []int64{5, 7, 6}); err != nil {
+				t.Fatal(err)
+			}
+			if !d.seen[5] || !d.seen[6] || !d.seen[7] || d.seen[8] {
+				t.Errorf("marked messages = %v", d.seen)
+			}
+			if d.state.UnreadCount != tc.want || d.writes != 1 {
+				t.Errorf("unread = %d, writes = %d, want %d in one write", d.state.UnreadCount, d.writes, tc.want)
+			}
+			if d.changes != 1 || !slices.Equal(d.totals, []int32{tc.want}) || len(c.recvCH) != 0 {
+				t.Errorf("conversation changes = %d, totals = %v, queued = %d", d.changes, d.totals, len(c.recvCH))
+			}
+		})
+	}
+}
+
+func TestReceiptLatestMessageAndReplay(t *testing.T) {
+	ctx := context.Background()
+	c, d := receiptSetup("chat", 7)
+	d.state.UnreadCount = 7
+	d.state.LatestMsg = `{"seq":7,"isRead":false}`
+	d.seen = map[int64]bool{6: false, 7: false}
+	snapshot := d.state
+	if err := c.doUnreadCount(ctx, &snapshot, 7, []int64{7}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.recvCH) != 1 {
+		t.Fatalf("queued updates = %d, want one latest message update", len(c.recvCH))
+	}
+	cmd := <-c.recvCH
+	node := cmd.Value.(common.UpdateConNode)
+	if cmd.Cmd != constant.CmdUpdateConversation || node.ConID != "chat" || node.Action != constant.AddConOrUpLatMsg {
+		t.Fatalf("unexpected update: %+v", cmd)
+	}
+	var latest sdk_struct.MsgStruct
+	if err := json.Unmarshal([]byte(node.Args.(model_struct.LocalConversation).LatestMsg), &latest); err != nil {
+		t.Fatal(err)
+	}
+	if latest.Seq != 7 || !latest.IsRead || !d.seen[7] || d.state.UnreadCount != 0 {
+		t.Fatalf("latest seq = %d, read = %t, marked = %v, unread = %d", latest.Seq, latest.IsRead, d.seen, d.state.UnreadCount)
+	}
+
+	// New messages arrived before a late receipt for the same read position.
+	c.maxSeqRecorder.Set("chat", 10)
+	d.state.UnreadCount = 3
+	snapshot = d.state
+	_ = c.doUnreadCount(ctx, &snapshot, 7, []int64{6, 7})
+	if d.seen[6] || d.state.UnreadCount != 3 || d.writes != 1 {
+		t.Errorf("late receipt changed state: marked = %v, unread = %d, writes = %d", d.seen, d.state.UnreadCount, d.writes)
+	}
+	if d.changes != 1 || !slices.Equal(d.totals, []int32{0}) || len(c.recvCH) != 0 {
+		t.Errorf("conversation changes = %d, totals = %v, queued = %d", d.changes, d.totals, len(c.recvCH))
+	}
+}
+
+func TestConcurrentReceiptReplay(t *testing.T) {
+	c, d := receiptSetup("chat", 10)
+	d.seen[7] = false
+	snapshot := d.state
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := snapshot
+			<-start
+			_ = c.doUnreadCount(context.Background(), &s, 7, []int64{7})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if d.writes != 1 || d.changes != 1 || !slices.Equal(d.totals, []int32{3}) {
+		t.Fatalf("writes = %d, changes = %d, totals = %v", d.writes, d.changes, d.totals)
+	}
+}
+
+func TestReceiptFailureDoesNotPublish(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		high, target int64
+		seqs         []int64
+		rejectMark   bool
+	}{
+		{"empty list", 10, 7, nil, false},
+		{"missing target", 10, 8, []int64{7}, false},
+		{"mark failed", 10, 7, []int64{7}, true},
+		{"unknown maximum", 0, 7, []int64{7}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, d := receiptSetup("chat", tc.high)
+			d.state.LatestMsg = `{"seq":7}`
+			d.seen[7] = false
+			d.rejectMark = tc.rejectMark
+			snapshot := d.state
+			if err := c.doUnreadCount(context.Background(), &snapshot, tc.target, tc.seqs); err == nil {
+				t.Error("expected receipt error")
+			}
+			if d.seen[7] || d.writes != 0 || d.changes != 0 || len(d.totals) != 0 || len(c.recvCH) != 0 {
+				t.Errorf("marked = %v, writes = %d, changes = %d, totals = %v, queued = %d", d.seen, d.writes, d.changes, d.totals, len(c.recvCH))
+			}
+		})
+	}
+}
