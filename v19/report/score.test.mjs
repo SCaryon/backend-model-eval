@@ -24,3 +24,24 @@ test('win and loss on different tasks do not disappear inside a zero net result'
  assert.deepEqual(x.buckets.gain,[tasks[1]])
  assert.deepEqual(x.buckets.lost,[tasks[2]])
 })
+
+import {eligible} from './artifacts.mjs'
+import {explain,buildErrorRow} from './data.mjs'
+test('only an oversized Go test binary is eligible for the separate diagnostic',()=>{
+ const x={problem:['oversize'],missing:0,changed:0,kind:{'go-test-binary':1}}
+ assert(eligible(x))
+ assert(!eligible({...x,problem:[]}))
+ assert(!eligible({...x,kind:{other:1}}))
+ assert(!eligible({...x,missing:1}))
+ assert(!eligible({...x,problem:['oversize','no-new-test']}))
+})
+test('scope errors and extra files remain separately visible',()=>{
+ const msg=explain({status:'scope'},{problems:['missing','no-new-test']},'Go 缓存')
+ assert(msg.includes('缺少原文件')&&msg.includes('未新增测试文件')&&msg.includes('Go 缓存'))
+ assert(!msg.includes('服务或工具异常'))
+})
+test('compiler diagnostics retain the full runs.csv schema',()=>{
+ const row=buildErrorRow({task:'exp3',profile:ids[0],id:'test'},'另验','backtest')
+ assert.equal(row.length,13)
+ assert.equal(row[4],'构建失败')
+})

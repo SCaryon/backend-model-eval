@@ -6,12 +6,12 @@ import {diagnostics,detail} from './artifacts.mjs'
 import {label,compare,totals,mark,backLabel} from './score.mjs'
 
 const issueName={
- scope:'目录或交付范围违规',missing:'服务或工具异常',timeout:'开发超时',
+ scope:'目录或交付范围违规',missing:'缺少原文件',timeout:'开发超时',
  'exam-compile':'独立验收编译失败','self-compile':'带新增测试构建失败',
  'history-incomplete':'既有用例未全部通过','no-running-test':'未发现稳定运行的新增测试',
  'exam-failed':'独立验收未通过','self-failed':'带新增测试验收未通过',race:'数据竞态',resource:'超出运行资源',
  'protected-file':'限定目录以外有改动','oversize':'出现大于 1 MiB 的文件',
- 'no-new-test':'未新增测试文件','no-implementation':'未交实现','missing-file':'缺少原文件','too-many-files':'文件过多',
+ 'no-new-test':'未新增测试文件','no-implementation':'未交实现','too-many-files':'文件过多',
  'invalid-tree':'文件目录无效','unsupported-build':'违反测试或构建要求'
 }
 const kindName={'go-cache':'Go 缓存','go-test-log':'Go 测试日志','go-test-binary':'Go 测试二进制',other:'其他文件'}
@@ -28,8 +28,8 @@ function track(run){
  if(run.image.error)return '编译失败'
  return run.results.every(r=>r.code===0&&!r.oom&&!r.timeout)?'通过':'失败'
 }
-function explain(v,m,files){
- if(v.status==='scope')return files||m.problems.map(k=>issueName[k]||k).join('，')
+export function explain(v,m,files){
+ if(v.status==='scope')return [...m.problems.map(k=>issueName[k]||k),files].filter(Boolean).join('，')
  if(v.status==='missing')return m.reroutes.length?'发生改派':m.failures.join('/')||m.stderrCategory||'型号或工具异常'
  if(v.delivered)return '全部门槛通过'
  return v.issues.map(k=>issueName[k]||k).join('，')
@@ -60,6 +60,9 @@ export function dataset(){
 export function csv(rows){
  return '\uFEFF'+rows.map(row=>row.map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\r\n')+'\r\n'
 }
+export function buildErrorRow(r,source,channel){
+ return [catalog[r.task][0],label(r.profile),r.id,source+' '+channel,'构建失败',null,null,null,null,null,null,null,null]
+}
 export function tables(d){
  const per=[['工单','请求档位','匿名号','提交目录','请求型号','回传型号','CLI','开始 UTC','结束 UTC','开发秒','输入 token','缓存输入','输出 token','推理输出','状态','交付','详情','含自测','独立验收','通过的新测试数','新增测试移植到旧版','附加文件','另验交付','另验说明','另验移植','文件','容器次数含移植','证据 SHA256']]
  const checks=[['工单','档位','匿名号','路径','包','轮次','竞态','退出码','超时','内存溢出','容器运行毫秒','失败用例','镜像']]
@@ -70,7 +73,7 @@ export function tables(d){
    const x=read(p)
    for(const channel of ['self','exam','backtest']){
     const run=x[channel];if(!run)continue
-    if(run.image.error)checks.push([catalog[r.task][0],label(r.profile),r.id,source+' '+channel,'构建失败'])
+    if(run.image.error)checks.push(buildErrorRow(r,source,channel))
     for(const q of run.results){
      const fails=[...q.stdout.matchAll(/^--- FAIL: ([^ ]+)/gm)].map(x=>x[1])
      checks.push([catalog[r.task][0],label(r.profile),r.id,source+' '+channel,q.folder,q.round,q.race,q.code,q.timeout,q.oom,q.ms,fails.join(' / '),run.image.id])
@@ -83,5 +86,6 @@ export function tables(d){
   const k=r.buckets
   pairRows.push([name,r.name,label(r.left),label(r.right),r.n,r.a,r.b,r.delta,k.both.length,k.gain.length,k.lost.length,k.neither.length,k.missing.length,k.gain.join(' '),k.lost.join(' ')])
  }
+ for(const table of [per,checks,pairRows])if(table.some(row=>row.length!==table[0].length))throw Error('inconsistent CSV column count')
  return {'trials.csv':csv(per),'runs.csv':csv(checks),'pairs.csv':csv(pairRows)}
 }

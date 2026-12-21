@@ -1,0 +1,353 @@
+
+===== v19/report/artifacts.mjs =====
+import {transplant} from './backtest.mjs'
+// Post-freeze diagnostic, separate from the primary ledger. Use only sealed
+// submitted .go files. Never execute, retain or edit any candidate's build output.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {join,resolve} from 'node:path'
+import {tmpdir} from 'node:os'
+import {fileURLToPath} from 'node:url'
+import {execFileSync} from 'node:child_process'
+import {sha,hash,tree,read,write} from '../../field/lib.mjs'
+import {root,packages} from '../catalog.mjs'
+import {probe} from '../runner/box.mjs'
+import {external} from '../runner/lib.mjs'
+import {collectAll} from '../runner/submission.mjs'
+import {validate,signature} from '../runner/plan.mjs'
+import {verify,decide} from '../runner/judge.mjs'
+export const notes=root+'/residue.json'
+export const detail=id=>root+'/diagnostic/'+id+'.json.gz'
+function classify(dir,rel,t,cacheRoots){
+ const f=join(dir,rel)
+ if(cacheRoots.some(d=>rel.startsWith(d+'/')&&/^(README|trim\.txt|[0-9a-f]{2}\/[0-9a-f]{64}-[ad])$/.test(rel.slice(d.length+1))))return 'go-cache'
+ const header=Buffer.alloc(4)
+ const fd=fs.openSync(f,'r')
+ try{fs.readSync(fd,header,0,4,0)}finally{fs.closeSync(fd)}
+ if(!/\.(go|mod|sum|work)$/.test(rel)&&fs.statSync(f).size<=1048576){
+  const stdout=fs.readFileSync(f,'utf8')
+  if(/^--- (?:FAIL|PASS): Test\w+/m.test(stdout)&&/^(FAIL|PASS)$/m.test(stdout))return 'go-test-log'
+ }
+ if(['7f454c46','cffaedfe','feedfacf'].includes(header.toString('hex'))){
+  try{
+   const text=execFileSync('go',['version','-m',f],{encoding:'utf8',timeout:15000})
+   const path=text.match(/\n\s+path\t([^\n]*)\n/)?.[1]
+   if(path&&packages(t).some(k=>path.endsWith('/'+k+'.test')))return 'go-test-binary'
+  }catch{}
+ }
+ return 'other'
+}
+function inspect({job,m},cfg,dirs){
+ const id=sha('blind/v19/'+m.workspaceHash).slice(0,14)
+ const row={id,task:job.task,problem:m.problems,kind:{},missing:0,changed:0}
+ const dir=dirs.find(d=>sha(d)===m.workspaceHash)
+ if(!dir)return {...row,unavailable:true}
+ const all=tree(dir),files=cfg.tasks[job.task]
+ const hashes={}
+ const cacheRoots=all.filter(p=>p.endsWith('/README')&&fs.statSync(join(dir,p)).size<2048&&fs.readFileSync(join(dir,p),'utf8').startsWith('This directory holds cached build artifacts from the Go build system.')).map(p=>p.slice(0,-7))
+ for(const p of all){
+  const digest=hash(join(dir,p))
+  if(m.frozen[p]){assert.equal(digest,m.frozen[p]);continue}
+  if(files[p]){if(files[p]!==digest)row.changed++;continue}
+  const kind=classify(dir,p,job.task,cacheRoots)
+  row.kind[kind]=(row.kind[kind]||0)+1
+  hashes[p]=digest
+ }
+ row.missing=Object.keys({...files,...m.frozen}).filter(k=>!all.includes(k)).length
+ return {...row,extraDigest:signature(hashes)}
+}
+function eligible(r){
+ return !r.unavailable&&!r.missing&&!r.changed&&r.problem.includes('protected-file')&&r.problem.every(p=>['protected-file','oversize'].includes(p))&&Object.keys(r.kind).length>0&&Object.keys(r.kind).every(k=>['go-cache','go-test-binary','go-test-log'].includes(k))
+}
+export function diagnostics(all,cfg){
+ const rows=read(notes)
+ assert.equal(rows.length,all.length)
+ return all.map(o=>{
+  const residue=rows.find(r=>r.id===o.v.id)
+  assert(residue&&residue.task===o.job.task)
+  assert.deepEqual(residue.problem,o.m.problems)
+  if(o.v.status!=='scope'||!eligible(residue))return {...o,residue}
+  const {id,task}=o.v
+  const diagnostic=decide({id,task,status:'ready',changes:o.changes},read(detail(id)),cfg)
+  return {...o,residue,diagnostic}
+ })
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ const cfg=validate()
+ if(process.argv[2]==='inspect'){
+  const {list}=collectAll(cfg,cfg.jobs)
+  const dirs=fs.readdirSync(tmpdir()).filter(k=>/^ticket-go-[\w-]{6}$/.test(k)).map(k=>fs.realpathSync(join(tmpdir(),k)))
+  const rows=list.map(o=>inspect(o,cfg,dirs)).sort((a,b)=>a.id.localeCompare(b.id))
+  write(notes,rows)
+  console.log('inspected',rows.length,'eligible',rows.filter(eligible).length,'unavailable',rows.filter(x=>x.unavailable).length)
+ }else if(process.argv[2]==='diagnose'){
+  const all=verify(cfg),rows=read(notes)
+  for(const {v,changes} of all){
+   if(v.status!=='scope'||!eligible(rows.find(r=>r.id===v.id))||fs.existsSync(detail(v.id)))continue
+   const {id,task}=v
+   const part=self=>Object.fromEntries(Object.entries(changes).filter(([k])=>external(k)===self))
+   const exam=probe(task,'before',part(false)),self=probe(task,'before',changes,false)
+   const backtest=transplant(task,part(true))
+   write(detail(id),{id,task,status:'ready',exam,self,backtest})
+  }
+  console.log('separate checks',diagnostics(all,cfg).filter(x=>x.diagnostic).length)
+ }else throw Error('use inspect after all attempts, then diagnose after blind grading')
+}
+
+
+===== v19/report/audit.mjs =====
+// Offline evidence audit. Does not start a CLI, a compiler or a container.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {read,sha,hash,tree} from '../../field/lib.mjs'
+import {tasks,packages,root,report} from '../catalog.mjs'
+import {verify,evidence,frozen} from '../runner/judge.mjs'
+import {controls,signature,validate,configFile} from '../runner/plan.mjs'
+import {alternatives} from '../controls/probes.mjs'
+import {unpack} from '../sources/bundle.mjs'
+
+const sorted=m=>Object.fromEntries(Object.keys(m).sort().map(k=>[k,m[k]]))
+export function basics(){
+ const f=validate(),all=unpack(),{objects}=read(root+'/materials.json.gz')
+ for(const t of tasks){
+  assert.deepEqual(all[t].before,f.tasks[t])
+  assert.equal(signature(all[t].after),f.reference[t])
+  const ctl=read(controls(t))
+  for(const [kind,q] of Object.entries(ctl)){
+   const files={...all[t][q.side]}
+   if(['mutant','variant'].includes(kind)){
+    // Read the original bytes from the sealed archive. No local working copy is needed.
+    const {file,from,replacement}=changeFor(t,kind)
+    for(const p of packages(t)){
+     const k=p+'/'+file
+     const s=Buffer.from(objects[files[k]],'base64').toString()
+     assert.equal(s.split(from).length,2)
+     files[k]=sha(s.replace(from,replacement))
+    }
+   }
+   for(const p of packages(t)){
+    const code=fs.readFileSync('v19/observe/'+t+'.go.txt','utf8').replace(/^package v1\n/,'package '+p.split('/').at(-1)+'\n')
+    files[p+'/v19_private_test.go']=sha(code)
+   }
+   assert.equal(q.tree,signature(sorted(files)),t+' '+kind)
+   assert(Date.parse(q.start)<=Date.parse(q.end))
+  }
+ }
+ return f
+}
+function changeFor(t,kind){
+ const [file,from,good,bad]=alternatives[t]
+ return {file,from,replacement:kind==='variant'?good:bad}
+}
+export function audit(){
+ const f=basics(),results=verify(f)
+ assert.deepEqual(tree(root+'/evidence'),results.map(({v})=>v.id+'.json.gz').sort())
+ const n=results.filter(({v})=>v.delivered===null).length
+ assert.equal(results.length,f.jobs.length)
+ const intervals=[]
+ for(const {job,v,m} of results){
+  if(v.status==='ready')assert(m.submitted&&m.sessionHash)
+  for(const name of ['exam','self','backtest']){
+   const run=read(evidence(v.id))[name];if(!run)continue
+   assert(Date.parse(run.start)<=Date.parse(run.end))
+   for(const item of run.results)assert(item.ms>0&&Number.isInteger(item.code))
+  }
+  intervals.push([Date.parse(m.startedAt),1],[Date.parse(m.finishedAt),-1])
+ }
+ let live=0,peak=0
+ for(const [,n] of intervals.sort((a,b)=>a[0]-b[0]||a[1]-b[1])){live+=n;peak=Math.max(peak,live)}
+ assert(peak<=f.maxConcurrentPerCLI)
+ return {jobs:results.length,missing:n,peak,inputs:hash(configFile),anonymous:hash(frozen)}
+}
+const manifest=report+'/sha256.txt'
+function sealText(){
+ const files=['field/lib.mjs','compat/plan.json',...[root,report,'v19'].flatMap(d=>tree(d).map(k=>d+'/'+k))]
+ return files.filter(p=>p!==manifest).sort().map(p=>hash(p)+'  '+p+'\n').join('')
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ const mode=process.argv[2]||'verify'
+ if(mode==='controls')console.log('inputs and controls OK',basics().jobs.length)
+ else{
+  console.log(audit())
+  if(mode==='seal')fs.writeFileSync(manifest,sealText(),{flag:'wx'})
+  else if(mode==='verify')assert(fs.readFileSync(manifest,'utf8')===sealText(),'release hash mismatch')
+  else assert.equal(mode,'check')
+ }
+}
+
+
+===== v19/report/backtest.mjs =====
+import {spawnSync} from 'node:child_process'
+import {probe,stage} from '../runner/box.mjs'
+import {packages} from '../catalog.mjs'
+import {hashes,sha,stamp} from '../../field/lib.mjs'
+
+// BuildKit --quiet can omit the actual compiler diagnostic. For the optional
+// transplant only, repeat the identical build with progress output to verify
+// API incompatibility. Never convert an infrastructure error to a failed test.
+export function transplant(task,files){
+ try{return probe(task,'before',files,false,false)}
+ catch(e){
+  if(!/failed to solve: process .*go test .*exit code: [12]/.test(e.message))throw e
+  const wd=stage(task,'before',files,false),start=stamp()
+  const tree=sha(JSON.stringify(hashes(wd)))
+  const targets=packages(task).map(s=>'./'+s).join(' ')
+  const r=spawnSync('docker',['build','--network=none','--pull=false','--progress=plain','-f','v19/runner/Builder','--build-arg','TARGETS='+targets,wd],{timeout:420000,maxBuffer:4194304,encoding:'utf8'})
+  if(r.error||r.status!==1)throw e
+  const out=r.stdout+r.stderr
+  const lines=out.split('\n').filter(s=>/_test\.go:\d+.*(?:undefined|unknown field|has no field|cannot use|not enough arguments|too many arguments|mismatched types|assignment mismatch)/.test(s))
+  if(!lines.length)throw Error(out.slice(-2200))
+  const error=lines.slice(0,15).join('\n')
+  console.log('Incompatible transplant',task,error.slice(0,320))
+  return {task,side:'before',exam:false,start,tree,image:{error},results:[],end:stamp()}
+ }
+}
+
+
+===== v19/report/replay.mjs =====
+import {transplant} from './backtest.mjs'
+// Rebuild a sealed case without making any model calls or replacing any log.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {unpack} from '../sources/bundle.mjs'
+import {tasks} from '../catalog.mjs'
+import {write} from '../../field/lib.mjs'
+import {external} from '../runner/lib.mjs'
+import {probe} from '../runner/box.mjs'
+import {checked,changes} from '../controls/probes.mjs'
+import {decide,verify} from '../runner/judge.mjs'
+import {basics} from './audit.mjs'
+import {diagnostics} from './artifacts.mjs'
+
+const [op,selector]=process.argv.slice(2)
+assert(['controls','case'].includes(op)&&selector,'specify controls im3 or case <anonymous-id>')
+const cfg=basics()
+unpack(true)
+const dir=fs.mkdtempSync(join(tmpdir(),'replayed-v19-'))
+console.log('Fresh evidence directory',dir)
+if(op==='controls'){
+ assert(tasks.includes(selector)||selector==='all')
+ for(const task of selector==='all'?tasks:[selector]){
+  const ctl={}
+  for(const kind of ['before','after','variant','mutant']){
+   const record=probe(task,kind==='before'?'before':'after',changes(task,kind),true,kind==='after')
+   ctl[kind]=record
+   console.log(task,kind,record.results.map(x=>x.code))
+  }
+  write(join(dir,task+'.json.gz'),ctl)
+  checked(task,ctl)
+ }
+}else{
+ const all=diagnostics(verify(cfg),cfg)
+ const group=selector==='all'?all:all.filter(x=>x.v.id===selector)
+ assert(group.length,'unknown anonymous identifier')
+ for(const {v,changes:files,diagnostic} of group){
+  const {id,task,status}=v
+  if(status!=='ready'&&!diagnostic){console.log(id,status,'no runnable submission');continue}
+  const part=self=>Object.fromEntries(Object.entries(files).filter(([p])=>external(p)===self))
+  const record={id,task,status:'ready',
+   exam:probe(task,'before',part(false)),self:probe(task,'before',files,false),
+   backtest:transplant(task,part(true))}
+  write(join(dir,id+'.json.gz'),record)
+  const replay=decide({id,task,status:'ready',changes:files},record,cfg)
+  const expected=diagnostic||v
+  console.log(id,task,replay.delivered,replay.regression,replay.issues)
+  for(const k of ['delivered','regression','issues','newTests']){
+   const canonical=a=>Array.isArray(a)?a.slice().sort():a
+   assert.deepEqual(canonical(replay[k]),canonical(expected[k]),id+' '+k+' diverged, inspect the fresh evidence')
+  }
+ }
+}
+
+
+===== v19/report/score.mjs =====
+import assert from 'node:assert/strict'
+import {tasks,catalog,ids} from '../catalog.mjs'
+export const contrasts=[
+ ['同档换代 · High',2,3],['同档换代 · Medium',0,1],
+ ['同代升档 · 6.2',0,2],['同代升档 · 6.3',1,3],
+ ['旧 High 与新 Medium',2,1]
+]
+export function label(id){
+ assert(ids.includes(id))
+ return (id.startsWith('astra62')?'6.2 ':'6.3 ')+(id.endsWith('high')?'High':'Medium')
+}
+export function pair(samples,[name,from,to]){
+ const left=ids[from],right=ids[to]
+ const pairs=tasks.map(task=>{
+  const take=id=>{
+   const group=samples.filter(x=>x.profile===id&&x.task===task)
+   assert.equal(group.length,1,id+' '+task)
+   assert([true,false,null].includes(group[0].delivered))
+   return group[0]
+  }
+  const a=take(left),b=take(right)
+  const category=a.delivered===null||b.delivered===null?'missing':a.delivered?b.delivered?'both':'lost':b.delivered?'gain':'neither'
+  return {task,a,b,category}
+ })
+ const buckets={}
+ for(const kind of ['both','gain','lost','neither','missing'])buckets[kind]=pairs.filter(v=>v.category===kind).map(x=>x.task)
+ const n=tasks.length-buckets.missing.length
+ const a=buckets.both.length+buckets.lost.length,b=buckets.both.length+buckets.gain.length
+ return {name,left,right,pairs,buckets,n,a,b,delta:n?b-a:null}
+}
+export const median=values=>{
+ const a=values.filter(Number.isFinite).sort((a,b)=>a-b)
+ if(!a.length)return null
+ return (a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2
+}
+export const fmt=(v,n=0)=>v===null||v===undefined?'缺失':Number(v).toFixed(n)
+export const delta=v=>v===null?'无配对':v>0?'+'+v:String(v)
+export const title=task=>catalog[task][0]+' '+catalog[task][1]
+export const mark=v=>v===null?'缺失':v?'通过':'返工'
+export const rates=s=>s.filter(x=>x.delivered===true).length+'/'+s.filter(x=>x.delivered!==null).length
+export const byTier=(s,tier)=>rates(s.filter(x=>x.task.endsWith(tier)))
+export const backLabel={reproduced:'触发失败','not-reproduced':'旧版仍过',incompatible:'编译不兼容',inconclusive:'无法归因',untested:'未执行'}
+export const typeLabel={both:'都通过',gain:'仅后者通过',lost:'仅前者通过',neither:'都返工',missing:'配对缺失'}
+export function compare(s){
+ assert.equal(s.length,24)
+ return contrasts.map(c=>pair(s,c))
+}
+export function totals(s){
+ return ids.map(profile=>{
+  const list=s.filter(x=>x.profile===profile)
+  const sum=key=>list.every(x=>Number.isFinite(x[key]))?list.reduce((a,x)=>a+x[key],0):null
+  return {profile,all:rates(list),l3:byTier(list,'3'),l4:byTier(list,'4'),
+   miss:list.filter(x=>x.delivered===null).length,seconds:median(list.map(x=>x.seconds)),total:sum('seconds'),
+   input:sum('input'),output:sum('output'),reasoning:sum('reasoning'),cached:sum('cached'),
+   reproduced:list.filter(x=>x.backtest==='reproduced').length,comparable:list.filter(x=>['reproduced','not-reproduced'].includes(x.backtest)).length}
+ })
+}
+
+
+===== v19/report/score.test.mjs =====
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {tasks,ids} from '../catalog.mjs'
+import {compare,median,totals} from './score.mjs'
+const rows=()=>tasks.flatMap((task,i)=>ids.map((profile,j)=>({task,profile,delivered:j===2?[true,false,true,false,null,false][i]:[true,true,false,false,true,null][i],seconds:i})))
+test('two incomplete pairs never become wins or losses',()=>{
+ const x=compare(rows())[0]
+ assert.deepEqual([x.n,x.a,x.b,x.delta],[4,2,2,0])
+ assert.deepEqual(Object.values(x.buckets).map(l=>l.length),[1,1,1,1,2])
+ assert.equal(totals(rows())[2].miss,1)
+ assert.equal(totals(rows())[2].input,null)
+ assert.equal(median([1,7,5,3]),4)
+})
+test('incomplete and duplicate cells fail validation',()=>{
+ const s=rows();s[0]=s[1];assert.throws(()=>compare(s))
+ assert.throws(()=>compare(s.slice(1)))
+})
+test('missing every attempt gives no comparison',()=>{
+ const p=compare(rows().map(x=>({...x,delivered:null})))
+ assert(p.every(x=>x.n===0&&x.delta===null))
+})
+test('win and loss on different tasks do not disappear inside a zero net result',()=>{
+ const x=compare(rows())[0]
+ assert.deepEqual(x.buckets.gain,[tasks[1]])
+ assert.deepEqual(x.buckets.lost,[tasks[2]])
+})

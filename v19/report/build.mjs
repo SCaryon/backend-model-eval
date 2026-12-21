@@ -28,7 +28,7 @@ function summary(d){
  '# 同样六张 Go 工单，换代后能多交付几张？',
  '**按原定交付规则，GPT-6.2 Astra 到 GPT-6.3 Astra 的 High 为 '+status(h)+'，Medium 为 '+status(m)+'。** '+context,
  '本次是 5 个开源项目的 6 张合并历史工单回放，24 次独立开发，每个配置每题只做一次。'+pass+' 份通过，'+(all.length-pass-missing)+' 份需返工，'+missing+' 份缺失。样本只能说明这批具体约束下做成过什么，不能估算整代模型普遍提升了多少。',
- '[观众版](index.html) · [开发者复核](review.md) · [执行协议](../../v19/protocol.md) · [原始方案](../../v19/v1.9-后端模型换代评测方案.md) · [逐次记录](trials.csv) · [配对表](pairs.csv) · [每次验收](runs.csv) · [复算](../../v19/report/README.md)',
+ '[观众版](index.html) · [开发者复核](review.md) · [agy 评审](agy-review.md) · [逐条核对](assessment.md) · [执行协议](../../v19/protocol.md) · [原始方案](../../v19/v1.9-后端模型换代评测方案.md) · [逐次记录](trials.csv) · [配对表](pairs.csv) · [每次验收](runs.csv) · [复算](../../v19/report/README.md)',
  '## 谁独立交付了哪张工单',
  table(['工单',...labels],d.tasks.map(t=>['['+title(t.task)+'](../../v19/briefs/'+t.task+'.md)',...ids.map(id=>place(all.find(x=>x.profile===id&&x.task===t.task)))])),
  '¹ 标记原始目录中存在 Go 构建或测试产物、已按相同规则另验的提交。未标记的结果保持不变。只有新旧双方都有有效尝试才计算净增。',
@@ -70,4 +70,5 @@ for(const [k,body] of Object.entries(files)){
  if(mode==='build')fs.writeFileSync(dest,body)
  else assert(fs.readFileSync(dest,'utf8')===body,'report differs '+k)
 }
+if(mode==='verify')for(const k of ['review.md','agy-review.md','assessment.md'])assert(fs.statSync(join(report,k)).size>0,k)
 console.log(mode,'verified',Object.keys(files).length,'files')

@@ -54,8 +54,8 @@ function inspect({job,m},cfg,dirs){
  row.missing=Object.keys({...files,...m.frozen}).filter(k=>!all.includes(k)).length
  return {...row,extraDigest:signature(hashes)}
 }
-function eligible(r){
- return !r.unavailable&&!r.missing&&!r.changed&&r.problem.includes('protected-file')&&r.problem.every(p=>['protected-file','oversize'].includes(p))&&Object.keys(r.kind).length>0&&Object.keys(r.kind).every(k=>['go-cache','go-test-binary','go-test-log'].includes(k))
+export function eligible(r){
+ return !r.unavailable&&!r.missing&&!r.changed&&r.problem.length>0&&r.problem.every(p=>['protected-file','oversize'].includes(p))&&Object.keys(r.kind).length>0&&Object.keys(r.kind).every(k=>['go-cache','go-test-binary','go-test-log'].includes(k))
 }
 export function diagnostics(all,cfg){
  const rows=read(notes)

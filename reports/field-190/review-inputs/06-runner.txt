@@ -1,0 +1,505 @@
+
+===== v19/runner/Builder =====
+FROM golang:1.24.3-bookworm@sha256:29d97266c1d341b7424e2f5085440b74654ae0b61ecdba206bc12d6264844e21 AS builder
+ENV CGO_ENABLED=1 GOWORK=off GOENV=off GOTOOLCHAIN=local GOSUMDB=off GOPROXY=off
+WORKDIR /src
+RUN mkdir -p /out/lib/aarch64-linux-gnu && cp -L /lib/ld-linux-aarch64.so.1 /out/lib/ && cp -L /lib/aarch64-linux-gnu/libc.so.6 /out/lib/aarch64-linux-gnu/ && go build -race -trimpath context encoding/json fmt sort sync time os strings
+COPY . .
+ARG TARGETS
+RUN --mount=type=cache,id=field190go,target=/root/.cache/go-build GOMAXPROCS=5 CGO_ENABLED=0 go test -trimpath -buildvcs=false -c -o /out/ $TARGETS
+RUN --mount=type=cache,id=field190go,target=/root/.cache/go-build mkdir /out/race && GOMAXPROCS=5 go test -trimpath -buildvcs=false -race -c -o /out/race/ $TARGETS
+FROM scratch
+COPY --from=builder /out/ /
+USER 65532:65532
+
+
+===== v19/runner/box.mjs =====
+import {tmpdir} from 'node:os'
+import fs from 'node:fs'
+import {spawnSync} from 'node:child_process'
+import {join,basename} from 'node:path'
+import assert from 'node:assert/strict'
+import {base,packages,pathFor,policy} from '../catalog.mjs'
+import {hashes,sha,stamp} from '../../field/lib.mjs'
+
+const maxBuffer=4*1024*1024
+function docker(args,timeout=45000,required=true){
+ const {status,error,stdout,stderr}=spawnSync('docker',args,{timeout,encoding:'utf8',maxBuffer})
+ if(error&&error.code!=='ETIMEDOUT')throw error
+ if(required)assert.equal(status,0,(stderr||stdout||String(error)).slice(-1500))
+ return {status,stdout,stderr}
+}
+export function stage(task,side,changes={},exam=true){
+ const wd=fs.mkdtempSync(join(tmpdir(),'v19-box-'))
+ fs.cpSync(pathFor(task,side),wd,{recursive:true})
+ for(const [p,b] of Object.entries(changes))fs.writeFileSync(join(wd,p),b)
+ if(exam){
+  for(const folder of packages(task)){
+   const src=fs.readFileSync('v19/observe/'+task+'.go.txt','utf8')
+   fs.writeFileSync(join(wd,folder,'v19_private_test.go'),src.replace(/^package v1\n/,'package '+basename(folder)+'\n'),{flag:'wx'})
+  }
+ }
+ return wd
+}
+export function build(task,wd){
+ const targets=packages(task).map(p=>'./'+p).join(' ')
+ const args=['build','--network=none','--pull=false','--quiet','-f','v19/runner/Builder','--build-arg','TARGETS='+targets,wd]
+ const r=docker(args,420000,false)
+ const id=r.stdout.trim().split('\n').at(-1)
+ if(r.status!==0){
+  const msg=r.stderr+r.stdout
+  if(!/failed to solve|executor failed/i.test(msg)||!/(?:\.go:\d+|build failed|setup failed|undefined:|no non-test Go files|test binary|imports .*:|import cycle)/.test(msg))throw Error(msg.slice(-2200))
+  return {error:msg.slice(-8192)}
+ }
+ assert.match(id,/^sha256:[a-f0-9]{64}$/)
+ return {id}
+}
+function run(id,folder,round,race){
+ const mem=(race?policy.raceRam:policy.ram)+'m'
+ const prog=(race?'/race/':'/')+basename(folder)+'.test'
+ const args=['create','--network','none','--read-only','--user','65532:65532','--cpus',String(policy.cpus),'--memory',mem,'--memory-swap',mem,'--cap-drop','ALL','--pids-limit','128','--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=32m','-e','TMPDIR=/tmp','-e','HOME=/tmp','-e','GOMAXPROCS=2','-e','BENCH_ROUND='+round,'--entrypoint',prog,id,'-test.v','-test.count=1','-test.timeout='+policy.seconds+'s']
+ const cid=docker(args).stdout.trim()
+ try{
+  const began=Date.now()
+  const x=docker(['start','-a',cid],(policy.seconds+15)*1000,false)
+  if(x.status===null)docker(['kill',cid],20000,false)
+  const d=JSON.parse(docker(['inspect',cid]).stdout)[0]
+  const h=d.HostConfig
+  assert(d.Image===id&&d.Config.User==='65532:65532'&&h.NetworkMode==='none'&&h.ReadonlyRootfs&&h.Memory===parseInt(mem)*1048576&&h.PidsLimit===128&&h.CapDrop.includes('ALL')&&h.NanoCpus===policy.cpus*1e9&&h.SecurityOpt.includes('no-new-privileges')&&d.Mounts.every(x=>x.Type==='tmpfs'))
+  assert(!d.State.Error&&!d.State.Running&&d.State.Status==='exited',JSON.stringify(d.State))
+  assert(x.status===null||d.State.ExitCode===x.status,'docker attach failed')
+  return {folder,round,race,ms:Date.now()-began,code:d.State.ExitCode,oom:d.State.OOMKilled,timeout:x.status===null,stdout:x.stdout,stderr:x.stderr}
+ }finally{docker(['rm','-f',cid],30000,false)}
+}
+export function probe(task,side,changes={},exam=true,full=true){
+ const wd=stage(task,side,changes,exam)
+ const start=stamp(),tree=sha(JSON.stringify(hashes(wd)))
+ const image=build(task,wd)
+ const results=[]
+ if(image.id){
+  for(const folder of packages(task)){
+   for(let r=1;r<=(full?policy.repeats:1);r++)results.push(run(image.id,folder,r,false))
+   if(full)results.push(run(image.id,folder,policy.repeats+1,true))
+  }
+ }
+ return {task,side,exam,start,tree,image,results,end:stamp()}
+}
+
+
+===== v19/runner/campaign.mjs =====
+// Each invocation only visits unstarted positions in one authorized phase. No automatic retries or model substitution.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {spawn} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import {write,read,stamp} from './lib.mjs'
+import {validate,dataDir,permitted} from './plan.mjs'
+import {campaignLock} from './collect.mjs'
+const [phase,flag]=process.argv.slice(2)
+assert(flag==='--live-once','explicit --live-once required')
+const cfg=validate(true)
+assert.equal(cfg.attemptsPerJob,1)
+assert.equal(cfg.maxConcurrentPerCLI,3)
+const jobs=permitted(cfg,phase)
+assert(phase==='pilot'&&jobs.length===24)
+assert(!fs.existsSync('.local/field-190-active.json'),'judge active')
+const token=randomUUID()
+write(campaignLock,{phase,token,pid:process.pid,allowed:jobs.map(j=>j.id)})
+const run=id=>new Promise(resolve=>{
+ const p=spawn(process.execPath,['v19/runner/collect.mjs',id],{env:{...process.env,FIELD190_CAMPAIGN:token},stdio:'inherit'})
+ p.once('error',()=>resolve(2))
+ p.once('exit',code=>resolve(code??2))
+})
+async function collect(tool){
+ const queue=jobs.filter(j=>j.tool===tool&&!fs.existsSync(dataDir(j.id)))
+ let failures=0
+ async function lane(){
+  while(queue.length&&failures<2){
+   const job=queue.shift()
+   const status=await run(job.id)
+   if(status!==0){failures++;process.exitCode=1}
+  }
+ }
+ await Promise.all(Array.from({length:cfg.maxConcurrentPerCLI},lane))
+ console.log(stamp(),tool,'queue remaining',queue.length,'failed',failures)
+}
+try{
+ await Promise.all(['codex'].map(collect))
+}finally{
+ if(read(campaignLock).token===token)fs.unlinkSync(campaignLock)
+}
+
+
+===== v19/runner/collect.mjs =====
+// One fixed assignment = one native CLI process in a new, unshared directory.
+// Never persist prompt transcripts, shell commands, user data or model messages.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {spawn} from 'node:child_process'
+import {tmpdir} from 'node:os'
+import {resolve,join,dirname} from 'node:path'
+import {createInterface} from 'node:readline'
+import {fileURLToPath} from 'node:url'
+import {eligible,external,forbidden,read,hash,sha,tree,limits,taskDir,write,stamp} from './lib.mjs'
+import {dataDir,configFile,privateTools,validate,permitted} from './plan.mjs'
+
+import {metaEvent} from './metadata.mjs'
+
+export const campaignLock='.local/field-190-campaign.json'
+const category=s=>/quota|too many requests|limit reached|usage limit|resource_exhausted|rate.limit|429/i.test(s)?'quota':
+ /unauth|log.?in|credentials|permission denied/i.test(s)?'login':/timeout|unavailable|connection|network|ECONN/i.test(s)?'transport':'cli'
+export function inspectFiles(dir,task,starter){
+ const paths=tree(dir)
+ const missing=Object.keys(starter).filter(f=>!paths.includes(f))
+ const sources={},problems=[]
+ const changed=[]
+ for(const p of paths){
+  const file=join(dir,p),size=fs.lstatSync(file).size
+  if(Object.hasOwn(starter,p)&&hash(file)===starter[p])continue
+  if(size>limits.bytesPerFile){
+   problems.push('oversize')
+   continue
+  }
+  const data=fs.readFileSync(file)
+  if(sha(data)===starter[p])continue
+  if(!eligible(task,p)||external(p)&&Object.hasOwn(starter,p)){
+   problems.push('protected-file')
+   continue
+  }
+  const code=String(data)
+  if(forbidden(code))problems.push('unsupported-build')
+  sources[p]=data
+  changed.push(p)
+ }
+ if(missing.length)problems.push('missing')
+ if(changed.length>limits.maxNew)problems.push('too-many-files')
+ if(!changed.some(k=>external(k)))problems.push('no-new-test')
+ if(!changed.some(k=>!k.endsWith('_test.go')))problems.push('no-implementation')
+ return {sources,problems:[...new Set(problems)],changed}
+}
+export function newMeta(job,cfg,workspaceHash){
+ return {job,config:hash(configFile),collector:hash('v19/runner/collect.mjs'),workspaceHash,
+  cli:cfg.cli[job.tool].version,observed:[],reroutes:[],completed:false,failures:[],events:0,
+  tools:{},changed:[],frozen:{},problems:[],submitted:false,timedOut:false}
+}
+async function collect(id){
+ const cfg=validate(true)
+ const lock=read(campaignLock)
+ const job=permitted(cfg,lock.phase).find(x=>x.id===id)
+ assert(job&&job.phase===lock.phase&&process.env.FIELD190_CAMPAIGN&&lock.token===process.env.FIELD190_CAMPAIGN&&lock.pid===process.ppid)
+ assert(lock.allowed.includes(job.id))
+ const dir=dataDir(id)
+ fs.mkdirSync(dirname(dir),{recursive:true})
+ const temp=fs.mkdtempSync(join(tmpdir(),'ticket-go-'))
+ const origin=fs.realpathSync(temp)
+ const files=cfg.tasks[job.task]
+ for(const [f,h] of Object.entries(files)){
+  const dest=join(temp,f)
+  fs.mkdirSync(dirname(dest),{recursive:true})
+  fs.copyFileSync(join(taskDir(job.task),f),dest,fs.constants.COPYFILE_EXCL)
+  assert.equal(hash(dest),h)
+ }
+ const exe=read(privateTools)[job.tool]
+ const argv=cfg.flags[job.tool].map(v=>v.replaceAll('{home}',process.env.HOME).replace('{model}',job.model).replace('{effort}',job.effort))
+ if(job.tool==='agy')argv.push('-p',cfg.prompt)
+ else argv.push('-')
+ const env={}
+ for(const name of ['HOME','USER','LANG','LOGNAME','LC_ALL','TMPDIR','PATH','SHELL','CODEX_HOME','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','ALL_PROXY']){
+  if(process.env[name]&&(job.tool==='codex'||name!=='CODEX_HOME'))env[name]=process.env[name]
+ }
+ Object.assign(env,{CGO_ENABLED:'0',GOCACHE:fs.mkdtempSync(join(tmpdir(),'field-go-')),GOPROXY:'off',GOSUMDB:'off',GOTOOLCHAIN:'local',GOWORK:'off',GOENV:'off',GOMAXPROCS:'3'})
+ const m=newMeta(job,cfg,sha(origin))
+ fs.mkdirSync(dir)
+ const log=join(dir,'events.jsonl')
+ fs.writeFileSync(log,'',{flag:'wx',mode:0o600})
+ const save=()=>write(join(dir,'attempt.json'),m,true)
+ const now=Date.now()
+ m.startedAt=stamp()
+ save()
+ console.log('start',id,m.startedAt)
+ const proc=spawn(exe,argv,{cwd:temp,env,stdio:['pipe','pipe','pipe'],detached:true})
+ const exited=new Promise(resolve=>{
+  proc.on('error',e=>{m.failures.push(category(e.message));resolve({code:-1})})
+  proc.on('close',(code,signal)=>resolve({code,signal}))
+ })
+ proc.stdin.on('error',()=>{})
+ proc.stdin.end(job.tool==='codex'?cfg.prompt:'')
+ let diagnostic=''
+ proc.stderr.on('data',buf=>{diagnostic=(diagnostic+buf.toString()).slice(-4096)})
+ const timer=setTimeout(()=>{m.timedOut=true;if(proc.pid)try{process.kill(-proc.pid,'SIGKILL')}catch{}},1000*limits.develop)
+ for await(const line of createInterface({input:proc.stdout})){
+  let e
+  try{e=JSON.parse(line)}catch{m.nonJSON=(m.nonJSON||0)+1;continue}
+  if(!e||typeof e!=='object')continue
+  const v=metaEvent(e,Date.now()-now,m)
+  m.events++
+  fs.appendFileSync(log,JSON.stringify(v)+'\n')
+  if(m.events%8===0||v.error)save()
+ }
+ Object.assign(m,await exited)
+ clearTimeout(timer)
+ m.elapsedMS=Date.now()-now
+ m.finishedAt=stamp()
+ m.eventsHash=hash(log)
+ assert.equal(fs.realpathSync(temp),origin)
+ let inspected
+ try{inspected=inspectFiles(temp,job.task,files)}catch{m.problems=['invalid-tree']}
+ if(inspected){
+  const {sources,problems,changed}=inspected
+  Object.assign(m,{problems,changed})
+  for(const [f,data] of Object.entries(sources)){
+   const dest=join(dir,'files',f+'.txt')
+   fs.mkdirSync(dirname(dest),{recursive:true})
+   fs.writeFileSync(dest,data,{flag:'wx',mode:0o444})
+   m.frozen[f]=sha(data)
+  }
+ }
+ if(m.observed.some(n=>n!==job.model))m.problems.push('model-mismatch')
+ m.submitted=!!(m.code===0&&m.completed&&!m.timedOut&&!m.reroutes.length&&!m.problems.length)
+ if(!m.submitted){
+  if(diagnostic)m.stderrCategory=category(diagnostic)
+  if(m.code!==0||!m.completed||m.reroutes.length||m.timedOut||m.problems.includes("model-mismatch"))process.exitCode=1
+ }
+ save()
+ console.log('done',id,m.elapsedMS,m.events,m.submitted,m.observed,m.problems,m.failures.slice(-2),m.stderrCategory??'')
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))await collect(process.argv[2])
+
+
+===== v19/runner/judge.mjs =====
+// Work exclusively on sealed submissions, sorted by a fresh anonymous identifier.
+// Persist the business verdicts before linking them to model names.
+import fs from 'node:fs'
+import {resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import assert from 'node:assert/strict'
+import {probe} from './box.mjs'
+import {tests,checkRun} from '../controls/probes.mjs'
+import {read,write,hash,stamp,sha,external} from './lib.mjs'
+import {collectAll} from './submission.mjs'
+import {root,packages,policy} from '../catalog.mjs'
+import {validate,controls,signature} from './plan.mjs'
+import {campaignLock} from './collect.mjs'
+
+export const frozen=root+'/anonymous.json'
+export const evidence=id=>root+'/evidence/'+id+'.json.gz'
+const attempt=({job,m,changes})=>{
+ const id=sha('blind/v19/'+m.workspaceHash).slice(0,14)
+ const absent=!m.timedOut&&(m.code!==0||!m.completed||m.reroutes.length>0||m.problems.includes('model-mismatch'))
+ const status=absent?'missing':m.timedOut||m.elapsedMS>policy.minutes*60000?'timeout':m.submitted?'ready':'scope'
+ return {id,task:job.task,status,changes}
+}
+const separate=(changes,self)=>Object.fromEntries(Object.entries(changes).filter(([p])=>external(p)===self))
+function collect({id,task,status,changes}){
+ const row={id,task,status}
+ if(status!=='ready')return row
+ row.exam=probe(task,'before',separate(changes,false))
+ row.self=probe(task,'before',changes,false)
+ row.backtest=probe(task,'before',separate(changes,true),false,false)
+ return row
+}
+const plus=(a,b)=>a.filter(n=>!b.includes(n))
+export function decide({id,task,status,changes},record,cfg){
+ assert.equal(record.id,id);assert.equal(record.task,task);assert.equal(record.status,status)
+ const r={id,task,status,delivered:status==='missing'?null:false,issues:[],newTests:[],regression:'untested'}
+ if(status!=='ready'){r.issues.push(status);return r}
+ const history=read(controls(task)).after
+ const expected=folder=>tests(history.results.find(v=>v.folder===folder),'PASS').filter(n=>!n.startsWith('TestV19'))
+ for(const [track,x] of Object.entries({exam:record.exam,self:record.self,backtest:record.backtest})){
+  assert.equal(x.task,task);assert.equal(x.side,'before');assert.equal(x.exam,track==='exam')
+  const files={...cfg.tasks[task]}
+  const overlay=track==='self'?changes:separate(changes,track==='backtest')
+  for(const [k,b] of Object.entries(overlay))files[k]=sha(b)
+  if(x.exam)for(const folder of packages(task)){
+   files[folder+'/v19_private_test.go']=sha(fs.readFileSync('v19/observe/'+task+'.go.txt','utf8').replace(/^package v1\n/,'package '+folder.split('/').at(-1)+'\n'))
+  }
+  assert.equal(x.tree,signature(Object.fromEntries(Object.keys(files).sort().map(k=>[k,files[k]]))))
+  if(x.image.error){
+   assert.equal(x.results.length,0)
+   if(track==='backtest')r.regression='incompatible'
+   else r.issues.push(track+'-compile')
+   continue
+  }
+  const ok=checkRun(x,track!=='backtest')
+  if(track==='backtest'){
+   r.regression=ok?'not-reproduced':x.results.some(v=>tests(v,'FAIL').some(n=>r.newTests.includes(v.folder+'/'+n)))?'reproduced':'inconclusive'
+   continue
+  }
+  for(const v of x.results){
+   const passed=tests(v,'PASS'), prior=expected(v.folder)
+   if(plus(prior,passed).length)r.issues.push('history-incomplete')
+   if(track==='self'&&v.round===1)r.newTests.push(...plus(passed,prior).map(n=>v.folder+'/'+n))
+   for(const n of tests(v,'FAIL'))r.issues.push((n.startsWith('TestV19')?'business':prior.includes(n)?'history':'self')+'/'+n)
+   if(v.oom||v.timeout)r.issues.push('resource')
+   if((v.stdout+v.stderr).includes('DATA RACE'))r.issues.push('race')
+  }
+  if(track==='self'&&!r.newTests.some(k=>x.results.filter(v=>k.startsWith(v.folder+'/')).every(v=>tests(v,'PASS').includes(k.split('/').at(-1)))))r.issues.push('no-running-test')
+  if(!ok)r.issues.push(track+'-failed')
+ }
+ r.issues=[...new Set(r.issues)]
+ r.delivered=r.issues.length===0
+ return r
+}
+export function batch(cfg){
+ assert(!fs.existsSync(campaignLock))
+ const {list}=collectAll(cfg,cfg.jobs)
+ assert(list.every(({m})=>m.finishedAt))
+ const items=list.map(attempt).sort((a,b)=>a.id.localeCompare(b.id))
+ assert.equal(new Set(items.map(j=>j.id)).size,24)
+ return {items,list,finalTime:Math.max(...list.map(q=>Date.parse(q.m.finishedAt)))}
+}
+export function verify(cfg=validate()){
+ const {items,list,finalTime}=batch(cfg)
+ const ledger=read(frozen)
+ assert.equal(ledger.verdicts.length,items.length)
+ assert(ledger.frozenAt&&Date.parse(ledger.frozenAt)>=finalTime)
+ const indexed=new Map()
+ for(let i=0;i<items.length;i++){
+  const job=items[i],f=evidence(job.id),x=read(f)
+  for(const q of [x.exam,x.self,x.backtest])if(q)assert(Date.parse(q.start)>=finalTime&&Date.parse(q.end)<=Date.parse(ledger.frozenAt))
+  const v={...decide(job,x,cfg),digest:hash(f)}
+  assert.deepEqual(ledger.verdicts[i],v)
+  indexed.set(v.id,v)
+ }
+ return list.map(o=>({...o,v:indexed.get(attempt(o).id)}))
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ const cfg=validate()
+ if(process.argv[2]==='grade'){
+  assert(!fs.existsSync(frozen))
+  const {items,finalTime}=batch(cfg)
+  assert(Date.now()>=finalTime)
+  const verdicts=[]
+  for(const job of items){
+   const f=evidence(job.id)
+   if(!fs.existsSync(f))write(f,collect(job))
+   const row=decide(job,read(f),cfg)
+   verdicts.push({...row,digest:hash(f)})
+   console.log(stamp(),verdicts.length,row.id,row.task,row.status,row.delivered,row.issues.join(' '))
+  }
+  write(frozen,{verdicts,frozenAt:stamp()})
+ }else assert.equal(process.argv[2],'verify')
+ console.log(hash(frozen),verify(cfg).length)
+}
+
+
+===== v19/runner/metadata.mjs =====
+import {sha} from './lib.mjs'
+const word=v=>typeof v==='string'&&/^[A-Za-z0-9_./:-]{1,96}$/.test(v)?v:undefined
+const category=s=>/quota|too many requests|limit reached|usage limit|resource_exhausted|rate.limit|429/i.test(s)?'quota':
+ /unauth|log.?in|credentials|permission denied/i.test(s)?'login':/timeout|unavailable|connection|network|ECONN/i.test(s)?'transport':'cli'
+export function metaEvent(e,ms,m){
+ const v={ms,type:word(e.type||e.event)||'unknown',item:word(e.item?.type)}
+ const note=(name,command)=>{
+  if(!word(name))return
+  m.tools[name]=(m.tools[name]||0)+1
+  v.tools=[...(v.tools||[]),name]
+  if(typeof command==='string'&&/\bgo\s+test\b/.test(command))v.goTest=true
+ }
+ const fail=x=>{
+  v.error=category(String(x||'cli'))
+  if(m.failures.length<12)m.failures.push(v.error)
+ }
+ for(const n of [e.model,e.model_id,e.message?.model,e.result?.model,e.metadata?.model,e.init?.model,e.step_update?.model]){
+  if(word(n)&&!m.observed.includes(n))m.observed.push(n)
+ }
+ const thread=e.thread_id||e.init?.conversation_id||e.session_id
+ if(typeof thread==='string'&&!m.sessionHash)m.sessionHash=sha(thread)
+ if(e.event==='init')v.mode=word(e.init?.permission_mode)
+ if(e.event==='step_update'){
+  const step=e.step_update||{}
+  v.step=word(step.step_type)
+  v.state=word(step.state)
+  if(step.state==='DONE')note(step.step_type)
+ }
+ if(e.event==='result'){
+  v.status=word(e.result?.status)
+  m.completed=v.status==='SUCCESS'
+  if(!m.completed)fail(e.result?.error||v.status)
+ }
+ if(e.type==='turn.completed')m.completed=true
+ if(e.type==='error'||e.type==='turn.failed'||e.is_error===true||e.subtype==='error')fail(e.error?.message||e.message?.text||e.message||e.error)
+ if(/rerout|fallback|switched.+model/i.test(v.type+' '+(e.subtype||'')+' '+(typeof e.message==='string'?e.message:'')))m.reroutes.push(v.type)
+ if(e.type==='item.completed'&&e.item?.type==='command_execution'){note('command_execution',e.item.command);v.exit=e.item.exit_code}
+ if(e.type==='item.completed'&&e.item?.type==='file_change')note('file_change')
+ if(e.type==='tool_use'||e.type==='tool_call')note(e.tool_name||e.name,e.input?.command)
+ if(Array.isArray(e.message?.content))for(const p of e.message.content){
+  if(p.type==='tool_use')note(p.name,p.input?.command||p.input?.CommandLine)
+  if(p.type==='tool_result'&&p.is_error)v.toolError=true
+ }
+ const usage=e.usage||e.result?.usage||e.stats
+ if(usage&&typeof usage==='object'){
+  const data=Object.entries(usage).filter(([k,v])=>typeof v==='number'&&/^[a-z_0-9]+$/i.test(k))
+  if(data.length)m.usage=Object.fromEntries(data)
+ }
+ return v
+}
+
+
+===== v19/runner/submission.mjs =====
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {join} from 'node:path'
+import {hash,read,eligible,external,tree,forbidden} from './lib.mjs'
+import {configFile,dataDir} from './plan.mjs'
+const add=(s,k)=>{assert.match(k,/^[0-9a-f]{64}$/);assert(!s.has(k),'reused session or workspace');s.add(k)}
+export function submission(job,cfg,seen=new Set()){
+ const dir=dataDir(job.id)
+ const m=read(join(dir,'attempt.json'))
+ assert.deepEqual(m.job,job)
+ assert.equal(m.config,hash(configFile))
+ assert.equal(m.collector,hash('v19/runner/collect.mjs'))
+ assert.equal(m.cli,cfg.cli[job.tool].version)
+ assert(Number.isFinite(m.elapsedMS)&&m.elapsedMS>=0&&Math.abs(Date.parse(m.finishedAt)-Date.parse(m.startedAt)-m.elapsedMS)<1000)
+ assert(Date.parse(m.startedAt)>=Date.parse(cfg.preparedAt))
+ add(seen,m.workspaceHash)
+ if(m.sessionHash)add(seen,m.sessionHash)
+ const path=join(dir,'events.jsonl')
+ assert.equal(hash(path),m.eventsHash)
+ const events=fs.readFileSync(path,'utf8').trimEnd().split('\n').filter(Boolean).map(JSON.parse)
+ assert.equal(events.length,m.events)
+ assert(events.every((e,i)=>e.ms>=0&&e.ms<=(m.elapsedMS+1000)&&(!i||e.ms>=events[i-1].ms)))
+ const changes={}
+ assert.deepEqual(m.changed,Object.keys(m.frozen))
+ const keys=Object.keys(m.frozen)
+ for(const [k,digest] of Object.entries(m.frozen)){
+  assert(eligible(job.task,k))
+  assert(!external(k)||!Object.hasOwn(cfg.tasks[job.task],k))
+  const file=join(dir,'files',k+'.txt')
+  assert.equal(hash(file),digest)
+  assert.notEqual(cfg.tasks[job.task][k],digest)
+  changes[k]=fs.readFileSync(file)
+ }
+ assert.equal(m.submitted,!!(m.code===0&&m.completed&&!m.timedOut&&!m.reroutes.length&&!m.problems.length))
+ if(m.submitted){
+  for(const src of Object.values(changes))assert(!forbidden(String(src)))
+  assert.equal(m.reroutes.length,0)
+  assert(keys.some(k=>external(k)))
+  assert(m.observed.every(n=>n===job.model))
+  assert(keys.some(k=>!k.endsWith('_test.go')))
+  if(job.tool==='codex')assert(events.some(e=>e.type==='turn.completed'))
+  else assert(events.some(e=>e.type==='result'&&e.status==='SUCCESS'))
+ }
+ const list=['attempt.json','events.jsonl',...keys.map(k=>'files/'+k+'.txt')].sort()
+ assert.deepEqual(tree(dir),list)
+ return {m,changes,events}
+}
+
+
+export function collectAll(cfg,jobs){
+ const seen=new Set(),periods=[]
+ const list=jobs.map(job=>{
+  const {m,changes,events}=submission(job,cfg,seen)
+  const a=Date.parse(m.startedAt),b=Date.parse(m.finishedAt)
+  periods.push([a,b])
+  return {job,m,changes,events}
+ })
+ for(const tool of ['agy','codex']){
+  const set=list.filter(({job})=>job.tool===tool)
+  for(const {m} of set){
+   const concurrent=set.filter(({m:q})=>q.startedAt<=m.startedAt&&q.finishedAt>m.startedAt)
+   assert(concurrent.length<=cfg.maxConcurrentPerCLI)
+  }
+ }
+ return {list,periods}
+}
