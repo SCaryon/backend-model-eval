@@ -1,3 +1,4 @@
+import {transplant} from './backtest.mjs'
 // Post-freeze diagnostic, separate from the primary ledger. Use only sealed
 // submitted .go files. Never execute, retain or edit any candidate's build output.
 import assert from 'node:assert/strict'
@@ -84,7 +85,7 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
    const {id,task}=v
    const part=self=>Object.fromEntries(Object.entries(changes).filter(([k])=>external(k)===self))
    const exam=probe(task,'before',part(false)),self=probe(task,'before',changes,false)
-   const backtest=probe(task,'before',part(true),false,false)
+   const backtest=transplant(task,part(true))
    write(detail(id),{id,task,status:'ready',exam,self,backtest})
   }
   console.log('separate checks',diagnostics(all,cfg).filter(x=>x.diagnostic).length)

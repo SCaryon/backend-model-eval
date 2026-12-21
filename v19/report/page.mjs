@@ -36,7 +36,7 @@ footer{margin-top:24px;padding-top:13px;border-top:1px solid #a7b4af}footer p{ma
 </div>
 <section class="hero" aria-live="polite"><div class="scores" id="scores"></div><div class="votes" id="votes"></div></section>
 <p id="verdict"></p>
-<div class="between"><h2>哪张工单拉开了差距？</h2><span class="legend">点选一行看具体业务后果。秒数为开发等待。</span></div>
+<div class="between"><h2>逐张看交付结果</h2><span class="legend">点选一行看具体业务后果。秒数为开发等待。</span></div>
 <div id="list" class="list"></div>
 <article aria-live="polite" id="detail"></article>
 <footer class="small">
@@ -68,10 +68,15 @@ function show(){
   $('votes').innerHTML=count('都通过',k.both.length)+count('仅 6.3 通过',k.gain.length)+count('仅 6.2 通过',k.lost.length)+count('都要返工',k.neither.length)+(k.missing.length?count('缺失',k.missing.length):'')
   const names=items=>items.map(x=>d.tasks.find(q=>q.task===x).title).join('、')
   const sentences=[]
-  if(k.gain.length)sentences.push('6.3 独过了'+names(k.gain)+'。')
-  if(k.lost.length)sentences.push('6.2 独过了'+names(k.lost)+'。')
+  if(k.gain.length)sentences.push('只有 6.3 通过了'+names(k.gain)+'。')
+  if(k.lost.length)sentences.push('只有 6.2 通过了'+names(k.lost)+'。')
   if(!sentences.length)sentences.push(p.n?'这批可配对的工单没有分出高下。':'没有可比较的完整配对。')
   if(clean)sentences.push('这是另验结果，未改模型代码。')
+  else{
+   const alt=d.diagnosticPairs[medium?1:0]
+   const removed=d.records.filter(x=>x.diagnostic&&[p.left,p.right].includes(x.profile)).length
+   if(removed)sentences.push('其中 '+removed+' 份因目录多出构建产物而返工。去掉产物后，6.2 通过 '+alt.a+'/'+alt.n+'，6.3 通过 '+alt.b+'/'+alt.n+'。')
+  }
   $('verdict').textContent=sentences.join('')
   active=active||k.gain[0]||k.lost[0]||k.neither[0]||d.tasks[0].task
   const cell=(t,id)=>d.records.find(x=>x.task===t.task&&x.profile===id)

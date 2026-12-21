@@ -38,7 +38,7 @@ export function dataset(){
  const cfg=validate(),list=diagnostics(verify(cfg),cfg)
  const records=list.map(({job,m,v,residue,diagnostic,events})=>{
   const x=read(evidence(v.id))
-  const extra=Object.entries(residue.kind).map(([k,n])=>n+' 个'+kindName[k]).join('，')
+  const extra=Object.entries(residue.kind).map(([k,n])=>n+' 个 '+kindName[k]).join('，')
   const aux=diagnostic?read(detail(v.id)):null
   return {task:job.task,profile:job.profile,id:v.id,job:job.id,model:job.model,observed:m.observed.join('/')||'未回传',
     cli:m.cli,started:m.startedAt,ended:m.finishedAt,seconds:m.elapsedMS/1000,input:m.usage?.input_tokens??null,

@@ -1,3 +1,4 @@
+import {transplant} from './backtest.mjs'
 // Rebuild a sealed case without making any model calls or replacing any log.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -41,7 +42,7 @@ if(op==='controls'){
   const part=self=>Object.fromEntries(Object.entries(files).filter(([p])=>external(p)===self))
   const record={id,task,status:'ready',
    exam:probe(task,'before',part(false)),self:probe(task,'before',files,false),
-   backtest:probe(task,'before',part(true),false,false)}
+   backtest:transplant(task,part(true))}
   write(join(dir,id+'.json.gz'),record)
   const replay=decide({id,task,status:'ready',changes:files},record,cfg)
   const expected=diagnostic||v
