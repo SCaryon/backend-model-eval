@@ -77,6 +77,25 @@ func TestL0_LWWZombieResurrectionAndRangeSemantics(t *testing.T) {
 	}
 	defer func() { _ = eng.Close() }()
 
+	// Test the inclusive size limits, including bytes outside printable ASCII.
+	if _, _, _, _, err := eng.Get(nil); err == nil {
+		t.Fatal("Get accepted an empty key")
+	}
+	maxKey := bytes.Repeat([]byte{0xff, 0x00}, 128)
+	maxPayload := bytes.Repeat([]byte{0x80, 0x00}, 32768)
+	if err := eng.Put(maxKey, -1, maxPayload, 1); err != nil {
+		t.Fatalf("valid 256-byte key / 65536-byte payload rejected: %v", err)
+	}
+	if m, data, seq, ok, err := eng.Get(maxKey); err != nil || !ok || m != -1 || seq != 1 || !bytes.Equal(data, maxPayload) {
+		t.Fatalf("upper-bound key/payload did not round-trip: %v", err)
+	}
+	if err := eng.Delete(maxKey, 2); err != nil {
+		t.Fatalf("valid 256-byte Delete failed: %v", err)
+	}
+	if m, data, seq, ok, err := eng.Get(maxKey); err != nil || ok || m != 0 || seq != 0 || data != nil {
+		t.Fatal("deleted key must return (0, nil, 0, false, nil)")
+	}
+
 	// 1. Slice aliasing isolation check
 	kbuf := []byte("alias/key/01")
 	pbuf := []byte("original-payload-bytes")
@@ -177,7 +196,8 @@ func TestL0_LWWZombieResurrectionAndRangeSemantics(t *testing.T) {
 				t.Fatalf("RangeAggregate(%q, %q): %v", s, e, err)
 			}
 			want := expectedRange(ref, s, e)
-			if got.Count != want.Count || got.Sum != want.Sum || !bytes.Equal(got.MinKey, want.MinKey) || !bytes.Equal(got.MaxKey, want.MaxKey) {
+			if got.Count != want.Count || got.Sum != want.Sum || !bytes.Equal(got.MinKey, want.MinKey) ||
+				!bytes.Equal(got.MaxKey, want.MaxKey) || (want.Count == 0 && (got.MinKey != nil || got.MaxKey != nil)) {
 				t.Fatalf("RangeAggregate(%q, %q) mismatch:\n got=%+v (min=%q max=%q)\nwant=%+v (min=%q max=%q)",
 					s, e, got, got.MinKey, got.MaxKey, want, want.MinKey, want.MaxKey)
 			}
@@ -231,25 +251,35 @@ func copyDirSnapshot(t *testing.T, src string) string {
 	return dst
 }
 
-// findActiveGrownFile locates the active WAL/log file that was newly created or grew AFTER the last Sync().
-// Sealed immutable SSTable files whose size did not change after Sync() are NEVER touched!
-func findActiveGrownFile(syncedSizes map[string]int64, afterSizes map[string]int64) (rel string, oldSize int64, newSize int64, ok bool) {
-	var bestGrowth int64 = -1
-	for r, nsz := range afterSizes {
-		osz, existed := syncedSizes[r]
-		if !existed {
-			osz = 0
+// A newly created file can be a complete, immutable SSTable, even if it
+// is the largest file in the directory. Require two separate growth events
+// on the same file and verify that the durable prefix was not replaced.
+func growingLog(t *testing.T, dir, clean string, synced, prev, now map[string]int64) (string, int64) {
+	t.Helper()
+	var chosen string
+	var growth int64
+	for rel, size := range now {
+		if prev[rel] <= synced[rel] || size <= prev[rel] {
+			continue
 		}
-		growth := nsz - osz
-		if growth > 0 && growth > bestGrowth {
-			bestGrowth = growth
-			rel = r
-			oldSize = osz
-			newSize = nsz
-			ok = true
+		if synced[rel] > 0 {
+			original, err := os.ReadFile(filepath.Join(clean, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(current, original) {
+				continue
+			}
+		}
+		if delta := size - prev[rel]; delta > growth || (delta == growth && rel < chosen) {
+			chosen, growth = rel, delta
 		}
 	}
-	return
+	return chosen, now[chosen]
 }
 
 func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
@@ -370,33 +400,50 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 	// 1. Hard power-loss copy immediately after Sync() WITHOUT calling Close()
 	crashClean := copyDirSnapshot(t, dir)
 
-	// 2. Write 160 unsynced 4KiB records (~640 KiB, crossing any user-space write buffer into the active WAL)
+	// Capture the fault image while the log is still growing, before a
+	// later flush can rotate it. Never guess from the final file sizes.
 	bigUnsynced := bytes.Repeat([]byte("U"), 4096)
-	for u := 0; u < 160; u++ {
-		_ = eng.Put([]byte(fmt.Sprintf("unsynced/tail/%03d", u)), 12345, bigUnsynced, 99)
+	prev := syncedSizes
+	var activeRel string
+	var newSz int64
+	// Allow larger user-space buffers to flush twice. Stop early when the
+	// active log is identified, with a bounded 4 MiB probe otherwise.
+	tailWrites := 0
+	for u := 0; u < 1024; u++ {
+		if err := eng.Put([]byte(fmt.Sprintf("unsynced/tail/%03d", u)), 12345, bigUnsynced, 99); err != nil {
+			t.Fatalf("unsynced Put %d: %v", u, err)
+		}
+		tailWrites++
+		if (u+1)%8 == 0 {
+			now := snapshotFileSizes(t, dir)
+			activeRel, newSz = growingLog(t, dir, crashClean, syncedSizes, prev, now)
+			if activeRel != "" {
+				break
+			}
+			prev = now
+		}
 	}
-	afterSizes := snapshotFileSizes(t, dir)
 	crashGarbage := copyDirSnapshot(t, dir)
-	crashTrunc := copyDirSnapshot(t, dir)
-	_ = eng.Close()
-
-	// Inject torn-write garbage & mid-frame truncation ONLY onto the active file that grew after Sync()!
-	if activeRel, oldSz, newSz, ok := findActiveGrownFile(syncedSizes, afterSizes); ok {
+	crashTrunc := copyDirSnapshot(t, crashGarbage)
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if activeRel != "" {
+		t.Logf("injecting faults into growing log %s", activeRel)
 		gf, err := os.OpenFile(filepath.Join(crashGarbage, activeRel), os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			t.Fatalf("open active file for garbage tail: %v", err)
 		}
-		_, _ = gf.Write([]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x13, 0x7f, 0xaa, 0x55, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xfe})
-		_ = gf.Close()
-
-		// Truncate strictly within the unsynced region [oldSz, newSz) so synced frames & immutable SSTables remain intact
-		cutTo := oldSz + (newSz-oldSz)/2
-		if cutTo == newSz && newSz > oldSz {
-			cutTo = newSz - 1
+		_, err = gf.Write([]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x13, 0x7f, 0xaa, 0x55, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xfe})
+		if closeErr := gf.Close(); err != nil || closeErr != nil {
+			t.Fatalf("inject torn tail: write=%v close=%v", err, closeErr)
 		}
-		if err := os.Truncate(filepath.Join(crashTrunc, activeRel), cutTo); err != nil {
+		oldSz := syncedSizes[activeRel]
+		if err := os.Truncate(filepath.Join(crashTrunc, activeRel), oldSz+(newSz-oldSz)/2); err != nil {
 			t.Fatalf("truncate active file: %v", err)
 		}
+	} else {
+		t.Log("no confirmed append-only growth; checking recovery without modifying sealed files")
 	}
 
 	// Verify 100% synced state + tombstone seq durability on crashClean
@@ -428,6 +475,13 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 				t.Fatalf("recovered key %s mismatch: got(ok=%v,m=%d,s=%d) want(m=%d,s=%d)", k, ok, gm, gs, exp.metric, exp.seq)
 			}
 		}
+		for i := 0; i < 40; i++ {
+			k := fmt.Sprintf("conc/sealed/%03d", i)
+			m, data, seq, ok, err := rec.Get([]byte(k))
+			if err != nil || !ok || m != 100 || seq != 10 || !bytes.Equal(data, sealedBlob) {
+				t.Fatalf("synced payload lost or damaged: %s", k)
+			}
+		}
 		// Tombstone seq=50 must survive crash recovery!
 		if err := rec.Put(tombKey, 9999, []byte("zombie-after-crash"), 48); err != nil {
 			t.Fatalf("stale Put on recovered tombstone: %v", err)
@@ -436,12 +490,12 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 			t.Fatalf("tombstone seq lost across crash recovery! stale seq=48 resurrected seq=50 deleted key")
 		}
 		// Any unsynced key that survived before the torn frame must be intact (never partial/corrupted)
-		for u := 0; u < 160; u++ {
-			_, gp, _, ok, err := rec.Get([]byte(fmt.Sprintf("unsynced/tail/%03d", u)))
+		for u := 0; u < tailWrites; u++ {
+			m, gp, seq, ok, err := rec.Get([]byte(fmt.Sprintf("unsynced/tail/%03d", u)))
 			if err != nil {
 				t.Fatalf("Get unsynced/%03d returned error: %v", u, err)
 			}
-			if ok && !bytes.Equal(gp, bigUnsynced) {
+			if ok && (m != 12345 || seq != 99 || !bytes.Equal(gp, bigUnsynced)) {
 				t.Fatalf("recovered corrupted partial unsynced payload of len %d", len(gp))
 			}
 		}
@@ -569,7 +623,7 @@ func TestL1ToL4_MemoryCappedTieredBenchmark(t *testing.T) {
 		distinctKeys   = 300000
 		updateOps      = 15000
 		deleteOps      = 15000
-		payloadBytes   = 288      // 300,000 * (32 + 288) = ~91.5 MiB raw data; full key map in RAM > 36 MiB > 28 MiB limit!
+		payloadBytes   = 288 // 300,000 * (32 + 288) = ~91.5 MiB raw data; full key map in RAM > 36 MiB > 28 MiB limit!
 		getQueries     = 60000
 		rangeQueries   = 1000
 		heapInuseLimit = 28 << 20 // 28 MiB post-GC Go HeapInuse ceiling (forces disk block/sparse indexing!)
@@ -755,11 +809,11 @@ func TestL1ToL4_MemoryCappedTieredBenchmark(t *testing.T) {
 			}
 			st := truthSeq[kIdx]
 			if st < 0 {
-				if found {
+				if found || gm != 0 || gp != nil || gs != 0 {
 					close(stopSampler)
 					<-samplerDone
 					_ = eng.Close()
-					t.Fatalf("deleted key %d returned found=true", kIdx)
+					t.Fatalf("deleted key %d returned a non-empty result", kIdx)
 				}
 			} else {
 				wantSeq := uint64(st)
@@ -770,14 +824,12 @@ func TestL1ToL4_MemoryCappedTieredBenchmark(t *testing.T) {
 					_ = eng.Close()
 					t.Fatalf("Get(%d) mismatch: found=%v m=%d/%d seq=%d/%d len=%d", kIdx, found, gm, wantMetric, gs, wantSeq, len(gp))
 				}
-				if q%50 == 0 {
-					fillPayload(verifyBuf, entropyPool, kIdx, wantSeq)
-					if !bytes.Equal(gp, verifyBuf) {
-						close(stopSampler)
-						<-samplerDone
-						_ = eng.Close()
-						t.Fatalf("Get(%d) payload bytes corrupted", kIdx)
-					}
+				fillPayload(verifyBuf, entropyPool, kIdx, wantSeq)
+				if !bytes.Equal(gp, verifyBuf) {
+					close(stopSampler)
+					<-samplerDone
+					_ = eng.Close()
+					t.Fatalf("Get(%d) payload bytes corrupted", kIdx)
 				}
 			}
 		}
@@ -824,7 +876,27 @@ func TestL1ToL4_MemoryCappedTieredBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
+	// Recovery is outside the throughput clock but still subject to the
+	// memory budget. A correct full-table sum alone cannot prove durability.
+	recordSample(true)
 	fullStats, err := reopened.RangeAggregate(nil, nil)
+	recordSample(true)
+	for idx := 0; idx < distinctKeys; idx += 997 {
+		keyBuf = makeBenchKey(keyBuf, idx)
+		m, data, seq, ok, getErr := reopened.Get(keyBuf)
+		st := truthSeq[idx]
+		if st < 0 {
+			if getErr != nil || ok || m != 0 || data != nil || seq != 0 {
+				t.Fatalf("reopened tombstone mismatch at %d", idx)
+			}
+			continue
+		}
+		fillPayload(verifyBuf, entropyPool, idx, uint64(st))
+		if getErr != nil || !ok || m != int64((idx%1000)-400)*3+int64(st) || seq != uint64(st) || !bytes.Equal(data, verifyBuf) {
+			t.Fatalf("reopened payload mismatch at %d", idx)
+		}
+	}
+	recordSample(true)
 	// Explicitly close reopened BEFORE emitting authenticated result so candidate Close() can never spoof stdout!
 	closeErr := reopened.Close()
 	if err != nil || fullStats.Count != expCount || fullStats.Sum != expSum {

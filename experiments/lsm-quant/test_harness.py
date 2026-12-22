@@ -10,7 +10,7 @@
    while keeping peak post-GC HeapInuse < 20 MiB!
 """
 from __future__ import annotations
-import json, secrets, tempfile, unittest, zipfile
+import json, os, secrets, subprocess, tempfile, unittest, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1261,6 +1261,91 @@ func (e *Engine) Close() error {
 
 
 class LSMQuantHarnessTests(unittest.TestCase):
+    def test_workspace_and_os_references(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            with zipfile.ZipFile(grade.STARTER) as zf:
+                zf.extractall(work)
+            manifest = json.loads(grade.MANIFEST.read_text())
+            path = work / "internal/engine/result.go"
+            path.write_text('package engine\ntype result struct { Exit int }\nfunc code(os result) int { return os.Exit }\n')
+            self.assertEqual(grade.inspect_workspace(work, manifest)["violations"], [])
+            (work / "other.go").write_text("package lsm\n")
+            for name, call in [('env', 'env.Getenv'), ('.', 'Getenv')]:
+                path.write_text(f'package engine\nimport {name} "os"\nfunc lang() string {{ return {call}("LANG") }}\n')
+                issues = grade.inspect_workspace(work, manifest)["violations"]
+                self.assertIn("banned_os_call:internal/engine/result.go:Getenv", issues)
+                self.assertIn("outside_internal:other.go", issues)
+
+    def run_control(self, changes, pattern, failure=None):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            with zipfile.ZipFile(grade.STARTER) as zf:
+                zf.extractall(work)
+            source = TRUE_LSM_REF_GO
+            for old, new in changes:
+                self.assertIn(old, source)
+                source = source.replace(old, new, 1)
+            (work / "internal/engine/engine.go").write_text(source)
+            oracle = work / "internal/lsmcheck"
+            oracle.mkdir()
+            (oracle / "oracle_test.go").write_bytes(grade.ORACLE.read_bytes())
+            if pattern == grade.BENCH_TEST:
+                rc, out, err = grade.run_stage_b_bench(work, False, secrets.token_hex(16), secrets.token_hex(16))
+            else:
+                p = subprocess.run(
+                    [grade.find_go_bin(), "test", "-race", "-count=1", "-v", "-run", "^" + pattern, "./internal/lsmcheck"],
+                    cwd=work, text=True, capture_output=True, timeout=120,
+                    env={**os.environ, "GOPROXY": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "1"})
+                rc, out, err = p.returncode, p.stdout, p.stderr
+            self.assertIn(pattern, out, err)
+            if failure is None:
+                self.assertEqual(rc, 0, out + err)
+                if pattern == grade.L0_TESTS[1]:
+                    self.assertIn("injecting faults into growing log active.wal", out)
+            else:
+                self.assertNotEqual(rc, 0)
+                self.assertIn(failure, out, out + err)
+
+    def test_small_memtable_does_not_make_new_sstables_torn_logs(self):
+        self.run_control([("memFlushBytes = 1536 << 10", "memFlushBytes = 512 << 10")], grade.L0_TESTS[1])
+        self.run_control([("bufio.NewWriterSize(wf, 128<<10)", "bufio.NewWriterSize(wf, 512<<10)")], grade.L0_TESTS[1])
+        self.run_control([
+            ("_ = wf.Truncate(validPos)",
+             'if fi, _ := wf.Stat(); fi.Size() > validPos {return nil, errors.New("cannot recover torn WAL")}; _ = wf.Truncate(validPos)'),
+        ], grade.L0_TESTS[1], "cannot recover torn WAL")
+
+    def test_boundaries_and_crash_contents(self):
+        get = "return best.metric, bytes.Clone(best.payload), best.seq, true, nil"
+        cases = [
+            (0, 'return 0, nil, 0, false, errors.New("empty key")', "return 0, nil, 0, false, nil", "Get accepted an empty key"),
+            (0, "return RangeStats{}, nil", "return RangeStats{MinKey: []byte{}}, nil", "RangeAggregate("),
+            (0, "if !foundAny || best.deleted {", "if best.deleted {return 0,nil,best.seq,false,nil}; if !foundAny {", "deleted key must return"),
+            (0, "if len(key) == 0 {", "if len(key) == 0 || len(key)>128 {", "valid 256-byte key"),
+            (0, "if len(key) == 0 {", "if len(key) == 0 || len(payload)>65535 {", "valid 256-byte key"),
+            (1, get, "if len(best.payload)==60*1024 {return best.metric,nil,best.seq,true,nil}; " + get, "synced payload lost"),
+            (1, "if len(key) == 0 {", 'if len(payload)==4096 {return errors.New("write failed")}; if len(key)==0 {', "unsynced Put"),
+        ]
+        for index, old, new, failure in cases:
+            with self.subTest(change=new):
+                self.run_control([(old, new)], grade.L0_TESTS[index], failure)
+
+    def test_benchmark_payload_and_recovery_budget(self):
+        get = "return best.metric, bytes.Clone(best.payload), best.seq, true, nil"
+        bad_read = "return best.metric, make([]byte,288), best.seq,true,nil"
+        # Query 1 was not covered by the old every-50th read sample.
+        self.run_control([(get, 'if strings.HasSuffix(ks, "001eef") { ' + bad_read + ' }; ' + get)],
+                         grade.BENCH_TEST, "Get(7919) payload bytes corrupted")
+        self.run_control([
+            ("type Engine struct {", "type Engine struct {\n reopened bool"),
+            ("return &Engine{", "return &Engine{reopened:len(ids)>0,"),
+            (get, "if e.reopened && len(best.payload)==288 { " + bad_read + " }; " + get),
+        ], grade.BENCH_TEST, "reopened payload mismatch")
+        self.run_control([
+            ("type Engine struct {", "type Engine struct {\n cache []byte"),
+            ("return &Engine{", "var cache []byte; if len(ids)>0 {cache=make([]byte,32<<20)}; return &Engine{cache:cache,"),
+        ], grade.BENCH_TEST, "MEMORY_LIMIT_EXCEEDED")
+
     def test_1_starter_stub_scores_tier_zero(self):
         manifest = json.loads((HERE / "manifest.json").read_text())
         self.assertEqual(grade.sha256_bytes((HERE / "starter.zip").read_bytes()), manifest["starterSha256"])

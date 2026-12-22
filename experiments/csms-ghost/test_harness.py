@@ -36,6 +36,93 @@ def extract_clean_reference(dpath: Path) -> None:
 
 
 class CSMSGhostHarnessTests(unittest.TestCase):
+    def check_oracle(self, stage, file, old, new, failure, *, measure=False):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            extract_clean_reference(work)
+            oracle = work / "internal/ghostcheck"
+            oracle.mkdir()
+            (oracle / "oracle_test.go").write_bytes(grade.ORACLE.read_bytes())
+            path = work / "internal" / file
+            original = path.read_text()
+            self.assertIn(old, original)
+            path.write_text(original.replace(old, new, 1))
+            cmd = [grade.find_go_bin(), "test", "-mod=vendor", "-count=1", "-v",
+                   "-run", f"^TestGhost{stage}_", "./internal/ghostcheck"]
+            if not measure:
+                cmd.insert(2, "-race")
+            p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "GOPROXY": "off", "GOWORK": "off", "GOTOOLCHAIN": "local",
+                                    "CGO_ENABLED": "0" if measure else "1", "CSMS_PERF_ONLY": "1" if measure else "0"})
+            self.assertIn(f"=== RUN   TestGhost{stage}_", p.stdout, p.stderr)
+            if failure is None:
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            else:
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(failure, p.stdout, p.stdout + p.stderr)
+
+    def test_snapshot_accessors_grants_and_durable_state(self):
+        cases = [
+            ("core/sessions.go", "return se.clone(), true", "return *se, true", "Session returned an aliased snapshot"),
+            ("core/sessions.go", "return s.sessions[id].clone(), true", "return *s.sessions[id], true",
+             "SessionOfTransaction returned an aliased snapshot"),
+            ("core/sessions.go", "se.AuthorizationReference = a.Reference", 'se.AuthorizationReference = "wrong"',
+             "TOKEN CORRUPTION"),
+            ("core/persist.go", "EnergyWh: se.EnergyWh,", "EnergyWh: se.EnergyWh + 1,", "persisted session mismatch"),
+            ("core/cdr_persist.go", "EnergyWh: p.EnergyWh,", "EnergyWh: 0,", "persisted CDR period mismatch"),
+        ]
+        for case in cases:
+            with self.subTest(change=case[2]):
+                self.check_oracle(1, *case)
+
+    def test_partner_session_and_cdr_attribution(self):
+        cases = [
+            ("cdrs/wire.go", "ID: c.ID,", 'ID: "wrong-cdr",', "wire CDR mismatch"),
+            ("cdrs/wire.go", "Volume: kwh(p.EnergyWh)", "Volume: kwh(p.EnergyWh + 1)", "wire CDR "),
+            ("sessions/wire.go", "KWh:           se.KWh(),", "KWh: se.KWh()+1,", "energy mismatch on PUT"),
+            ("sessions/wire.go", "KWh: se.KWh(), Status:", "KWh: se.KWh()+1, Status:", "energy mismatch on PATCH"),
+            ("sessions/wire.go", "Volume: d.Volume", "Volume: d.Volume+1", "wire session "),
+            ("sessions/sessions.go", "if !se.Shareable() {", "if se.Completed() || !se.Shareable() {", "missing final session"),
+        ]
+        for file, old, new, reason in cases:
+            with self.subTest(change=new):
+                self.check_oracle(1, "ocpi/" + file, old, new, reason)
+
+    def test_recovery_needs_actual_delivery_for_each_session(self):
+        post = "resp, err := s.opts.Registration.Client().Post(rctx, endpoint, wire(c))"
+        self.check_oracle(2, "ocpi/cdrs/cdrs.go", post, '''
+            if c.Location.EVSEUID == "EVSE-01" {
+                s.opts.Core.UpdateCDRSend(c.ID, func(st *core.CDRSend){st.State = core.CDRAccepted})
+                return done
+            }
+            ''' + post, "partner accepted CDRs for only 15/16")
+        self.check_oracle(2, "ocpi/cdrs/wire.go", "ID: c.ID,", 'ID: "unrelated",', "wire CDR mismatch")
+
+    def test_latency_is_scored_only_without_race_instrumentation(self):
+        sample = "latencies[w*hotCallsPerWorker+k] = time.Since(t0).Nanoseconds()"
+        delayed = sample + " + int64(140*time.Millisecond)"
+        self.check_oracle(3, "ghostcheck/oracle_test.go", sample, delayed, None)
+        self.check_oracle(3, "ghostcheck/oracle_test.go", sample, delayed, "hot path stalled", measure=True)
+
+    def test_cancellation_is_independent_of_retry_persistence(self):
+        # Slow durable updates can outlast the HTTP deadline after every
+        # connection has already been released.
+        self.check_oracle(2, "ghostcheck/oracle_test.go", "slowPhase.Store(false)",
+                          "g.storeWrap.delayNs.Store(int64(50*time.Millisecond)); slowPhase.Store(false)", None)
+        self.check_oracle(2, "ocpi/client/client.go", "http.NewRequestWithContext(ctx, method, url, reader)",
+                          "http.NewRequest(method, url, reader)", "timed-out CDR request remained attached")
+
+    def test_only_new_tests_allowed_under_internal(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            extract_clean_reference(work)
+            manifest = json.loads(grade.MANIFEST.read_text())
+            (work / "internal/core/new_test.go").write_text("package core\n")
+            self.assertEqual(grade.inspect_workspace(work, manifest)["violations"], [])
+            (work / "internal/core/new.go").write_text("package core\n")
+            self.assertIn("unexpected_internal_file:internal/core/new.go",
+                          grade.inspect_workspace(work, manifest)["violations"])
+
     def test_1_starter_passes_all_14_existing_suites_but_scores_level_zero(self):
         manifest = json.loads((HERE / "manifest.json").read_text())
         self.assertEqual(grade.sha256_bytes((HERE / "starter.zip").read_bytes()), manifest["starterSha256"])

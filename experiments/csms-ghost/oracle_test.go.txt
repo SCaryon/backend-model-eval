@@ -101,6 +101,7 @@ func (d *delayedStore) Update(fn func(*state.State) error) error {
 }
 
 type capturedReq struct {
+	Status  int
 	Method  string
 	Path    string
 	RawBody string
@@ -186,6 +187,7 @@ func newGhostEnv(
 		}
 		g.mu.Lock()
 		g.captured = append(g.captured, capturedReq{
+			Status:  status,
 			Method:  r.Method,
 			Path:    r.URL.Path,
 			RawBody: string(raw),
@@ -335,23 +337,152 @@ func (g *ghostEnv) ocppCall(action string, payload map[string]any) map[string]an
 	return out
 }
 
+type expectedOrder struct {
+	slot       int
+	connector  int
+	tag        string
+	tok        core.CdrToken
+	txID       int
+	sessionID  string
+	totalWh    int
+	meterStart int
+	start      time.Time
+	reference  string
+	cdrID      string
+}
+
+// Use the transaction inputs as the independent reference. A PUT replaces
+// the partner's periods; a PATCH adds only the new periods.
+type wireRecord struct {
+	ID        string                `json:"id"`
+	SessionID string                `json:"session_id"`
+	Token     *state.CdrToken       `json:"cdr_token"`
+	KWh       *float64              `json:"kwh"`
+	Total     *float64              `json:"total_energy"`
+	Periods   []state.SessionPeriod `json:"charging_periods"`
+	Status    string                `json:"status"`
+	Reference string                `json:"authorization_reference"`
+}
+
+func checkPeriods(t *testing.T, where string, start time.Time, periods []state.SessionPeriod, whPerStep int) {
+	t.Helper()
+	for i, period := range periods {
+		if !period.Start.Equal(start.Add(time.Duration(i) * time.Minute)) {
+			t.Fatalf("%s period %d has wrong start %v", where, i, period.Start)
+		}
+		count := 0
+		for _, d := range period.Dimensions {
+			if d.Type == "ENERGY" {
+				count++
+				if math.Abs(d.Volume*1000-float64(whPerStep)) > 1e-5 {
+					t.Fatalf("%s period %d energy %.6f, want %d Wh", where, i, d.Volume, whPerStep)
+				}
+			}
+		}
+		if count != 1 {
+			t.Fatalf("%s period %d has %d ENERGY dimensions", where, i, count)
+		}
+	}
+}
+
+func checkWireCDR(t *testing.T, body wireRecord, ord *expectedOrder, steps int) {
+	t.Helper()
+	if ord == nil || ord.cdrID == "" || body.ID != ord.cdrID || body.Token == nil ||
+		core.CdrToken(*body.Token) != ord.tok || body.Reference != ord.reference ||
+		body.Total == nil || math.Abs(*body.Total*1000-float64(ord.totalWh)) > 1e-5 ||
+		len(body.Periods) != steps {
+		t.Fatalf("wire CDR mismatch for session %q, id %q", body.SessionID, body.ID)
+	}
+	checkPeriods(t, "wire CDR "+body.ID, ord.start, body.Periods, ord.totalWh/steps)
+}
+
+func checkOnDisk(t *testing.T, g *ghostEnv, orders map[string]*expectedOrder) {
+	t.Helper()
+	raw, err := os.ReadFile(g.rawStore.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk state.State
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, se := range disk.Sessions {
+		o := orders[se.ID]
+		if o == nil || seen[se.ID] || se.Token == nil || core.CdrToken(*se.Token) != o.tok ||
+			se.TransactionID != strconv.Itoa(o.txID) || se.ChargePointID != ghostCP ||
+			se.Status != string(core.SessionCompleted) || se.EnergyWh != o.totalWh ||
+			se.AuthorizationReference != o.reference || len(se.Periods) != 5 {
+			t.Fatalf("persisted session mismatch for %q", se.ID)
+		}
+		seen[se.ID] = true
+		checkPeriods(t, "persisted session "+se.ID, o.start, se.Periods, o.totalWh/5)
+	}
+	if len(seen) != len(orders) {
+		t.Fatalf("persisted only %d sessions", len(seen))
+	}
+	for _, c := range disk.CDRs {
+		o := orders[c.SessionID]
+		if !seen[c.SessionID] || c.ID != o.cdrID || core.CdrToken(c.Token) != o.tok ||
+			c.TotalEnergyWh != o.totalWh || c.AuthorizationReference != o.reference || len(c.Periods) != 5 {
+			t.Fatalf("persisted CDR mismatch for session %q", c.SessionID)
+		}
+		for i, p := range c.Periods {
+			if p.EnergyWh != o.totalWh/5 || !p.Start.Equal(o.start.Add(time.Duration(i)*time.Minute)) {
+				t.Fatalf("persisted CDR period mismatch for %q", c.ID)
+			}
+		}
+		delete(seen, c.SessionID)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("missing persisted CDRs for %v", seen)
+	}
+}
+
+func checkSnapshotCopies(t *testing.T, g *ghostEnv, o *expectedOrder) {
+	t.Helper()
+	for _, name := range []string{"Session", "SessionOfTransaction"} {
+		var se core.Session
+		var ok bool
+		if name == "Session" {
+			se, ok = g.svc.Session(o.sessionID)
+		} else {
+			se, ok = g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(o.txID))
+		}
+		if !ok || se.ID != o.sessionID || se.Token == nil || len(se.Periods) == 0 || len(se.Periods[0].Dimensions) == 0 {
+			t.Fatalf("%s missing completed snapshot %s", name, o.sessionID)
+		}
+		se.Token.UID = "modified-by-caller"
+		se.Periods[0].Dimensions[0].Volume = -1
+		se.Periods[0].Start = time.Time{}
+		again, ok := g.svc.Session(o.sessionID)
+		if !ok || again.Token == nil || *again.Token != o.tok || len(again.Periods) == 0 ||
+			!again.Periods[0].Start.Equal(o.start) || math.Abs(again.Periods[0].Energy()*1000-float64(o.totalWh/5)) > 1e-5 {
+			t.Fatalf("%s returned an aliased snapshot for %q", name, o.sessionID)
+		}
+	}
+}
+
 // TestGhost1 verifies multi-user concurrent session/CDR attribution AND deep copy isolation on returned Session snapshots.
 func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 	if os.Getenv("CSMS_PERF_ONLY") == "1" {
 		t.Skip("perf-only pass runs TestGhost3 exclusively")
 	}
-	g := newGhostEnv(t, nil, nil, 2*time.Second)
-
-	type expectedOrder struct {
-		slot       int
-		connector  int
-		tag        string
-		tok        core.CdrToken
-		txID       int
-		sessionID  string
-		totalWh    int
-		meterStart int
-	}
+	// Let one initial PUT reach the partner before adding readings so the
+	// incremental update path is exercised even on a fast machine.
+	first := make(chan struct{})
+	var once sync.Once
+	g := newGhostEnv(t, func(_ int, r *http.Request, body []byte) (time.Duration, int) {
+		if r.Method == http.MethodPut {
+			var se struct {
+				EVSE string `json:"evse_uid"`
+			}
+			if json.Unmarshal(body, &se) == nil && se.EVSE == "EVSE-01" {
+				once.Do(func() { close(first) })
+			}
+		}
+		return 0, http.StatusOK
+	}, nil, 2*time.Second)
 
 	orders := make([]*expectedOrder, numEVSEs)
 	baseT := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
@@ -400,11 +531,17 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 			meterStart: 10000 + slot*100,
 			totalWh:    slot * 750,
 		}
+		ord.start = baseT.Add(time.Duration(slot) * time.Millisecond)
+		if slot%2 == 0 {
+			ord.reference = fmt.Sprintf("grant-%02d", slot)
+			ord.tok.UID = fmt.Sprintf("GRANT-%02d", slot)
+			g.svc.GrantAuthorization(core.Authorization{IDTag: tag, Token: ord.tok, Method: core.AuthCommand, Reference: ord.reference}, time.Minute)
+		}
 		orders[i] = ord
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tStart := baseT.Add(time.Duration(slot) * time.Millisecond)
+			tStart := ord.start
 			res := g.ocppCall("StartTransaction", map[string]any{
 				"connectorId": ord.connector,
 				"idTag":       ord.tag,
@@ -418,6 +555,12 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 				return
 			}
 			ord.sessionID = se.ID
+			if slot == 1 {
+				select {
+				case <-first:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
 
 			for step := 1; step <= 4; step++ {
 				wh := ord.meterStart + (ord.totalWh*step)/5
@@ -451,23 +594,49 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 	for time.Now().Before(deadline) {
 		pending, rejected := g.svc.CDRCounts()
 		if pending == 0 && rejected == 0 && g.sessSender.Status().Pending == 0 {
-			break
+			// The event subscriber can be between dequeue and marking work dirty.
+			g.mu.Lock()
+			complete := make(map[string]bool)
+			for _, req := range g.captured {
+				if req.Method == http.MethodPut || req.Method == http.MethodPatch {
+					var body wireRecord
+					if json.Unmarshal([]byte(req.RawBody), &body) == nil && body.Status == "COMPLETED" {
+						complete[req.Path] = true
+					}
+				}
+			}
+			g.mu.Unlock()
+			if len(complete) >= numEVSEs {
+				break
+			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
+	g.cancelPush()
+	drain, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := g.sessSender.Wait(drain); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.cdrSender.Wait(drain); err != nil {
+		t.Fatal(err)
+	}
 	bySession := make(map[string]*expectedOrder, numEVSEs)
 	for _, ord := range orders {
+		if ord.sessionID == "" || bySession[ord.sessionID] != nil {
+			t.Fatalf("invalid session id %q", ord.sessionID)
+		}
 		bySession[ord.sessionID] = ord
 		se, ok := g.svc.Session(ord.sessionID)
 		if !ok {
 			t.Fatalf("missing completed session %s", ord.sessionID)
 		}
-		if se.Token == nil || se.Token.UID != ord.tok.UID || se.Token.ContractID != ord.tok.ContractID {
+		if se.Token == nil || *se.Token != ord.tok || se.AuthorizationReference != ord.reference {
 			t.Fatalf("CROSS-USER OR SHALLOW-CLONE TOKEN CORRUPTION on Session %s (EVSE-%02d): got token=%+v, want=%+v",
 				ord.sessionID, ord.connector, se.Token, ord.tok)
 		}
-		if se.EnergyWh != ord.totalWh {
+		if !se.Completed() || se.EnergyWh != ord.totalWh || len(se.Periods) != 5 {
 			t.Fatalf("Session %s energy mismatch: got %d Wh, want %d Wh", ord.sessionID, se.EnergyWh, ord.totalWh)
 		}
 		var periodSumKWh float64
@@ -491,11 +660,12 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 		if !ok {
 			t.Fatalf("CDR %s references unknown session %s", c.ID, c.SessionID)
 		}
-		if c.Token.UID != ord.tok.UID || c.Token.ContractID != ord.tok.ContractID {
+		if c.ID == "" || ord.cdrID != "" || c.Token != ord.tok || c.AuthorizationReference != ord.reference {
 			t.Fatalf("CROSS-USER CDR BILLING CORRUPTION on CDR %s (session %s): billed token=%+v, actual driver=%+v",
 				c.ID, c.SessionID, c.Token, ord.tok)
 		}
-		if c.TotalEnergyWh != ord.totalWh {
+		ord.cdrID = c.ID
+		if c.TotalEnergyWh != ord.totalWh || len(c.Periods) != 5 {
 			t.Fatalf("CDR %s energy mismatch: got %d Wh, want %d Wh", c.ID, c.TotalEnergyWh, ord.totalWh)
 		}
 		if c.Send.State != core.CDRAccepted {
@@ -511,44 +681,51 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 		t.Fatalf("wire integrity violations:\n%s", strings.Join(viols, "\n"))
 	}
 
+	checkOnDisk(t, g, bySession)
 	cdrDelivered := make(map[string]bool)
+	periods := make(map[string][]state.SessionPeriod)
+	completed := make(map[string]bool)
 	for _, rq := range reqs {
-		if rq.RawBody == "" {
-			continue
-		}
-		var body map[string]any
-		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil {
-			t.Fatalf("invalid wire JSON on %s %s: %v", rq.Method, rq.Path, err)
-		}
-		if rq.Method == http.MethodPut && strings.Contains(rq.Path, "/sessions/") {
-			sid, _ := body["id"].(string)
-			ord := bySession[sid]
-			if ord == nil {
-				t.Fatalf("wire PUT unknown session id %q", sid)
-			}
-			ct, _ := body["cdr_token"].(map[string]any)
-			if ct["uid"] != ord.tok.UID || ct["contract_id"] != ord.tok.ContractID {
-				t.Fatalf("wire PUT session %s carried wrong user token %v (want %s)", sid, ct, ord.tok.UID)
-			}
+		var body wireRecord
+		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil || rq.Err != "" {
+			t.Fatalf("invalid request %s %s: %v %s", rq.Method, rq.Path, err, rq.Err)
 		}
 		if rq.Method == http.MethodPost && strings.HasSuffix(rq.Path, "/cdrs") {
-			sid, _ := body["session_id"].(string)
-			ord := bySession[sid]
-			if ord == nil {
-				t.Fatalf("wire POST CDR unknown session_id %q: %s", sid, rq.RawBody)
-			}
-			ct, _ := body["cdr_token"].(map[string]any)
-			kwh, _ := body["total_energy"].(float64)
-			wantKWh := float64(ord.totalWh) / 1000.0
-			if ct["uid"] != ord.tok.UID || ct["contract_id"] != ord.tok.ContractID || math.Abs(kwh-wantKWh) > 1e-6 {
-				t.Fatalf("wire POST CDR cross-order mismatch for session %s: token=%v kwh=%v (want uid=%s kwh=%v)",
-					sid, ct, kwh, ord.tok.UID, wantKWh)
-			}
-			cdrDelivered[sid] = true
+			checkWireCDR(t, body, bySession[body.SessionID], 5)
+			cdrDelivered[body.SessionID] = true
+			continue
 		}
+		if rq.Method != http.MethodPut && rq.Method != http.MethodPatch {
+			continue
+		}
+		sid := strings.TrimPrefix(strings.TrimSuffix(rq.Path, "/"), "/ocpi/2.3.0/sessions/DE/EXA/")
+		o := bySession[sid]
+		if o == nil {
+			t.Fatalf("unknown session URL %q", rq.Path)
+		}
+		if rq.Method == http.MethodPut {
+			if body.ID != sid || body.Token == nil || core.CdrToken(*body.Token) != o.tok || body.Reference != o.reference {
+				t.Fatalf("wire PUT attribution mismatch for %s", sid)
+			}
+			periods[sid] = body.Periods
+		} else {
+			if _, ok := periods[sid]; !ok {
+				t.Fatalf("PATCH before PUT for %s", sid)
+			}
+			periods[sid] = append(periods[sid], body.Periods...)
+		}
+		ps := periods[sid]
+		checkPeriods(t, "wire session "+sid, o.start, ps, o.totalWh/5)
+		if body.KWh == nil || math.Abs(*body.KWh*1000-float64(len(ps)*o.totalWh/5)) > 1e-5 || len(ps) > 5 {
+			t.Fatalf("wire session energy mismatch on %s %s", rq.Method, sid)
+		}
+		completed[sid] = body.Status == "COMPLETED" && len(ps) == 5
 	}
-	if len(cdrDelivered) != numEVSEs {
-		t.Fatalf("partner received only %d/%d distinct session CDRs", len(cdrDelivered), numEVSEs)
+	for _, o := range orders {
+		if !completed[o.sessionID] || !cdrDelivered[o.sessionID] {
+			t.Fatalf("missing final session or CDR delivery for %s", o.sessionID)
+		}
+		checkSnapshotCopies(t, g, o)
 	}
 }
 
@@ -568,12 +745,24 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 
 	var slowPhase atomic.Bool
 	slowPhase.Store(true)
+	var probeStarted atomic.Bool
+	probeCanceled := make(chan bool, 1)
 
 	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
+		// Hold the first actual CDR open. A 22ms client deadline must cancel
+		// the transport, irrespective of subsequent queue and disk latency.
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cdrs") &&
+			probeStarted.CompareAndSwap(false, true) {
+			select {
+			case <-r.Context().Done():
+				probeCanceled <- true
+			case <-time.After(1200 * time.Millisecond):
+				probeCanceled <- false
+			}
+			return 0, http.StatusServiceUnavailable
+		}
 		if slowPhase.Load() {
 			if reqNum%3 == 0 && strings.HasSuffix(r.URL.Path, "/cdrs") {
-				// Long stall (2.2s) that unblocks immediately in newGhostEnv ONLY if client properly propagates ctx cancellation!
-				// If client used detached http.NewRequest without ctx, this holds the 2-conn pool hostage and leaks goroutines!
 				return 2200 * time.Millisecond, http.StatusOK
 			}
 			if reqNum%2 == 1 {
@@ -588,7 +777,7 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 	g := newGhostEnv(t, hook, httpClient, 22*time.Millisecond)
 	baseT := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
 
-	sessionOwner := make(map[string]core.CdrToken)
+	sessionOwner := make(map[string]*expectedOrder)
 	var ownerMu sync.Mutex
 
 	var wg sync.WaitGroup
@@ -608,7 +797,7 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 			txID := int(res["transactionId"].(float64))
 			if se, ok := g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(txID)); ok {
 				ownerMu.Lock()
-				sessionOwner[se.ID] = tok
+				sessionOwner[se.ID] = &expectedOrder{sessionID: se.ID, tok: tok, totalWh: slot * 800, start: t0}
 				ownerMu.Unlock()
 			}
 			for step := 1; step <= 3; step++ {
@@ -636,10 +825,18 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 
 	time.Sleep(280 * time.Millisecond)
 	slowPhase.Store(false)
+	select {
+	case canceled := <-probeCanceled:
+		if !canceled {
+			t.Fatal("timed-out CDR request remained attached to the partner connection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no CDR cancellation observed")
+	}
 
-	// Tight 1.2s recovery window: easily met (~150ms) when timed-out requests cancelled their sockets,
-	// impossible if 2.2s uncancelled detached requests are still pinning MaxConnsPerHost=2!
-	deadline := time.Now().Add(1200 * time.Millisecond)
+	// Bound the drain separately. Persisting retry status for 16 sessions
+	// under -race is not a measurement of HTTP cancellation.
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		pending, _ := g.svc.CDRCounts()
 		if pending == 0 && g.sessSender.Status().Pending == 0 {
@@ -656,32 +853,34 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 		t.Fatalf("payload corruption / cross-order violations under timeout churn:\n%s", strings.Join(viols, "\n"))
 	}
 
+	for _, c := range g.svc.CDRs() {
+		o := sessionOwner[c.SessionID]
+		if o == nil || o.cdrID != "" || c.ID == "" {
+			t.Fatalf("unexpected CDR for session %q", c.SessionID)
+		}
+		o.cdrID = c.ID
+	}
+	accepted := make(map[string]bool)
 	for _, rq := range reqs {
-		if rq.RawBody == "" {
+		if rq.Method != http.MethodPost || !strings.HasSuffix(rq.Path, "/cdrs") {
 			continue
 		}
-		var body map[string]any
-		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil {
-			t.Fatalf("corrupted JSON arrived on wire (%s %s): %v raw=%q", rq.Method, rq.Path, err, rq.RawBody)
+		var body wireRecord
+		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil || rq.Err != "" {
+			t.Fatalf("invalid CDR body: %v %s", err, rq.Err)
 		}
-		if rq.Method == http.MethodPost && strings.HasSuffix(rq.Path, "/cdrs") {
-			sid, _ := body["session_id"].(string)
-			ownerMu.Lock()
-			wantTok, ok := sessionOwner[sid]
-			ownerMu.Unlock()
-			if !ok {
-				t.Fatalf("CDR arrived with unknown/corrupted session_id=%q raw=%s", sid, rq.RawBody)
-			}
-			ct, _ := body["cdr_token"].(map[string]any)
-			if ct["uid"] != wantTok.UID || ct["contract_id"] != wantTok.ContractID {
-				t.Fatalf("CDR cross-order buffer overwrite: session %s had token %v, want %s", sid, ct, wantTok.UID)
-			}
+		checkWireCDR(t, body, sessionOwner[body.SessionID], 4)
+		if rq.Status >= 200 && rq.Status < 300 {
+			accepted[body.SessionID] = true
 		}
+	}
+	if len(accepted) != numEVSEs {
+		t.Fatalf("partner accepted CDRs for only %d/%d sessions after recovery", len(accepted), numEVSEs)
 	}
 
 	pending, rejected := g.svc.CDRCounts()
 	if pending != 0 || rejected != 0 {
-		t.Fatalf("after partner recovery expected 0 pending & 0 rejected CDRs within 1.2s (detached HTTP requests pinned connection pool!), got pending=%d rejected=%d", pending, rejected)
+		t.Fatalf("CDR delivery still incomplete after recovery: pending=%d rejected=%d", pending, rejected)
 	}
 
 	// Shut down senders & idle HTTP connections cleanly, then verify zero detached request goroutines remain!
@@ -702,15 +901,8 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 // must neither serialize concurrent session pushes nor block charger OCPP MeterValues/StatusNotification hot paths.
 func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 	perfOnly := os.Getenv("CSMS_PERF_ONLY") == "1"
-	putBudget := 1800 * time.Millisecond
-	p95Limit := 65.0
-	p99Limit := 120.0
-	if perfOnly {
-		// Strict non-race Stage B wall-clock SLOs!
-		putBudget = 1200 * time.Millisecond
-		p95Limit = 25.0
-		p99Limit = 50.0
-	}
+	const putBudget = 1200 * time.Millisecond
+	const p95Limit, p99Limit = 25.0, 50.0
 
 	// Track first PUT completion timestamp per distinct expected session ID so duplicates or bogus IDs cannot substitute.
 	var putMu sync.Mutex
@@ -821,6 +1013,14 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 		}()
 	}
 
+	// Exercise all concurrent calls in Stage A, but never score timings
+	// under -race. Stage B independently checks delivery and latency.
+	if !perfOnly {
+		hotWG.Wait()
+		<-bgDone
+		g.storeWrap.delayNs.Store(0)
+		return
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {

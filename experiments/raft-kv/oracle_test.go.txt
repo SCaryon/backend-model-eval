@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -353,6 +354,16 @@ func TestOracleSelfCheckLinearizabilitySolver(t *testing.T) {
 	}
 }
 
+func minorityPairs(peers int) [][2]int {
+	var pairs [][2]int
+	for a := 0; a < peers; a++ {
+		for b := a + 1; b < peers; b++ {
+			pairs = append(pairs, [2]int{a, b})
+		}
+	}
+	return pairs
+}
+
 func TestL1_ElectionAndMinorityLeaderStaleReadTrap(t *testing.T) {
 	baseGoroutines := runtime.NumGoroutine()
 	r := newKVRig(t, 5, 0, 101)
@@ -372,10 +383,14 @@ func TestL1_ElectionAndMinorityLeaderStaleReadTrap(t *testing.T) {
 		t.Fatalf("idle heartbeat count out of Raft protocol bounds: %d RPCs in 1s (want 4..80)", idleRPCs)
 	}
 
-	for split := 0; split < 5; split++ {
-		minority := []int{split, (split + 1) % 5}
-		majority := []int{(split + 2) % 5, (split + 3) % 5, (split + 4) % 5}
-		r.net.Partition(minority, majority)
+	for split, minority := range minorityPairs(r.peers) {
+		var majority []int
+		for id := 0; id < r.peers; id++ {
+			if id != minority[0] && id != minority[1] {
+				majority = append(majority, id)
+			}
+		}
+		r.net.Partition(minority[:], majority)
 
 		majCli := r.makeClient(majority...)
 		wantVal := fmt.Sprintf("v_maj_%d", split)
@@ -386,7 +401,7 @@ func TestL1_ElectionAndMinorityLeaderStaleReadTrap(t *testing.T) {
 		}
 		pCancel()
 
-		minCli := r.makeClient(minority...)
+		minCli := r.makeClient(minority[:]...)
 		gCtx, gCancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
 		got, err := minCli.Get(gCtx, "k1")
 		gCancel()
@@ -415,87 +430,151 @@ func TestL2_Figure8PartitionAndCrashPersistence(t *testing.T) {
 	baseGoroutines := runtime.NumGoroutine()
 	const peers = 5
 	net := cluster.NewNetwork(peers, 202)
-	net.SetReliable(false, 0.12, 15*time.Millisecond)
 	persisters := make([]*cluster.Persister, peers)
 	nodes := make([]*raft.Node, peers)
-	stopReaders := make([]chan struct{}, peers)
-	committed := make([]map[int]string, peers)
+	stopReaders := make([]func(), peers)
+	// A node can replay its committed prefix on restart. The cluster's
+	// commitment at each index, however, survives even a full power loss.
 	var mu sync.Mutex
+	committed := make(map[int]string)
+	var applied [peers]int
 
 	stopPeer := func(id int) {
 		net.DetachNode(id)
-		mu.Lock()
-		nd := nodes[id]
-		nodes[id] = nil
-		sr := stopReaders[id]
-		stopReaders[id] = nil
-		mu.Unlock()
-		if nd != nil {
-			nd.Kill()
-		}
-		if sr != nil {
-			close(sr)
+		if nodes[id] != nil {
+			nodes[id].Kill()
+			nodes[id] = nil
+			stopReaders[id]()
 		}
 	}
 
 	boot := func(id int) {
-		stopPeer(id)
 		persisters[id] = persisters[id].Clone()
 		ep := net.AttachNode(id)
 		ch := make(chan raft.ApplyMsg, 256)
-		sr := make(chan struct{})
-		nd := raft.NewNode(id, peers, ep, persisters[id], ch)
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		stopReaders[id] = func() { close(stop); <-stopped }
 		mu.Lock()
-		nodes[id] = nd
-		stopReaders[id] = sr
-		committed[id] = make(map[int]string)
+		applied[id] = 0
 		mu.Unlock()
-		go func(me int, c <-chan raft.ApplyMsg, done <-chan struct{}) {
+		observe := func(msg raft.ApplyMsg) {
+			mu.Lock()
+			defer mu.Unlock()
+			if msg.SnapshotValid {
+				if msg.SnapshotIndex <= applied[id] || msg.CommandValid {
+					t.Errorf("node %d invalid snapshot at %d after %d", id, msg.SnapshotIndex, applied[id])
+					return
+				}
+				applied[id] = msg.SnapshotIndex
+				return
+			}
+			if !msg.CommandValid {
+				return
+			}
+			idx := msg.CommandIndex
+			if idx != applied[id]+1 {
+				t.Errorf("node %d non-contiguous ApplyMsg: expected %d, got %d", id, applied[id]+1, idx)
+			}
+			if prev, ok := committed[idx]; ok && prev != string(msg.Command) {
+				t.Errorf("conflicting commit at index %d: had %q, node %d applied %q", idx, prev, id, msg.Command)
+			} else {
+				committed[idx] = string(msg.Command)
+			}
+			applied[id] = idx
+		}
+		go func() {
+			defer close(stopped)
 			for {
 				select {
-				case <-done:
-					return
-				case msg, ok := <-c:
-					if !ok {
-						t.Errorf("node %d illegally closed external applyCh on Kill()", me)
-						return
-					}
-					if !msg.CommandValid {
-						continue
-					}
-					val := string(msg.Command)
-					mu.Lock()
-					for peer := 0; peer < peers; peer++ {
-						if prev, ok := committed[peer][msg.CommandIndex]; ok && prev != val {
-							t.Errorf("RAFT SAFETY SPLIT-BRAIN at index %d: peer %d had %q vs peer %d %q", msg.CommandIndex, peer, prev, me, val)
+				case <-stop:
+					// Drain anything queued before Kill, including a forbidden
+					// close. No prior reader may update the next incarnation.
+					for {
+						select {
+						case msg, ok := <-ch:
+							if !ok {
+								t.Errorf("node %d closed external applyCh", id)
+								return
+							}
+							observe(msg)
+						default:
+							return
 						}
 					}
-					committed[me][msg.CommandIndex] = val
-					mu.Unlock()
+				case msg, ok := <-ch:
+					if !ok {
+						t.Errorf("node %d closed external applyCh", id)
+						return
+					}
+					observe(msg)
 				}
 			}
-		}(id, ch, sr)
+		}()
+		nodes[id] = raft.NewNode(id, peers, ep, persisters[id], ch)
 	}
 
-	for i := 0; i < peers; i++ {
+	for i := range nodes {
 		persisters[i] = cluster.NewPersister()
 		boot(i)
 	}
 	defer func() {
-		for i := 0; i < peers; i++ {
+		for i := range nodes {
 			stopPeer(i)
 		}
 	}()
 
+	// Check election on a healthy network, before enabling fault injection.
+	start := time.Now()
+	for {
+		leaders := 0
+		for _, node := range nodes {
+			if _, leader := node.Status(); leader {
+				leaders++
+			}
+		}
+		if leaders == 1 {
+			break
+		}
+		if time.Since(start) >= 1500*time.Millisecond {
+			t.Fatalf("expected one leader within 1.5s, got %d", leaders)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Poll all proposed indices until the deadline. Checking only the latest
+	// proposal after a fixed delay loses slower but valid confirmations.
+	barrier := func(command string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		var retry time.Time
+		var indices []int
+		for time.Now().Before(deadline) {
+			if time.Now().After(retry) {
+				for _, nd := range nodes {
+					if idx, _, ok := nd.Propose([]byte(command)); ok && idx > 0 {
+						indices = append(indices, idx)
+					}
+				}
+				retry = time.Now().Add(500 * time.Millisecond)
+			}
+			mu.Lock()
+			for _, idx := range indices {
+				if committed[idx] == command && slices.Min(applied[:]) >= idx {
+					mu.Unlock()
+					return
+				}
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("cluster failed to converge on %s within 5s", command)
+	}
+
+	net.SetReliable(false, 0.12, 15*time.Millisecond)
 	rng := rand.New(rand.NewPCG(2026, 77))
 	for round := 0; round < 18; round++ {
 		for i := 0; i < peers; i++ {
-			mu.Lock()
-			nd := nodes[i]
-			mu.Unlock()
-			if nd != nil {
-				nd.Propose([]byte(fmt.Sprintf("cmd-r%d-n%d", round, i)))
-			}
+			nodes[i].Propose([]byte(fmt.Sprintf("cmd-r%d-n%d", round, i)))
 		}
 		perm := rng.Perm(peers)
 		if round%3 == 0 {
@@ -513,48 +592,15 @@ func TestL2_Figure8PartitionAndCrashPersistence(t *testing.T) {
 
 	net.Heal()
 	net.SetReliable(true, 0, 0)
-	for i := 0; i < peers; i++ {
+	barrier("before-power-loss")
+	for i := range nodes {
 		stopPeer(i)
 	}
-	for i := 0; i < peers; i++ {
+	for i := range nodes {
 		boot(i)
 	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	agreed := false
-	for time.Now().Before(deadline) {
-		for i := 0; i < peers; i++ {
-			mu.Lock()
-			nd := nodes[i]
-			mu.Unlock()
-			if nd != nil {
-				if idx, _, ok := nd.Propose([]byte("final-barrier")); ok && idx > 0 {
-					time.Sleep(300 * time.Millisecond)
-					mu.Lock()
-					cnt := 0
-					for p := 0; p < peers; p++ {
-						if committed[p][idx] == "final-barrier" {
-							cnt++
-						}
-					}
-					mu.Unlock()
-					if cnt == peers {
-						agreed = true
-						break
-					}
-				}
-			}
-		}
-		if agreed {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !agreed {
-		t.Fatalf("cluster failed to converge on final-barrier after Figure-8 churn and full power-cycle")
-	}
-
-	for i := 0; i < peers; i++ {
+	barrier("after-power-loss")
+	for i := range nodes {
 		stopPeer(i)
 	}
 	time.Sleep(220 * time.Millisecond)
@@ -650,6 +696,11 @@ func TestL3_SnapshotCompactionAndInstallSnapshotRace(t *testing.T) {
 	}
 }
 
+func cutOneDirection(net *cluster.Network, from, to int) {
+	net.Heal()
+	net.SetLink(from, to, false)
+}
+
 func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 	r := newKVRig(t, 5, 4096, 404)
 	r.net.SetReliable(false, 0.15, 22*time.Millisecond)
@@ -669,9 +720,7 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 			case 0:
 				r.net.Partition(perm[:3], perm[3:])
 			case 1:
-				r.net.Heal()
-				r.net.SetLink(perm[3], perm[4], false)
-				r.net.SetLink(perm[4], perm[3], false)
+				cutOneDirection(r.net, perm[3], perm[4])
 			case 2:
 				v := perm[0]
 				r.crashNode(v)
@@ -732,6 +781,9 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 	cliWG.Wait()
 	stopChaos.Store(true)
 	chaosWG.Wait()
+	if history.completed < 40 {
+		t.Fatalf("too few operations succeeded under partition chaos: %d (liveness failure)", history.completed)
+	}
 
 	r.net.SetReliable(true, 0, 0)
 	finalCli := r.makeClient()
@@ -747,8 +799,26 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 		history.record(opRecord{callNano: callT, retNano: retT, key: k, kind: "get", resVal: res}, nil)
 	}
 
-	if history.completed < 40 {
-		t.Fatalf("too few operations succeeded under partition chaos: %d (liveness failure)", history.completed)
+	// Err-only implementations of an operation cannot be distinguished
+	// from timeouts under chaos alone. Require both CAS outcomes on a
+	// fresh key after healing, independently of the mixed-operation score.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	const probe = "post-heal"
+	if got, err := finalCli.Get(ctx, probe); err != nil || got != "" {
+		t.Fatalf("missing key Get: got %q, %v", got, err)
+	}
+	if ok, got, err := finalCli.CAS(ctx, probe, "", "a"); err != nil || !ok || got != "a" {
+		t.Fatalf("CAS on missing key: got %t, %q, %v", ok, got, err)
+	}
+	if ok, got, err := finalCli.CAS(ctx, probe, "", "b"); err != nil || ok || got != "a" {
+		t.Fatalf("CAS mismatch: got %t, %q, %v", ok, got, err)
+	}
+	if got, err := finalCli.Append(ctx, probe, "+"); err != nil || got != "a+" {
+		t.Fatalf("Append after CAS: got %q, %v", got, err)
+	}
+	if got, err := r.makeClient().Get(ctx, probe); err != nil || got != "a+" {
+		t.Fatalf("post-CAS read: got %q, %v", got, err)
 	}
 	if rpcs := r.net.RPCCount(); rpcs > 60000 {
 		t.Fatalf("excessive RPC amplification storm: %d RPCs", rpcs)

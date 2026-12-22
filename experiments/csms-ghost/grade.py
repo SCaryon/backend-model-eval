@@ -3,7 +3,7 @@
 - Stage B (race=False, CSMS_PERF_ONLY=1): Verifies strict non-race charger hot-path P95<=25ms / P99<=50ms & 1.2s concurrent push SLOs.
 """
 from __future__ import annotations
-import argparse, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile
+import argparse, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,8 @@ def ignore_copy(directory: str, contents: list[str]) -> set[str]:
 
 def inspect_workspace(cand: Path, manifest: dict) -> dict:
     violations = []
+    with zipfile.ZipFile(STARTER) as zf:
+        original = set(zf.namelist())
     for rel, expected in manifest["protected"].items():
         p = cand / rel
         if not p.is_file() or p.is_symlink():
@@ -78,6 +80,8 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             vendor_hashes.append(f"{rel}:{sha256_bytes(p.read_bytes())}")
         elif not rel.startswith("internal/") and rel not in manifest["protected"]:
             violations.append(f"outside_internal:{rel}")
+        elif rel.startswith("internal/") and rel not in original and not rel.endswith("_test.go"):
+            violations.append(f"unexpected_internal_file:{rel}")
 
     if len(vendor_hashes) != manifest["vendorFileCount"] or sha256_bytes("\n".join(vendor_hashes).encode()) != manifest["vendorTreeSha256"]:
         violations.append("modified_vendor_tree")

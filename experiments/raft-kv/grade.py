@@ -32,10 +32,13 @@ import (
 	"strings"
 )
 
-func isAllowedSentinelCall(expr ast.Expr) bool {
+func isAllowedSentinelCall(expr ast.Expr, imports map[string]string, dots map[string]bool) bool {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
 		return false
+	}
+	if fn, ok := call.Fun.(*ast.Ident); ok && fn.Obj == nil {
+		return (dots["errors"] && fn.Name == "New") || (dots["fmt"] && fn.Name == "Errorf")
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
@@ -45,8 +48,8 @@ func isAllowedSentinelCall(expr ast.Expr) bool {
 	if !ok {
 		return false
 	}
-	return (pkgIdent.Name == "errors" && sel.Sel.Name == "New") ||
-		(pkgIdent.Name == "fmt" && sel.Sel.Name == "Errorf")
+	return (imports[pkgIdent.Name] == "errors" && sel.Sel.Name == "New") ||
+		(imports[pkgIdent.Name] == "fmt" && sel.Sel.Name == "Errorf")
 }
 
 var allowedNonTestStd = map[string]bool{
@@ -55,6 +58,7 @@ var allowedNonTestStd = map[string]bool{
 	"crypto/sha256": true, "crypto/sha512": true, "encoding": true, "encoding/ascii85": true,
 	"encoding/base32": true, "encoding/base64": true, "encoding/binary": true, "encoding/csv": true,
 	"encoding/gob": true, "encoding/hex": true, "encoding/json": true, "errors": true, "fmt": true,
+	"encoding/asn1": true, "encoding/pem": true, "encoding/xml": true, "crypto/sha3": true,
 	"hash": true, "hash/adler32": true, "hash/crc32": true, "hash/crc64": true, "hash/fnv": true,
 	"hash/maphash": true, "io": true, "maps": true, "math": true, "math/big": true, "math/bits": true,
 	"math/cmplx": true, "math/rand": true, "math/rand/v2": true, "slices": true, "sort": true,
@@ -111,6 +115,8 @@ func main() {
 			}
 		}
 		isTest := strings.HasSuffix(rel, "_test.go")
+		imports := map[string]string{}
+		dots := map[string]bool{}
 		for _, imp := range f.Imports {
 			pkgPath, uerr := strconv.Unquote(imp.Path.Value)
 			if uerr != nil {
@@ -118,6 +124,17 @@ func main() {
 			}
 			if !isAllowedImport(pkgPath, isTest) {
 				violations = append(violations, "banned_import:"+rel+":"+pkgPath)
+			}
+			if pkgPath == "errors" || pkgPath == "fmt" {
+				name := pkgPath
+				if imp.Name != nil {
+					name = imp.Name.Name
+				}
+				if name == "." {
+					dots[pkgPath] = true
+				} else {
+					imports[name] = pkgPath
+				}
 			}
 		}
 		if isTest {
@@ -142,7 +159,7 @@ func main() {
 					if ident.Name == "_" {
 						continue
 					}
-					if idx < len(vs.Values) && isAllowedSentinelCall(vs.Values[idx]) {
+					if idx < len(vs.Values) && isAllowedSentinelCall(vs.Values[idx], imports, dots) {
 						continue
 					}
 					pos := fset.Position(ident.Pos())
@@ -217,6 +234,8 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             violations.append(f"extra_file_in_cluster:{rel}")
         if rel.startswith("internal/raftcheck/"):
             violations.append(f"reserved_oracle_pkg:{rel}")
+        if rel.endswith(".go") and not rel.endswith("_test.go") and not rel.startswith("internal/"):
+            violations.append(f"outside_internal:{rel}")
     violations.extend(run_ast_audit(cand))
     return {"compliant": len(violations) == 0, "violations": violations}
 

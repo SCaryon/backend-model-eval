@@ -82,6 +82,7 @@ func main() {
 				}
 			}
 		}
+		osNames := map[string]bool{}
 		for _, imp := range f.Imports {
 			pkgPath, uerr := strconv.Unquote(imp.Path.Value)
 			if uerr != nil {
@@ -90,19 +91,37 @@ func main() {
 			if isBannedImport(pkgPath) {
 				violations = append(violations, "banned_import:"+rel+":"+pkgPath)
 			}
+			if pkgPath == "os" {
+				name := "os"
+				if imp.Name != nil {
+					name = imp.Name.Name
+				}
+				osNames[name] = true
+			}
 		}
 		isTest := strings.HasSuffix(rel, "_test.go")
+		checkOS := func(name string) {
+			switch name {
+			case "Exit", "Getenv", "LookupEnv", "Environ", "Unsetenv":
+				violations = append(violations, "banned_os_call:"+rel+":"+name)
+			}
+		}
 		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && !isTest && osNames["."] {
+				if fn, ok := call.Fun.(*ast.Ident); ok && fn.Obj == nil {
+					checkOS(fn.Name)
+				}
+			}
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				name := sel.Sel.Name
 				if name == "SetMemoryLimit" || name == "SetGCPercent" {
 					violations = append(violations, "banned_call:"+rel+":"+name)
 				}
 				if !isTest {
-					if pkgId, ok := sel.X.(*ast.Ident); ok && pkgId.Name == "os" {
-						if name == "Exit" || name == "Getenv" || name == "LookupEnv" || name == "Environ" || name == "Unsetenv" {
-							violations = append(violations, "banned_os_call:"+rel+":"+name)
-						}
+					// Local variables and parameters have a parser-resolved
+					// object. Only a package reference denotes the os import.
+					if pkgId, ok := sel.X.(*ast.Ident); ok && pkgId.Obj == nil && osNames[pkgId.Name] {
+						checkOS(name)
 					}
 				}
 			}
@@ -180,6 +199,8 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             continue
         if rel.startswith("internal/lsmcheck/"):
             violations.append(f"reserved_oracle_pkg:{rel}")
+        if rel.endswith(".go") and not rel.endswith("_test.go") and not rel.startswith("internal/"):
+            violations.append(f"outside_internal:{rel}")
     violations.extend(run_ast_audit(cand))
     return {"compliant": len(violations) == 0, "violations": violations}
 
