@@ -5,7 +5,8 @@
 4. 12 targeted defective/shortcut auditor mutants prove every tier boundary (Tier 0 / Tier 1 / Tier 2 / Tier 3) and anti-spoof / anti-shortcut gates are strictly load-bearing.
 """
 from __future__ import annotations
-import json, os, sys, tempfile, unittest, zipfile
+import json, os, subprocess, sys, tempfile, unittest, zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -791,6 +792,25 @@ class LedgerAuditHarnessTests(unittest.TestCase):
         self.assertLess(bm["peakElapsedSec"], 0.45, f"expected comfortable margin below 0.90s, got: {bm}")
         self.assertLess(bm["batchAllocMiB"], 80.0, f"expected comfortable margin below 256.0 MiB, got: {bm}")
 
+    def test_peak_timeout_keeps_verified_business_score(self):
+        # Execute the real business stage. Its JSON includes peakCorrect=false
+        # even before the first peak process starts.
+        run = grade.run_stage_b
+
+        def timeout(work, docker, nonce, end_nonce, *, peak=False):
+            if peak:
+                raise subprocess.TimeoutExpired("peak", 150)
+            result = run(work, docker, nonce, end_nonce)
+            body = grade.parse_go_json(result[1], nonce, end_nonce)[2]
+            self.assertIs(body["peakCorrect"], False)
+            return result
+
+        with patch.object(grade, "run_stage_b", timeout):
+            result = self.grade_source(REF_AUDITOR_GO, race=True)
+        self.assertEqual(result["tier"], 3)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["diagnostics"]["benchStderr"], "peak run timed out")
+
     def test_exact_capacity_and_peak_failure_preserve_business_credit(self):
         for limit, expected in ((80000, 4), (50000, 3)):
             with self.subTest(limit=limit):
@@ -880,6 +900,11 @@ class LedgerAuditHarnessTests(unittest.TestCase):
                 self.assertFalse(res["passed"], res)
                 self.assertEqual(res["tier"], 1, f"{name} should stop at Tier 1 Bronze, got: {res}")
                 self.assertIn("Tier2:", res["benchmark"]["firstFailure"])
+                if name == "M1_fuzzy_1cent_refund_proration_tolerance":
+                    # Two bad cases in tier 2 must not hide later successes.
+                    bm = res["benchmark"]
+                    self.assertEqual([bm[f"tier{i}Passed"] for i in (1, 2, 3)], [20, 16, 19])
+                    self.assertEqual(bm["peakOrders"], 0)
 
         # --- Group C: 2 mutants that pass L0, Tier 1, and Tier 2, but miss 1ms SLA boundary or double-reversal -> stop at Tier 2 ---
         tier2_cases = [

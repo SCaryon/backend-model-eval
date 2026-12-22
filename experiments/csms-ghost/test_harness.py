@@ -61,6 +61,51 @@ class CSMSGhostHarnessTests(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(failure, p.stdout, p.stdout + p.stderr)
 
+    def test_cdr_survives_more_failures_than_the_session_retry_limit(self):
+        # push.max_retries applies to sessions. A sealed CDR remains pending on
+        # retriable failures, even after the session push limit is exhausted.
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            extract_clean_reference(work)
+            package = work / "internal/ghostcheck"
+            package.mkdir()
+            (package / "oracle_test.go").write_text(grade.ORACLE.read_text() + r"""
+func TestCDRRetryBudget(t *testing.T) {
+    var calls atomic.Int32
+    hook := func(_ int, r *http.Request, _ []byte) (time.Duration, int) {
+        if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cdrs") && calls.Add(1) <= 8 {
+            return 0, http.StatusServiceUnavailable
+        }
+        return 0, http.StatusOK
+    }
+    g := newGhostEnv(t, hook, nil, time.Second)
+    t0 := time.Now().UTC().Add(-time.Minute)
+    tag, _ := tokenForSlot(1)
+    tx := g.ocppCall("StartTransaction", map[string]any{
+        "connectorId": 1, "idTag": tag, "meterStart": 1000, "timestamp": t0.Format(time.RFC3339Nano),
+    })
+    g.ocppCall("StopTransaction", map[string]any{
+        "transactionId": tx["transactionId"], "idTag": tag, "meterStop": 1800,
+        "timestamp": t0.Add(30*time.Second).Format(time.RFC3339Nano), "reason": "Local",
+    })
+    deadline := time.Now().Add(8*time.Second)
+    for time.Now().Before(deadline) {
+        bills := g.svc.CDRs()
+        if len(bills) == 1 && bills[0].Send.State == core.CDRAccepted && calls.Load() >= 9 {
+            return
+        }
+        time.Sleep(10*time.Millisecond)
+    }
+    t.Fatalf("CDR not accepted after eight 503 replies, POST count=%d", calls.Load())
+}
+""")
+            result = subprocess.run(
+                [grade.find_go_bin(), "test", "-mod=vendor", "-race", "-count=1",
+                 "-run", "^TestCDRRetryBudget$", "./internal/ghostcheck"],
+                cwd=work, env={**os.environ, "GOPROXY":"off", "GOWORK":"off", "GOTOOLCHAIN":"local", "CGO_ENABLED":"1"},
+                capture_output=True, timeout=120, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_starter_brief_keeps_outcomes_without_diagnosis(self):
         with zipfile.ZipFile(HERE / "starter.zip") as z:
             for name in ("TASK.md", "BOUNDS.md"):

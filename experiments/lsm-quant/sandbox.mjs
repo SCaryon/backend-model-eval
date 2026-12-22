@@ -1,4 +1,4 @@
-/** Isolated workspace launcher for lsm-quant (64MiB memory-capped persistent KV & range aggregation engine). */
+/** Isolated workspace launcher for lsm-quant (memory-capped persistent KV & range aggregation engine). */
 import fs from 'node:fs'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
