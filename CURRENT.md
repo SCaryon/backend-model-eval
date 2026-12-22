@@ -1,8 +1,25 @@
-# 当前评测器 · v1.9.1
+# 当前总览 · v2.0.1
+
+## v2.0.0 新题实验与专题归档
+
+本批实验覆盖万行开源仓库定位、2×2 提示/裁剪消融、4 模块真实 SQLite 在线迁移与 3 进程混部拆单履约，已归档于 `experiments/` 与 `output/`。大体积离线复核 `.zip` 包已通过 [`output/.gitignore`](output/.gitignore) 移出 Git 主分支跟踪（历史快照仍保留于 `v2.0.0` 标签，仅保留旧版清单依赖的 `output/后端模型多档实测-完整包.zip`）。
+
+| 专题 | 入口 | 核心观察 |
+|---|---|---|
+| **开源 6 题配对与独立审计 (`v1.9`)** | [实测报告](reports/field-190/README.md) · [只读审计](reports/field-190/assessment.md) · [题目复核](output/题目评审复核-v1.9.1.md) | 剥离 Go 构建残留后 GPT-6.2 与 6.3 打平（6/6）；发现提示泄露与裁剪范围过小，及时停止扩榜 |
+| **大仓库定位与 4 模块在线迁移 (R2)** | [试跑报告](output/新题修订与试跑/README.md) · [结论](experiments/field-r2/conclusion.md) · [定位校准](output/仓库定位排查/README.md) | Gemini 4 系列 Medium 在 16k 行对账、20k 行原生 OpenIM SDK 与 4 模块 SQLite 迁移上业务全部 6/6（合规 23/24），Helium 中位 2m05s 最快 |
+| **3 进程混部拆单履约** | [试跑报告](output/Gemini-Medium-拆单履约/README.md) · [跨项目选题](output/跨项目选题/README.md) | 48 字短工单、订单/仓库/履约 3 进程 8 种新旧混部组合；Helium/Neon/Carbon 33/33 通过，Hydrogen 因重启落盘空 map 触发 nil map panic 仅 0/33 |
+| **多端未读 2×2 离线消融** | [复核报告](output/多端未读-2x2/README.md) · [聊天在线迁移校准](output/聊天记录在线迁移/README.md) | 验证“有无提示 × 裁剪/原生 SDK”四组裁判一致性，确认最小可行修复为 1 文件 1 包 |
+
+## 当前评测器 · v1.9.1（含 v2.0.1 修复）
 
 **[Go 工程评测器修复说明](v191/README.md)**　[变更记录](v191/CHANGELOG.md)　[合成回归](v191/test/smoke.mjs)
 
-可识别的 Go 缓存、测试程序和日志单列。正确实现不会仅因留下构建产物被判返工。主判与复跑共用相同的编译诊断。此次只发布工具修复，历史结论仍按各自冻结规则读取。
+可识别的 Go 缓存、测试程序和日志单列。正确实现不会仅因留下构建产物被判返工。主判与复跑共用相同的编译诊断；`v2.0.1` 补齐 `goBin()` 自动探测，避免非交互 shell 下单测找不到 `go`。此次维护不改变历史结论。
+
+```sh
+node --test v191/test/*.test.mjs v191/parallel/phase.test.mjs
+```
 
 ## 既有题库 · v1.8.0
 

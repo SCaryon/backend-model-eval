@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 import {execFileSync} from 'node:child_process'
 import {basename,dirname,join} from 'node:path'
-import {digest,walk,hash,sha,stamp,targets,write,assertOrigin} from './lib.mjs'
+import {digest,walk,hash,sha,stamp,targets,write,assertOrigin,goBin} from './lib.mjs'
 export const testFile=p=>p.endsWith('_test.go')
 export const maxBytes=1048576
 export const allowed=(spec,p)=>Object.hasOwn(spec.packages,dirname(p))&&/^[A-Za-z][A-Za-z0-9_]*\.go$/.test(basename(p))&&basename(p)!=='v19_private_test.go'
@@ -17,7 +17,7 @@ function goBinary(f,n,packages){
  if(!['7f454c46','cffaedfe','feedfacf','cefaedfe','feedface'].includes(header.toString('hex'))&&header.toString('ascii',0,2)!=='MZ')return false
  try{
   // Read build information only. Never execute a submitted binary.
-  const info=execFileSync('go',['version','-m',f],{encoding:'utf8',timeout:8000,maxBuffer:524288,stdio:['ignore','pipe','ignore'],env:{...process.env,GOWORK:'off',GOENV:'off',GOPROXY:'off',GOTOOLCHAIN:'local'}})
+  const info=execFileSync(goBin(),['version','-m',f],{encoding:'utf8',timeout:8000,maxBuffer:524288,stdio:['ignore','pipe','ignore'],env:{...process.env,GOWORK:'off',GOENV:'off',GOPROXY:'off',GOTOOLCHAIN:'local'}})
   const id=info.match(/^\s*path\t([^\r\n]+)/m)?.[1]
   return !!id&&packages.some(p=>id.endsWith('/'+p+'.test'))
  }catch{return false}

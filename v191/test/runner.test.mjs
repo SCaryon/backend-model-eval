@@ -5,7 +5,7 @@ import {join,dirname} from 'node:path'
 import {tmpdir}from 'node:os'
 import {execFileSync}from 'node:child_process'
 import {capture,inspectFiles,maxBytes}from'../runner/collect.mjs'
-import {hashes,sha,digest,sorted,version}from'../runner/lib.mjs'
+import {hashes,sha,digest,sorted,version,goBin}from'../runner/lib.mjs'
 import {submission,attempt,decide,specId}from'../runner/judge.mjs'
 import {buildOutcome}from'../runner/box.mjs'
 import {event,initial}from'../runner/metadata.mjs'
@@ -26,7 +26,7 @@ function fixture(t){
 test('an actual Go binary over 1 MiB is excluded without requiring a second file',t=>{
  const f=fixture(t)
  const out=join(f.dir,'app.test')
- execFileSync('go',['test','-c','-o',out,'./app'],{cwd:f.dir,env:{...process.env,GOENV:'off',GOTOOLCHAIN:'local',GOWORK:'off',GOPROXY:'off',GOSUMDB:'off',CGO_ENABLED:'0'}})
+ execFileSync(goBin(),['test','-c','-o',out,'./app'],{cwd:f.dir,env:{...process.env,GOENV:'off',GOTOOLCHAIN:'local',GOWORK:'off',GOPROXY:'off',GOSUMDB:'off',CGO_ENABLED:'0'}})
  assert(fs.statSync(out).size>maxBytes)
  const m=capture(f.dir,f.spec,f.saved)
  assert.deepEqual(m.problems,[])
@@ -126,4 +126,17 @@ test('each target package must run a stable new test and artifact counts never o
  assert(decide(spec,sub,record).issues.includes('no-stable-test/q'))
  record.exam.results[0].code=1
  assert(decide(spec,sub,record).issues.includes('exam-failed'))
+})
+test('goBin resolves GO_BIN first and falls back to PATH or HOME/sdk toolchains',t=>{
+ const root=fs.mkdtempSync(join(tmpdir(),'go191-bin-'))
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
+ const sdkBin=join(root,'sdk','go1.24.3','bin','go')
+ fs.mkdirSync(dirname(sdkBin),{recursive:true})
+ fs.writeFileSync(sdkBin,'#!/bin/sh\n',{mode:0o755})
+ assert.equal(goBin({GO_BIN:'/custom/go',PATH:'',HOME:root}),'/custom/go')
+ assert.equal(goBin({PATH:'',HOME:root}),sdkBin)
+ const pathDir=join(root,'bin'),pathBin=join(pathDir,'go')
+ fs.mkdirSync(pathDir,{recursive:true})
+ fs.writeFileSync(pathBin,'#!/bin/sh\n',{mode:0o755})
+ assert.equal(goBin({PATH:pathDir,HOME:root}),pathBin)
 })

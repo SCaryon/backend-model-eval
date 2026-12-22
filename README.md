@@ -1,5 +1,22 @@
 # 后端模型评测
 
+**[最新总览与可执行题库（CURRENT.md）](CURRENT.md)**
+
+## v2.0.1 / v2.0.0 · 2 万行开源定位、跨模块迁移与拆单履约 · 2026-12-22
+
+`v2.0.0` 将评测推进至 1.6 万–2 万行真实开源大仓库定位、4 模块真实 SQLite 在线迁移与 3 进程新旧混部拆单履约，并完成 `v1.9.1` 评测器收件/构建修复；`v2.0.1` 移出 `output/` 下新增的 9 个大体积离线 `.zip` 包（历史快照留存于 `v2.0.0` 标签），同步顶层导航并修复 `v191` 的 Go 工具链自动探测。
+
+- **[v1.9 开源 6 题配对与独立审计](reports/field-190/README.md)**　[只读审计](reports/field-190/assessment.md)　[v1.9.1 评测器修复](v191/README.md)　[题目评审复核](output/题目评审复核-v1.9.1.md)
+- **[R2 大仓库定位与 4 模块在线迁移](output/新题修订与试跑/README.md)**　[结论与下一步](experiments/field-r2/conclusion.md)　[对账/未读定位校准](output/仓库定位排查/README.md)　[在线迁移校准](output/聊天记录在线迁移/README.md)
+- **[3 进程拆单履约试跑](output/Gemini-Medium-拆单履约/README.md)**　[多端未读 2×2 消融](output/多端未读-2x2/README.md)　[跨项目选题](output/跨项目选题/README.md)
+
+| 版本 | 核心内容 | 报告入口 |
+| --- | --- | --- |
+| **v1.8.0** | 分片交接（`F-803`）与 10 万级低内存大展导出（`P-801`）匿名校准，主交付均 12/12，`P-801` 新增测试覆盖 6.2 High 3/12 vs 6.3 High 10/12 | [校准报告](reports/bench-180/README.md) · [离线页](reports/bench-180/index.html) |
+| **v1.7** | 历史操作撤销（`U-701`）匿名先判难度（12/12 判偏易），无损精简常规两题为 4 项回退（单提交 32 → 20 容器） | [校准报告](reports/undo-170/README.md) · [离线页](reports/undo-170/index.html) |
+
+---
+
 ## v1.6.0 · 三张存量工单 · 2026-12-18
 
 **[看完整报告](reports/workshop-160/README.md)**　[离线交互版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.6.0/dashboard-v1.6.0.html)　[PDF](https://github.com/SCaryon/backend-model-eval/releases/download/v1.6.0/benchmark-v1.6.0.pdf)　[完整证据包与八张表](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.6.0)　[冻结规则](workshop/protocol.md)

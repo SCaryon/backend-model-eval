@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import {createHash,randomUUID} from 'node:crypto'
-import {dirname,join,resolve} from 'node:path'
+import {dirname,join,resolve,delimiter} from 'node:path'
 import {gzipSync,gunzipSync} from 'node:zlib'
 import {fileURLToPath} from 'node:url'
+import {homedir} from 'node:os'
 export const version='1.9.1'
 export const policy=Object.freeze({minutes:45,ram:320,raceRam:768,seconds:60,cpus:2,repeats:3,lanes:3,attempts:1})
 export const source=fileURLToPath(new URL('../',import.meta.url))
@@ -59,3 +60,26 @@ export function assertOrigin(dir){
  return real
 }
 export const main=meta=>process.argv[1]&&resolve(process.argv[1])===fileURLToPath(meta.url)
+function executable(p){
+ try{fs.accessSync(p,fs.constants.X_OK);return fs.statSync(p).isFile()}catch{return false}
+}
+export function goBin(env=process.env){
+ const explicit=env.GO_BIN?.trim()
+ if(explicit)return explicit
+ const exe=process.platform==='win32'?'go.exe':'go'
+ for(const dir of (env.PATH||'').split(delimiter).filter(Boolean)){
+  const candidate=join(dir,exe)
+  if(executable(candidate))return candidate
+ }
+ const home=env.HOME||homedir()
+ const fallbacks=['/opt/homebrew/bin/go','/usr/local/go/bin/go','/usr/local/bin/go',join(home,'go','bin',exe)]
+ try{
+  const sdk=join(home,'sdk')
+  if(fs.existsSync(sdk)){
+   const versions=fs.readdirSync(sdk).filter(n=>/^go\d/.test(n)).sort((a,b)=>b.localeCompare(a,undefined,{numeric:true}))
+   for(const v of versions)fallbacks.push(join(sdk,v,'bin',exe))
+  }
+ }catch{}
+ for(const candidate of fallbacks)if(executable(candidate))return candidate
+ return 'go'
+}

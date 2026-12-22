@@ -7,3 +7,9 @@
 - 提供无需模型的单元测试和五个合成回归案例。[运行与复核](README.md)
 
 本次仅发布评测工具与修复验证，不做模型能力排名。
+
+## v2.0.1 维护修复
+
+- `v191` 新增 `goBin()` 自动探测（支持 `GO_BIN`、`PATH` 与 Homebrew / `/usr/local/go` / `~/sdk/go*` 回退），修复非交互 shell 下运行 `v191/test/runner.test.mjs` 与 `collect.mjs` 找不到 `go` 的问题。
+- 将 `v2.0.0` 新增的 9 个大体积离线复核 `.zip` 包移出 Git 跟踪并加入 `output/.gitignore`（历史 `v1.1` 校验依赖包保留，其余可在 `v2.0.0` 标签或 Release 获取）。
+- 同步更新 `CURRENT.md` 与 `README.md` 顶层导航，补齐 `v1.6.0` 至 `v2.0.0` 的全部专题入口。
