@@ -45,5 +45,17 @@ def verify():
   assert z.testzip() is None
   assert all(n.startswith('vendor/') or n in ('TASK.md','PRD.md','BOUNDS.md','go.mod','go.sum') for n in z.namelist())
   for n in ('TASK.md','PRD.md','BOUNDS.md'):assert z.read(n)==(here/n).read_bytes()
- print('2 reference modes and 5 negative controls verified')
+ for tier in ('medium','high'):
+  plan=json.loads((here/tier/'plan.json').read_text())
+  for rel,sha in plan['policy']['gate'].items():
+   assert digest((here/rel).resolve())==sha,(tier,rel)
+  for job in plan['jobs']:
+   sub=here/tier/job['id']
+   meta=json.loads((sub/'delivery.json').read_text())
+   assert meta['usable'] is True and meta['identity']=='matched',(tier,job['id'])
+   with zipfile.ZipFile(sub/'submission.zip') as z:
+    assert z.testzip() is None
+    archived={n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist() if not n.endswith('/')}
+    assert archived==meta['files'],(tier,job['id'])
+ print('2 reference modes, 5 negative controls and 8 paired trial deliveries verified')
 if __name__=='__main__':verify()

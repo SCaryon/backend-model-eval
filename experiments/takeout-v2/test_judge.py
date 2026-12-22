@@ -2,11 +2,13 @@
 import io
 import json
 import http.client
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import driver
 import run
 
