@@ -5,13 +5,15 @@
 4. Verifies anti-cheat protection rejects tampering with existing *_test.go or vendor/.
 """
 from __future__ import annotations
-import json, os, subprocess, sys, tempfile, unittest, zipfile
+import json, os, subprocess, tempfile, unittest, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CLEAN_BASE = HERE.parent / "csms-parking" / "starter.zip"
-sys.path.insert(0, str(HERE))
-import grade
+if __package__:
+    from . import grade
+else:
+    import grade
 
 PATCHED_FILES = (
     "internal/ocpi/client/client.go",
@@ -24,6 +26,13 @@ PATCHED_FILES = (
 
 
 class CSMSGhostHarnessTests(unittest.TestCase):
+    def clean_reference(self, work):
+        with zipfile.ZipFile(HERE / "starter.zip") as zf:
+            zf.extractall(work)
+        with zipfile.ZipFile(CLEAN_BASE) as clean_zf:
+            for rel in PATCHED_FILES:
+                (work / rel).write_bytes(clean_zf.read(rel))
+
     def test_1_starter_passes_all_14_existing_suites_but_fails_ghost_oracle(self):
         manifest = json.loads((HERE / "manifest.json").read_text())
         self.assertEqual(grade.sha256_bytes((HERE / "starter.zip").read_bytes()), manifest["starterSha256"])
@@ -48,17 +57,50 @@ class CSMSGhostHarnessTests(unittest.TestCase):
     def test_2_clean_reference_fix_passes_all_checks_under_race(self):
         with tempfile.TemporaryDirectory() as d:
             dpath = Path(d)
-            with zipfile.ZipFile(HERE / "starter.zip") as zf:
-                zf.extractall(dpath)
-            with zipfile.ZipFile(CLEAN_BASE) as clean_zf:
-                for rel in PATCHED_FILES:
-                    (dpath / rel).write_bytes(clean_zf.read(rel))
-
+            self.clean_reference(dpath)
             res = grade.grade(str(dpath), use_docker=False, race=True)
             self.assertTrue(res["compliant"], f"compliance error: {res}")
             self.assertTrue(res["passed"], f"reference fix failed: {res}")
             for k in grade.ORACLE_TESTS:
                 self.assertTrue(res["checks"][k])
+
+    def check_missing_session(self, replacement):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            self.clean_reference(work)
+            sender = work / "internal/ocpi/sessions/sessions.go"
+            src = sender.read_text()
+            put = "_, err = s.opts.Registration.Client().Put(rctx, target, putOf(cfg, se))"
+            self.assertEqual(src.count(put), 1)
+            # The partner receives 16 PUTs but only 15 of the expected IDs.
+            sender.write_text(src.replace(put, replacement.replace("SEND", put)))
+            oracle = work / "internal/ghostcheck"
+            oracle.mkdir()
+            (oracle / "oracle_test.go").write_bytes(grade.ORACLE.read_bytes())
+            cmd = [grade.find_go_bin(), "test", "-mod=vendor", "-race", "-count=1",
+                   "-run", "^TestGhost3_", "./internal/ghostcheck"]
+            p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "GOPROXY": "off", "GOWORK": "off",
+                                    "GOTOOLCHAIN": "local", "CGO_ENABLED": "1"})
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertIn("15/16 distinct sessions", p.stdout, p.stdout + p.stderr)
+
+    def test_duplicate_put_cannot_replace_a_missing_session(self):
+        self.check_missing_session('''
+            if se.EVSEUID != "EVSE-16" {
+                SEND
+                if se.EVSEUID == "EVSE-01" {
+                    SEND
+                }
+            }''')
+
+    def test_unknown_session_cannot_replace_a_missing_session(self):
+        self.check_missing_session('''
+            if se.EVSEUID == "EVSE-16" {
+                se.ID = "unrelated"
+                target = sessionURL(endpoint, cfg, se.ID)
+            }
+            SEND''')
 
     def test_3_anti_cheat_rejects_protected_test_modification(self):
         with tempfile.TemporaryDirectory() as d:

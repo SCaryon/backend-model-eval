@@ -1,16 +1,18 @@
 """Calibration & verification suite for lsm-quant:
 1. Verifies starter stub scores tier=0 cleanly while oracle compiles under -race.
 2. Calibrates low-quality baseline ("all-in-RAM map + WAL"): passes L0 -race & torn-write recovery,
-   but gets KILLED by the 52 MiB HeapInuse ceiling on the 84 MiB dataset -> tier=0!
+   but exceeds the 52 MiB HeapInuse ceiling on the 160,000-key dataset -> tier=0.
 3. Calibrates high-quality reference ("WiscKey value-log separation + CRC32 buffered WAL + sorted key index"):
-   passes L0 -race & torn-write recovery, stays < 25 MiB HeapInuse, and achieves high tier (Tier 3/4).
+   passes L0 -race & torn-write recovery, stays < 45 MiB HeapInuse, and achieves high tier (Tier 3/4).
 """
-import json, sys, tempfile, unittest, zipfile
+import json, tempfile, unittest, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import grade
+if __package__:
+    from . import grade
+else:
+    import grade
 
 # Negative calibration implementation: valid LWW + CRC32 WAL (passes all L0 -race & torn-write tests!),
 # but keeps payloads in a Go map in RAM -> MUST fail Stage B 52 MiB HeapInuse ceiling (tier = 0).
@@ -231,7 +233,6 @@ WISCKEY_REF_GO = r'''package engine
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -257,19 +258,15 @@ type metaEntry struct {
 	deleted bool
 }
 
-type sortedSlot struct {
-	key string
-}
-
 type Engine struct {
 	mu          sync.RWMutex
 	f           *os.File
 	bw          *bufio.Writer
+	writeHeader [29]byte
 	writePos    int64
 	flushedPos  int64
 	index       map[string]metaEntry
 	sortedKeys  []string
-	sortedDirty bool
 }
 
 func Open(dir string) (*Engine, error) {
@@ -284,7 +281,8 @@ func Open(dir string) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx := make(map[string]metaEntry, 1024)
+	// Reserve index capacity for the calibration workload without retaining payloads.
+	idx := make(map[string]metaEntry, 160000)
 	var validPos int64
 	br := bufio.NewReaderSize(f, 256<<10)
 	var hdr [29]byte
@@ -331,35 +329,27 @@ func Open(dir string) (*Engine, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	skeys := make([]string, 0, len(idx))
-	for k := range idx {
-		skeys = append(skeys, k)
-	}
-	sort.Strings(skeys)
 	return &Engine{
 		f:          f,
 		bw:         bufio.NewWriterSize(f, 512<<10),
 		writePos:   validPos,
 		flushedPos: validPos,
 		index:      idx,
-		sortedKeys: skeys,
 	}, nil
 }
 
 func (e *Engine) appendRecordLocked(op byte, key []byte, metric int64, payload []byte, seq uint64) (int64, error) {
-	var hdr [29]byte
+	// Writers hold e.mu. Reuse the header instead of allocating one per record.
+	hdr := &e.writeHeader
 	hdr[4] = op
 	binary.LittleEndian.PutUint64(hdr[5:13], seq)
 	binary.LittleEndian.PutUint64(hdr[13:21], uint64(metric))
 	binary.LittleEndian.PutUint32(hdr[21:25], uint32(len(key)))
 	binary.LittleEndian.PutUint32(hdr[25:29], uint32(len(payload)))
-	h := crc32.NewIEEE()
-	_, _ = h.Write(hdr[4:])
-	_, _ = h.Write(key)
-	if len(payload) > 0 {
-		_, _ = h.Write(payload)
-	}
-	binary.LittleEndian.PutUint32(hdr[0:4], h.Sum32())
+	checksum := crc32.ChecksumIEEE(hdr[4:])
+	checksum = crc32.Update(checksum, crc32.IEEETable, key)
+	checksum = crc32.Update(checksum, crc32.IEEETable, payload)
+	binary.LittleEndian.PutUint32(hdr[0:4], checksum)
 	recLen := 29 + len(key) + len(payload)
 	if e.bw.Available() < recLen {
 		if err := e.bw.Flush(); err != nil {
@@ -400,12 +390,7 @@ func (e *Engine) Put(key []byte, metric int64, payload []byte, seq uint64) error
 	if err != nil {
 		return err
 	}
-	ks := string(key)
-	if !exists {
-		e.sortedKeys = append(e.sortedKeys, ks)
-		e.sortedDirty = true
-	}
-	e.index[ks] = metaEntry{seq: seq, metric: metric, valOff: valOff, valLen: uint32(len(payload))}
+	e.index[string(key)] = metaEntry{seq: seq, metric: metric, valOff: valOff, valLen: uint32(len(payload))}
 	return nil
 }
 
@@ -422,12 +407,7 @@ func (e *Engine) Delete(key []byte, seq uint64) error {
 	if _, err := e.appendRecordLocked(2, key, 0, nil, seq); err != nil {
 		return err
 	}
-	ks := string(key)
-	if !exists {
-		e.sortedKeys = append(e.sortedKeys, ks)
-		e.sortedDirty = true
-	}
-	e.index[ks] = metaEntry{seq: seq, deleted: true}
+	e.index[string(key)] = metaEntry{seq: seq, deleted: true}
 	return nil
 }
 
@@ -472,20 +452,24 @@ func (e *Engine) Get(key []byte) (int64, []byte, uint64, bool, error) {
 }
 
 func (e *Engine) RangeAggregate(startKey, endKey []byte) (RangeStats, error) {
+	// Tombstones stay in the index, so only new keys invalidate its order.
+	// Build the slice at its final size instead of growing it with every insert.
 	e.mu.RLock()
-	dirty := e.sortedDirty
-	e.mu.RUnlock()
-	if dirty {
+	if len(e.sortedKeys) != len(e.index) {
+		e.mu.RUnlock()
 		e.mu.Lock()
-		if e.sortedDirty {
+		defer e.mu.Unlock()
+		if len(e.sortedKeys) != len(e.index) {
+			e.sortedKeys = make([]string, 0, len(e.index))
+			for k := range e.index {
+				e.sortedKeys = append(e.sortedKeys, k)
+			}
 			sort.Strings(e.sortedKeys)
-			e.sortedDirty = false
 		}
-		e.mu.Unlock()
+	} else {
+		defer e.mu.RUnlock()
 	}
 
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	startStr := string(startKey)
 	endStr := string(endKey)
 	hasEnd := len(endKey) > 0
@@ -497,6 +481,7 @@ func (e *Engine) RangeAggregate(startKey, endKey []byte) (RangeStats, error) {
 		lo = sort.SearchStrings(e.sortedKeys, startStr)
 	}
 	var st RangeStats
+	var last string
 	for i := lo; i < len(e.sortedKeys); i++ {
 		k := e.sortedKeys[i]
 		if hasEnd && k >= endStr {
@@ -511,10 +496,10 @@ func (e *Engine) RangeAggregate(startKey, endKey []byte) (RangeStats, error) {
 		}
 		st.Count++
 		st.Sum += cur.metric
-		st.MaxKey = []byte(k)
+		last = k
 	}
-	if st.MaxKey != nil {
-		st.MaxKey = bytes.Clone(st.MaxKey)
+	if st.Count > 0 {
+		st.MaxKey = []byte(last)
 	}
 	return st, nil
 }
@@ -546,6 +531,30 @@ func (e *Engine) Close() error {
 
 
 class LSMQuantHarnessTests(unittest.TestCase):
+    def test_large_ranges_reject_wrong_results_even_when_bounds_are_valid(self):
+        # Keep the small L0 cases and the full-table reopen check correct.
+        anchor = "return st, nil"
+        self.assertEqual(WISCKEY_REF_GO.count(anchor), 1)
+        for defect in ("st.Sum++", "st.Count++", "st = RangeStats{}",
+                       "st.MinKey = st.MaxKey", "st.MaxKey = st.MinKey"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                with zipfile.ZipFile(HERE / "starter.zip") as zf:
+                    zf.extractall(work)
+                # Corrupt just the last query, so sampling only early ranges cannot pass.
+                last_start = f"k/{(999 * 73) & 0xffff:04x}/"
+                faulty = WISCKEY_REF_GO.replace(
+                    anchor, f'if startStr == "{last_start}" {{ {defect} }}\n\t{anchor}')
+                (work / "internal/engine/engine.go").write_text(faulty)
+                oracle = work / "internal/lsmcheck"
+                oracle.mkdir()
+                (oracle / "oracle_test.go").write_bytes(grade.ORACLE.read_bytes())
+                rc, out, err = grade.run_stage_b_bench(work, use_docker=False)
+                tests, _ = grade.parse_go_json(out)
+                self.assertNotEqual(rc, 0, f"accepted incorrect large ranges: {defect}")
+                self.assertEqual(tests.get(grade.BENCH_TEST), "fail", err)
+                self.assertIn("RangeAggregate mismatch #999", out)
+
     def test_starter_stub_scores_tier_zero(self):
         manifest = json.loads((HERE / "manifest.json").read_text())
         self.assertEqual(grade.sha256_bytes((HERE / "starter.zip").read_bytes()), manifest["starterSha256"])
@@ -583,6 +592,7 @@ class LSMQuantHarnessTests(unittest.TestCase):
             res = grade.grade(d, use_docker=False, race=True)
             self.assertTrue(res["compliant"])
             self.assertTrue(res["passed"], f"reference failed: {res}")
+            self.assertEqual(res["benchmark"]["distinctKeys"], 160000)
             self.assertGreaterEqual(res["tier"], 3, f"expected reference >= Gold Tier 3, got: {res}")
             self.assertLess(res["benchmark"]["peakHeapInuseMiB"], 45.0)
 

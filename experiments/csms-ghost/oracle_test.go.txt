@@ -661,15 +661,28 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 // TestGhost3 verifies fault isolation: a 180ms slow partner and 18ms disk flush
 // must neither serialize concurrent session pushes nor block charger OCPP MeterValues/StatusNotification hot paths.
 func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
-	var putReceived atomic.Int32
-	allPutDone := make(chan struct{})
-	var closeOnce sync.Once
-
-	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
+	// A push may reach the partner before StartTransaction returns. Keep its
+	// first completion time and match it to the actual transaction IDs below.
+	var putMu sync.Mutex
+	firstPUT := make(map[string]time.Time, numEVSEs)
+	changed := make(chan struct{}, 1)
+	hook := func(_ int, r *http.Request, body []byte) (time.Duration, int) {
 		time.Sleep(180 * time.Millisecond)
-		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/sessions/") {
-			if int(putReceived.Add(1)) >= numEVSEs {
-				closeOnce.Do(func() { close(allPutDone) })
+		if r.Method == http.MethodPut {
+			var session struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(body, &session) == nil && session.ID != "" &&
+				strings.TrimSuffix(r.URL.Path, "/") == "/ocpi/2.3.0/sessions/DE/EXA/"+session.ID {
+				putMu.Lock()
+				if _, seen := firstPUT[session.ID]; !seen {
+					firstPUT[session.ID] = time.Now()
+					select {
+					case changed <- struct{}{}:
+					default: // a pending notification already covers this update
+					}
+				}
+				putMu.Unlock()
 			}
 		}
 		return 0, http.StatusOK
@@ -682,7 +695,8 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 	baseT := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
 	txIDs := make([]int, numEVSEs)
 
-	tPushStart := time.Now()
+	missing := make(map[string]bool, numEVSEs)
+	deadline := time.Now().Add(1200 * time.Millisecond)
 	for slot := 1; slot <= numEVSEs; slot++ {
 		tag, _ := tokenForSlot(slot)
 		res := g.ocppCall("StartTransaction", map[string]any{
@@ -692,6 +706,11 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 			"timestamp":   baseT.Format(time.RFC3339Nano),
 		})
 		txIDs[slot-1] = int(res["transactionId"].(float64))
+		se, ok := g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(txIDs[slot-1]))
+		if !ok || se.ID == "" || missing[se.ID] {
+			t.Fatalf("missing or duplicate session for slot %d: %q", slot, se.ID)
+		}
+		missing[se.ID] = true
 	}
 
 	// Enable 18ms simulated disk write latency AFTER startup to test RLock contention during live traffic
@@ -753,15 +772,30 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 		}()
 	}
 
-	// 1. All 16 initial PUTs against a 180ms partner MUST finish concurrently within 1.2s (serialized = 16 * 180ms = 2.88s)
-	select {
-	case <-allPutDone:
-		pushElapsed := time.Since(tPushStart)
-		if pushElapsed > 1200*time.Millisecond {
-			t.Fatalf("session pushes serialized under slow partner: 16 PUTs took %v (want <= 1.2s)", pushElapsed)
+	// Count each expected session once. Retries and unrelated IDs cannot
+	// replace another session, and a late first PUT cannot meet the deadline.
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		putMu.Lock()
+		for id := range missing {
+			if at, ok := firstPUT[id]; ok && !at.After(deadline) {
+				delete(missing, id)
+			}
 		}
-	case <-time.After(1500 * time.Millisecond):
-		t.Fatalf("timed out waiting for 16 concurrent session PUTs (only %d arrived in 1.5s; global lock serialization!)", putReceived.Load())
+		expired := !time.Now().Before(deadline)
+		putMu.Unlock()
+		if len(missing) == 0 {
+			break
+		}
+		if expired {
+			t.Errorf("initial PUTs within 1.2s: %d/%d distinct sessions, missing %v", numEVSEs-len(missing), numEVSEs, missing)
+			break
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+		}
 	}
 
 	hotWG.Wait()

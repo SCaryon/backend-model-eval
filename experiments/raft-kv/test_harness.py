@@ -1,10 +1,12 @@
 """Verification suite for raft-kv starter, anti-cheat rules, and WGL linearizability oracle."""
-import json, sys, tempfile, unittest, zipfile
+import json, tempfile, unittest, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import grade
+if __package__:
+    from . import grade
+else:
+    import grade
 
 
 class RaftKVHarnessTests(unittest.TestCase):

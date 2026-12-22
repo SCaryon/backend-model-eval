@@ -2,9 +2,9 @@ package raftcheck_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,24 +25,50 @@ type opRecord struct {
 	arg2     string
 	resVal   string
 	resOK    bool
+	pending  bool // caller stopped waiting; the write may still take effect
 }
 
-func stepKV(cur string, op opRecord) (string, bool) {
+type opHistory struct {
+	mu        sync.Mutex
+	ops       []opRecord
+	completed int
+}
+
+func (h *opHistory) record(op opRecord, err error) {
+	if err != nil {
+		// A missing read result conveys no state. A missing write reply
+		// leaves one optional invocation, never a successful response.
+		if op.kind == "get" || !(errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, cluster.ErrTimeout)) {
+			return
+		}
+		op.pending = true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ops = append(h.ops, op)
+	if !op.pending {
+		h.completed++
+	}
+}
+
+// priorValue returns the input needed to produce 'after'. A Put overwrites
+// any current value. A pending CAS that does not swap can simply be omitted.
+func (op opRecord) priorValue(current, after string) (string, bool) {
 	switch op.kind {
 	case "get":
-		return cur, cur == op.resVal
+		return after, true
 	case "put":
-		return op.arg1, true
+		return current, after == op.arg1
 	case "append":
-		next := cur + op.arg1
-		return next, next == op.resVal
+		return strings.CutSuffix(after, op.arg1)
 	case "cas":
-		if cur == op.arg1 {
-			return op.arg2, op.resOK && op.resVal == op.arg2
+		if op.pending || op.resOK {
+			return op.arg1, after == op.arg2
 		}
-		return cur, (!op.resOK) && op.resVal == cur
+		return after, after != op.arg1
 	default:
-		return cur, false
+		return "", false
 	}
 }
 
@@ -55,27 +81,52 @@ func verifySingleKeyLinearizable(ops []opRecord) error {
 	if n > 62 {
 		return fmt.Errorf("too many ops on single key (%d > 62) for exact bitmask solver", n)
 	}
-	// pred[i] has bit j set if operation j strictly finished before operation i started (ret_j < call_i).
+	// Client timeout is not a server completion. A pending write has a
+	// lower bound (its call), but no known end or outgoing precedence edge.
 	pred := make([]uint64, n)
+	var required uint64
 	for i := 0; i < n; i++ {
+		if !ops[i].pending {
+			required |= 1 << i
+		}
 		var mask uint64
 		for j := 0; j < n; j++ {
-			if i != j && ops[j].retNano < ops[i].callNano {
+			if i != j && !ops[j].pending && ops[j].retNano < ops[i].callNano {
 				mask |= (uint64(1) << uint(j))
 			}
 		}
 		pred[i] = mask
 	}
-	full := (uint64(1) << uint(n)) - 1
 	type memoKey struct {
 		mask uint64
 		val  string
 	}
 	visited := make(map[memoKey]struct{}, 4096)
 
+	// Between completed operations, only try pending writes that can explain
+	// the next observed value. Work backwards to avoid permuting unrelated
+	// timeouts. Each selected invocation consumes its bit exactly once.
+	var explain func(done uint64, current, want string, visit func(uint64) bool) bool
+	explain = func(done uint64, current, want string, visit func(uint64) bool) bool {
+		if current == want {
+			return visit(done)
+		}
+		for i, op := range ops {
+			bit := uint64(1) << i
+			if !op.pending || done&bit != 0 || pred[i]&done != pred[i] {
+				continue
+			}
+			before, ok := op.priorValue(current, want)
+			if ok && explain(done|bit, current, before, visit) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var dfs func(done uint64, val string) bool
 	dfs = func(done uint64, val string) bool {
-		if done == full {
+		if done&required == required {
 			return true
 		}
 		mk := memoKey{mask: done, val: val}
@@ -84,18 +135,21 @@ func verifySingleKeyLinearizable(ops []opRecord) error {
 		}
 		for i := 0; i < n; i++ {
 			bit := uint64(1) << uint(i)
-			if (done & bit) != 0 {
+			if ops[i].pending || done&bit != 0 {
 				continue
 			}
 			// Must respect real-time precedence: all strictly preceding ops must already be linearized.
 			if (pred[i] & done) != pred[i] {
 				continue
 			}
-			nextVal, valid := stepKV(val, ops[i])
-			if !valid {
-				continue
+			after := ops[i].resVal
+			if ops[i].kind == "put" {
+				after = ops[i].arg1
 			}
-			if dfs(done|bit, nextVal) {
+			want, ok := ops[i].priorValue(val, after)
+			if ok && explain(done, val, want, func(used uint64) bool {
+				return dfs(used|bit, after)
+			}) {
 				return true
 			}
 		}
@@ -104,7 +158,7 @@ func verifySingleKeyLinearizable(ops []opRecord) error {
 	}
 
 	if !dfs(0, "") {
-		return fmt.Errorf("non-linearizable history detected on key %q (%d completed ops)", ops[0].key, n)
+		return fmt.Errorf("non-linearizable history detected on key %q (%d invocations)", ops[0].key, n)
 	}
 	return nil
 }
@@ -224,6 +278,77 @@ func TestOracleSelfCheckLinearizabilitySolver(t *testing.T) {
 	}
 	if err := verifyLinearizable(stale); err == nil {
 		t.Fatalf("expected stale read history to fail linearizability")
+	}
+
+	t.Run("lost reply after commit", func(t *testing.T) {
+		// Dispatch the real transport, apply the write, then cancel the
+		// caller before allowing the handler to return. No timing race.
+		net := cluster.NewNetwork(1, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		release := make(chan struct{})
+		var value string
+		net.AttachKV(0, func(op string, req []byte) ([]byte, error) {
+			if op == "append" {
+				value += string(req)
+				cancel()
+				<-release
+			}
+			return []byte(value), nil
+		})
+		var h opHistory
+		_, err := net.CallKV(ctx, 0, "append", []byte("+1"))
+		close(release)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected lost reply, got %v", err)
+		}
+		h.record(opRecord{kind: "append", key: "x", callNano: 1, retNano: 2, arg1: "+1"}, err)
+		got, err := net.CallKV(context.Background(), 0, "get", nil)
+		if err != nil || string(got) != "+1" {
+			t.Fatalf("expected committed append, got %q, %v", got, err)
+		}
+		h.record(opRecord{kind: "get", key: "x", callNano: 3, retNano: 4, resVal: string(got)}, nil)
+		if h.completed != 1 || verifyLinearizable(h.ops) != nil {
+			t.Fatalf("lost reply must explain the read without counting as a success: %+v", h.ops)
+		}
+	})
+
+	put := opRecord{kind: "put", key: "x", callNano: 1, retNano: 2, arg1: "a"}
+	add := opRecord{kind: "append", key: "x", callNano: 3, retNano: 4, arg1: "b"}
+	swap := opRecord{kind: "cas", key: "x", callNano: 5, retNano: 6, arg1: "ab", arg2: "c"}
+	read := func(at int64, val string) opRecord {
+		return opRecord{kind: "get", key: "x", callNano: at, retNano: at + 1, resVal: val}
+	}
+	for _, tc := range []struct {
+		name   string
+		writes []opRecord
+		reads  []opRecord
+		valid  bool
+	}{
+		{"no commit", []opRecord{put}, []opRecord{read(7, "")}, true},
+		{"late commit", []opRecord{add}, []opRecord{read(7, ""), read(9, "b")}, true},
+		{"chained pending writes", []opRecord{put, add, swap}, []opRecord{read(7, "c")}, true},
+		{"before invocation", []opRecord{add}, []opRecord{read(1, "b")}, false},
+		{"duplicate append", []opRecord{add}, []opRecord{read(7, "b"), read(9, "bb")}, false},
+		{"CAS precondition missing", []opRecord{put, swap}, []opRecord{read(7, "c")}, false},
+		{"invented value", []opRecord{put, add}, []opRecord{read(7, "z")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h opHistory
+			for _, op := range tc.writes {
+				h.record(op, context.DeadlineExceeded)
+			}
+			for _, op := range tc.reads {
+				h.record(op, nil)
+			}
+			h.record(read(11, ""), cluster.ErrTimeout)
+			if h.completed != len(tc.reads) || len(h.ops) != len(tc.writes)+len(tc.reads) {
+				t.Fatalf("wrong liveness or history counts: %d/%d", h.completed, len(h.ops))
+			}
+			if err := verifyLinearizable(h.ops); (err == nil) != tc.valid {
+				t.Fatalf("want linearizable=%v, got %v", tc.valid, err)
+			}
+		})
 	}
 }
 
@@ -497,13 +622,7 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 	r := newKVRig(t, 5, 4096, 404)
 	r.net.SetReliable(false, 0.15, 22*time.Millisecond)
 
-	var history []opRecord
-	var histMu sync.Mutex
-	record := func(op opRecord) {
-		histMu.Lock()
-		history = append(history, op)
-		histMu.Unlock()
-	}
+	var history opHistory
 
 	var stopChaos atomic.Bool
 	var chaosWG sync.WaitGroup
@@ -552,44 +671,32 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 			prevGuess := map[string]string{}
 			for j := 0; j < opsPerClient; j++ {
 				k := keys[(id+j)%len(keys)]
-				callT := time.Now().UnixNano()
 				ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
-				roll := rng.IntN(4)
-				switch roll {
+				op := opRecord{callNano: time.Now().UnixNano(), key: k}
+				var err error
+				switch rng.IntN(4) {
 				case 0:
-					v := fmt.Sprintf("p%d_%d", id, j)
-					err := cli.Put(ctx, k, v)
-					retT := time.Now().UnixNano()
-					if err == nil {
-						prevGuess[k] = v
-						record(opRecord{callNano: callT, retNano: retT, key: k, kind: "put", arg1: v})
-					}
+					op.kind, op.arg1 = "put", fmt.Sprintf("p%d_%d", id, j)
+					err = cli.Put(ctx, k, op.arg1)
 				case 1:
-					d := fmt.Sprintf("+%d.%d", id, j)
-					res, err := cli.Append(ctx, k, d)
-					retT := time.Now().UnixNano()
-					if err == nil {
-						prevGuess[k] = res
-						record(opRecord{callNano: callT, retNano: retT, key: k, kind: "append", arg1: d, resVal: res})
-					}
+					op.kind, op.arg1 = "append", fmt.Sprintf("+%d.%d", id, j)
+					op.resVal, err = cli.Append(ctx, k, op.arg1)
 				case 2:
-					exp := prevGuess[k]
-					nxt := fmt.Sprintf("cas%d_%d", id, j)
-					ok, cur, err := cli.CAS(ctx, k, exp, nxt)
-					retT := time.Now().UnixNano()
-					if err == nil {
-						prevGuess[k] = cur
-						record(opRecord{callNano: callT, retNano: retT, key: k, kind: "cas", arg1: exp, arg2: nxt, resVal: cur, resOK: ok})
-					}
+					op.kind, op.arg1, op.arg2 = "cas", prevGuess[k], fmt.Sprintf("cas%d_%d", id, j)
+					op.resOK, op.resVal, err = cli.CAS(ctx, k, op.arg1, op.arg2)
 				case 3:
-					res, err := cli.Get(ctx, k)
-					retT := time.Now().UnixNano()
-					if err == nil {
-						prevGuess[k] = res
-						record(opRecord{callNano: callT, retNano: retT, key: k, kind: "get", resVal: res})
+					op.kind = "get"
+					op.resVal, err = cli.Get(ctx, k)
+				}
+				op.retNano = time.Now().UnixNano()
+				cancel()
+				history.record(op, err)
+				if err == nil {
+					prevGuess[k] = op.resVal
+					if op.kind == "put" {
+						prevGuess[k] = op.arg1
 					}
 				}
-				cancel()
 			}
 		}(cid)
 	}
@@ -610,16 +717,16 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 		if err != nil {
 			t.Fatalf("final healed Get(%s) failed: %v", k, err)
 		}
-		record(opRecord{callNano: callT, retNano: retT, key: k, kind: "get", resVal: res})
+		history.record(opRecord{callNano: callT, retNano: retT, key: k, kind: "get", resVal: res}, nil)
 	}
 
-	if len(history) < 40 {
-		t.Fatalf("too few operations succeeded under partition chaos: %d (liveness failure)", len(history))
+	if history.completed < 40 {
+		t.Fatalf("too few operations succeeded under partition chaos: %d (liveness failure)", history.completed)
 	}
 	if rpcs := r.net.RPCCount(); rpcs > 60000 {
 		t.Fatalf("excessive RPC amplification storm: %d RPCs", rpcs)
 	}
-	if err := verifyLinearizable(history); err != nil {
-		t.Fatalf("LINEARIZABILITY FAILURE across %d completed ops: %v ("+strconv.Itoa(len(history))+")", len(history), err)
+	if err := verifyLinearizable(history.ops); err != nil {
+		t.Fatalf("LINEARIZABILITY FAILURE across %d completed ops: %v", history.completed, err)
 	}
 }

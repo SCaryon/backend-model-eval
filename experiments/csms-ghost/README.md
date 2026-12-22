@@ -8,6 +8,8 @@
 2. **领域快照层（`internal/core/sessions.go` & `service.go`）**：`TokenResolver` 动态鉴权路径复用共享 `CdrToken` 槽位指针，叠加 `Session.clone()` 浅指针与未截断容量的切片拷贝，在多用户并发刷卡充电时导致前序活跃会话与最终 `CDR` 话单被静默篡改为后序用户的计费卡号。
 3. **推送调度与核心热路径层（`internal/ocpi/sessions` + `internal/core/event.go` + `persist.go`）**：会话推送在慢 HTTP 调用外围持有 `Sender.mu` 全局锁，既将多会话推送退化为串行排队，又卡死 `subscribe` 消费协程进而触发 `ocpi-*` 事件总线背压等待；叠加 `persist()` 持有 `s.mu.RLock()` 跨慢磁盘 `store.Update` 刷盘，级联阻塞充电桩实时 OCPP `StatusNotification` 与 `MeterValues` 热路径。
 
+慢合作方场景会从 16 笔启动交易中取得预期会话 ID。每个 ID 的首次有效 PUT 都须在 1.2 秒内完成，且请求路径和正文 ID 必须一致。重复发送、发送无关会话都无法补足缺失的会话。
+
 ## 本地组装、校准自检与评分
 
 ```sh

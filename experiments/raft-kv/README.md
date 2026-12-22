@@ -11,6 +11,8 @@
 3. **L3 · `maxRaftState` 日志快照截断与 `InstallSnapshot` 乱序竞态**（`TestL3_SnapshotCompactionAndInstallSnapshotRace`）：隔离落后 Follower 期间写入迫使活跃节点多次截断日志并落盘快照，随后在乱序丢包网络下恢复该节点同时并发 `Append`，检验快照追平、状态机不回退与客户端重试 Exactly-Once。
 4. **L4 · 高并发非对称分区混沌 + WGL 形式化线性一致性求解**（`TestL4_UnreliableChaosPartitionLinearizability`）：6 路并发客户端在 15% 丢包、随机延迟、非对称桥接分区与节点重启交错下混合执行 `Put` / `Append` / `CAS` / `Get`，采用位掩码记忆化 WGL 求解器对每个键的实时墙钟区间做精确线性一致性证明。
 
+L4 将超时、取消或响应丢失的 `Put`、`Append` 和 `CAS` 保留为结果未知的写入。它们可以在调用开始后生效一次，也可以未生效。判定时仍须满足 CAS 的前置条件和所有已完成操作的先后约束。只有收到成功响应的操作计入活性门槛。
+
 ## 运行命令
 
 ```sh
