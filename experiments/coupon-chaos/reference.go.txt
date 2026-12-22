@@ -1,0 +1,804 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+)
+
+var (
+	db    *sql.DB
+	cache *redis.Client
+	ctx   = context.Background()
+	mode  = os.Getenv("CONTROL")
+	ttl   int64
+)
+
+type ItemReq struct {
+	Sku string `json:"sku"`
+	Qty int    `json:"qty"`
+}
+
+type OrderLine struct {
+	Sku      string `json:"sku"`
+	Qty      int    `json:"qty"`
+	Returned int    `json:"returned"`
+	Shares   []int  `json:"shares"`
+}
+
+type ReturnRec struct {
+	Items []ItemReq `json:"items"`
+	Cents int       `json:"cents"`
+}
+
+type Order struct {
+	ID         string               `json:"id"`
+	Owner      string               `json:"owner"`
+	Merchant   string               `json:"merchant"`
+	State      string               `json:"state"`
+	CouponID   string               `json:"coupon_id"`
+	Amount     int                  `json:"amount"`
+	Paid       bool                 `json:"paid"`
+	Paying     bool                 `json:"paying"`
+	Refunded   int                  `json:"refunded"`
+	Expires    int64                `json:"expires"`
+	Lines      []OrderLine          `json:"lines"`
+	Returns    map[string]ReturnRec `json:"returns"`
+	HasReturns bool                 `json:"has_returns"`
+}
+
+type Input struct {
+	Items     []ItemReq `json:"items"`
+	Merchant  string    `json:"merchant"`
+	CouponID  string    `json:"coupon_id"`
+	OrderID   string    `json:"order_id"`
+	Price     int       `json:"price"`
+	Stock     int       `json:"stock"`
+	Threshold int       `json:"threshold"`
+	Discount  int       `json:"discount"`
+	Quota     int       `json:"quota"`
+}
+
+type Action struct {
+	OrderID  string `json:"order_id"`
+	EventKey string `json:"event_key"`
+	Kind     string `json:"kind"`
+	Merchant string `json:"merchant"`
+	Cents    int    `json:"cents"`
+}
+
+type fault struct {
+	status int
+	code   string
+}
+
+func (f fault) Error() string { return f.code }
+
+func abort(status int, code string) { panic(fault{status: status, code: code}) }
+func must(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func enc(v any) []byte                   { b, e := json.Marshal(v); must(e); return b }
+func exec(t *sql.Tx, q string, a ...any) { _, e := t.Exec(q, a...); must(e) }
+
+func canonicalItems(raw []ItemReq) []ItemReq {
+	if len(raw) == 0 {
+		abort(400, "INVALID")
+	}
+	m := map[string]int{}
+	for _, it := range raw {
+		s := strings.TrimSpace(it.Sku)
+		if s == "" || it.Qty <= 0 {
+			abort(400, "INVALID")
+		}
+		m[s] += it.Qty
+	}
+	out := make([]ItemReq, 0, len(m))
+	for s, q := range m {
+		out = append(out, ItemReq{Sku: s, Qty: q})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Sku < out[j].Sku })
+	return out
+}
+
+func transact(f func(*sql.Tx)) (err error) {
+	for i := 0; i < 100; i++ {
+		opt := &sql.TxOptions{}
+		if mode == "B" {
+			opt.Isolation = sql.LevelSerializable
+		}
+		t, e := db.BeginTx(ctx, opt)
+		if e != nil {
+			return e
+		}
+		err = func() (e error) {
+			defer t.Rollback()
+			defer func() {
+				if x := recover(); x != nil {
+					if fl, ok := x.(fault); ok {
+						e = fl
+					} else if er, ok := x.(error); ok {
+						e = er
+					} else {
+						e = fmt.Errorf("%v", x)
+					}
+				}
+			}()
+			f(t)
+			return t.Commit()
+		}()
+		if err == nil {
+			return nil
+		}
+		if _, ok := err.(fault); ok {
+			return err
+		}
+		var p *pq.Error
+		if !errors.As(err, &p) || (p.Code != "40001" && p.Code != "40P01" && p.Code != "23505") {
+			return err
+		}
+		time.Sleep(time.Duration(1+i%10) * time.Millisecond)
+	}
+	return
+}
+
+func enqueue(t *sql.Tx, o Order, kind, key string, cents int) {
+	a := Action{OrderID: o.ID, EventKey: o.ID + ":" + kind + ":" + key, Kind: kind, Merchant: o.Merchant, Cents: cents}
+	exec(t, "INSERT INTO jobs(k,body) VALUES($1,$2) ON CONFLICT DO NOTHING", a.EventKey, string(enc(a)))
+}
+
+func lockKey(t *sql.Tx, key string) {
+	if mode != "B" {
+		exec(t, "SELECT pg_advisory_xact_lock(hashtext($1))", key)
+	}
+}
+
+func loadOrder(t *sql.Tx, id string) (Order, bool) {
+	var s string
+	e := t.QueryRow("SELECT body FROM orders WHERE id=$1", id).Scan(&s)
+	if e == sql.ErrNoRows {
+		return Order{}, false
+	}
+	must(e)
+	var o Order
+	must(json.Unmarshal([]byte(s), &o))
+	return o, true
+}
+
+func saveOrder(t *sql.Tx, o Order, existed bool) {
+	if existed {
+		exec(t, "UPDATE orders SET body=$2 WHERE id=$1", o.ID, string(enc(o)))
+	} else {
+		exec(t, "INSERT INTO orders(id,body) VALUES($1,$2)", o.ID, string(enc(o)))
+	}
+}
+
+func releaseCoupon(t *sql.Tx, cid string) {
+	if cid != "" {
+		exec(t, "UPDATE user_coupons SET state='available' WHERE id=$1 AND state='locked'", cid)
+	}
+}
+
+func closeOrder(t *sql.Tx, o *Order) []string {
+	if o.State != "open" {
+		return nil
+	}
+	o.State = "closed"
+	touched := make([]string, 0, len(o.Lines))
+	for _, ln := range o.Lines {
+		exec(t, "UPDATE stock SET n=n+$1 WHERE sku=$2", ln.Qty, ln.Sku)
+		touched = append(touched, ln.Sku)
+	}
+	releaseCoupon(t, o.CouponID)
+	return touched
+}
+
+func remainingPayable(o *Order) int {
+	rem := 0
+	for _, ln := range o.Lines {
+		for i := ln.Returned; i < ln.Qty; i++ {
+			rem += ln.Shares[i]
+		}
+	}
+	return rem
+}
+
+func settleDebit(t *sql.Tx, o *Order) []string {
+	if !o.Paying || o.Paid {
+		return nil
+	}
+	var touched []string
+	if o.State == "open" && time.Now().UnixMilli() >= o.Expires {
+		touched = closeOrder(t, o)
+	}
+	o.Paid = true
+	if o.State == "closed" {
+		if mode == "revive" {
+			// Negative control: revive a closed order whose coupon/stock were already released
+			o.State = "paid"
+			enqueue(t, *o, "paid", "once", o.Amount)
+		} else {
+			enqueue(t, *o, "refund", "late_auto", o.Amount)
+		}
+	} else {
+		o.State = "paid"
+		enqueue(t, *o, "paid", "once", o.Amount)
+	}
+	return touched
+}
+
+func renderOrder(o Order) map[string]any {
+	items := make([]map[string]any, len(o.Lines))
+	for i, ln := range o.Lines {
+		items[i] = map[string]any{"sku": ln.Sku, "qty": ln.Qty, "returned": ln.Returned}
+	}
+	return map[string]any{
+		"id":        o.ID,
+		"state":     o.State,
+		"amount":    o.Amount,
+		"paid":      o.Paid,
+		"refunded":  o.Refunded,
+		"coupon_id": o.CouponID,
+		"items":     items,
+	}
+}
+
+func invalidateSKUs(skus []string) {
+	for _, s := range skus {
+		cache.Del(ctx, "sku:"+s)
+	}
+}
+
+func handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	respond := func(code int, x any) { w.WriteHeader(code); _ = json.NewEncoder(w).Encode(x) }
+	fail := func(status int, code string) {
+		respond(status, map[string]string{"code": code, "request_id": r.Header.Get("X-Request-ID")})
+	}
+
+	if r.URL.Path == "/healthz" {
+		if db.Ping() != nil {
+			fail(503, "DB")
+			return
+		}
+		respond(200, map[string]bool{"ok": true})
+		return
+	}
+
+	var in Input
+	if r.Method != "GET" && json.NewDecoder(r.Body).Decode(&in) != nil {
+		fail(400, "INVALID")
+		return
+	}
+	p := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+
+	if len(p) == 3 && p[0] == "admin" && p[1] == "skus" && r.Method == "PUT" {
+		if in.Price <= 0 || in.Stock < 0 {
+			fail(400, "INVALID")
+			return
+		}
+		_, e := db.Exec("INSERT INTO stock(sku,price,n) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", p[2], in.Price, in.Stock)
+		if e != nil {
+			fail(503, "DB")
+			return
+		}
+		cache.Del(ctx, "sku:"+p[2])
+		respond(200, map[string]bool{"ok": true})
+		return
+	}
+
+	if len(p) == 3 && p[0] == "admin" && p[1] == "coupons" && r.Method == "PUT" {
+		if in.Threshold <= 0 || in.Discount <= 0 || in.Discount > in.Threshold || in.Quota < 0 {
+			fail(400, "INVALID")
+			return
+		}
+		_, e := db.Exec("INSERT INTO coupons(code,threshold,discount,quota) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", p[2], in.Threshold, in.Discount, in.Quota)
+		if e != nil {
+			fail(503, "DB")
+			return
+		}
+		respond(200, map[string]bool{"ok": true})
+		return
+	}
+
+	if len(p) == 2 && p[0] == "skus" && r.Method == "GET" {
+		k := p[1]
+		n, err := cache.Get(ctx, "sku:"+k).Int()
+		if err != nil {
+			if db.QueryRow("SELECT n FROM stock WHERE sku=$1", k).Scan(&n) != nil {
+				fail(404, "MISSING")
+				return
+			}
+			cache.Set(ctx, "sku:"+k, n, 350*time.Millisecond)
+		}
+		respond(200, map[string]int{"stock": n})
+		return
+	}
+
+	user := strings.TrimSpace(r.Header.Get("X-User"))
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	merchHdr := strings.TrimSpace(r.Header.Get("X-Merchant"))
+
+	if len(p) == 3 && p[0] == "coupons" && p[2] == "claim" && r.Method == "POST" {
+		if user == "" {
+			fail(401, "AUTH")
+			return
+		}
+		code := p[1]
+		cid := user + "." + code
+		var state string
+		err := transact(func(t *sql.Tx) {
+			lockKey(t, "claim:"+cid)
+			e := t.QueryRow("SELECT state FROM user_coupons WHERE id=$1", cid).Scan(&state)
+			if e == nil {
+				return
+			}
+			if e != sql.ErrNoRows {
+				must(e)
+			}
+			res, e := t.Exec("UPDATE coupons SET quota=quota-1 WHERE code=$1 AND quota>0", code)
+			must(e)
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				abort(409, "COUPON_UNAVAILABLE")
+			}
+			state = "available"
+			exec(t, "INSERT INTO user_coupons(id,owner,code,state) VALUES($1,$2,$3,'available')", cid, user, code)
+		})
+		if err != nil {
+			if f, ok := err.(fault); ok {
+				fail(f.status, f.code)
+			} else {
+				fail(503, "DB")
+			}
+			return
+		}
+		respond(200, map[string]string{"coupon_id": cid, "code": code, "state": state})
+		return
+	}
+
+	if len(p) == 2 && p[0] == "coupons" && r.Method == "GET" {
+		if user == "" {
+			fail(401, "AUTH")
+			return
+		}
+		var owner, code, state string
+		e := db.QueryRow("SELECT owner,code,state FROM user_coupons WHERE id=$1", p[1]).Scan(&owner, &code, &state)
+		if e == sql.ErrNoRows {
+			fail(404, "MISSING")
+			return
+		}
+		if e != nil {
+			fail(503, "DB")
+			return
+		}
+		if owner != user {
+			fail(403, "FORBIDDEN")
+			return
+		}
+		respond(200, map[string]string{"coupon_id": p[1], "code": code, "state": state})
+		return
+	}
+
+	op, id := "", ""
+	switch {
+	case r.URL.Path == "/orders" && r.Method == "POST":
+		op = "create"
+		id = user + "." + key
+	case r.URL.Path == "/payment-events" && r.Method == "POST":
+		op = "event"
+		id = in.OrderID
+	case len(p) == 2 && p[0] == "orders" && r.Method == "GET":
+		op = "get"
+		id = p[1]
+	case len(p) == 3 && p[0] == "orders" && r.Method == "POST":
+		op = p[2]
+		id = p[1]
+	default:
+		fail(404, "MISSING")
+		return
+	}
+
+	isMerchOp := op == "confirm" || op == "reject"
+	if isMerchOp && merchHdr == "" || !isMerchOp && op != "event" && user == "" {
+		fail(401, "AUTH")
+		return
+	}
+	if (op == "create" || op == "returns") && key == "" {
+		fail(400, "KEY")
+		return
+	}
+
+	if op == "create" && mode == "fastpath" {
+		// Negative control: unlocked fast-path before SKU lock causes false OUT_OF_STOCK on last unit
+		var s string
+		if db.QueryRow("SELECT body FROM orders WHERE id=$1", id).Scan(&s) == nil {
+			var existing Order
+			_ = json.Unmarshal([]byte(s), &existing)
+			respond(200, renderOrder(existing))
+			return
+		}
+	}
+
+	var out Order
+	var touchedSKUs []string
+	httpStatus := 200
+
+	err := transact(func(t *sql.Tx) {
+		if mode != "fastpath" {
+			lockKey(t, "ord:"+id)
+		}
+		o, existed := loadOrder(t, id)
+		if op == "create" {
+			norm := canonicalItems(in.Items)
+			cid := strings.TrimSpace(in.CouponID)
+			if existed {
+				sameItems := len(o.Lines) == len(norm)
+				if sameItems {
+					for i := range norm {
+						if o.Lines[i].Sku != norm[i].Sku || o.Lines[i].Qty != norm[i].Qty {
+							sameItems = false
+							break
+						}
+					}
+				}
+				if o.Merchant != in.Merchant || o.CouponID != cid || !sameItems {
+					abort(409, "CONFLICT")
+				}
+				out = o
+				return
+			}
+			if strings.TrimSpace(in.Merchant) == "" {
+				abort(400, "INVALID")
+			}
+			var threshold, discount int
+			if cid != "" {
+				lockKey(t, "claim:"+cid)
+				var owner, code, cstate string
+				e := t.QueryRow("SELECT owner,code,state FROM user_coupons WHERE id=$1 FOR UPDATE", cid).Scan(&owner, &code, &cstate)
+				if e == sql.ErrNoRows {
+					abort(409, "COUPON_UNAVAILABLE")
+				}
+				must(e)
+				if owner != user {
+					abort(403, "FORBIDDEN")
+				}
+				if cstate != "available" {
+					abort(409, "COUPON_UNAVAILABLE")
+				}
+				must(t.QueryRow("SELECT threshold,discount FROM coupons WHERE code=$1", code).Scan(&threshold, &discount))
+			}
+
+			prices := make([]int, len(norm))
+			origTotal := 0
+			var expanded []int
+			for i, it := range norm {
+				var price int
+				e := t.QueryRow("UPDATE stock SET n=n-$2 WHERE sku=$1 AND n>=$2 RETURNING price", it.Sku, it.Qty).Scan(&price)
+				if e == sql.ErrNoRows {
+					var exists int
+					if t.QueryRow("SELECT 1 FROM stock WHERE sku=$1", it.Sku).Scan(&exists) == sql.ErrNoRows {
+						abort(404, "MISSING")
+					}
+					abort(409, "OUT_OF_STOCK")
+				}
+				must(e)
+				prices[i] = price
+				origTotal += price * it.Qty
+				touchedSKUs = append(touchedSKUs, it.Sku)
+				for k := 0; k < it.Qty; k++ {
+					expanded = append(expanded, price)
+				}
+			}
+			if cid != "" {
+				if origTotal < threshold {
+					abort(409, "COUPON_UNAVAILABLE")
+				}
+				exec(t, "UPDATE user_coupons SET state='locked' WHERE id=$1", cid)
+			}
+
+			unitShares := make([]int, len(expanded))
+			usedDisc := 0
+			for i, p := range expanded {
+				d := 0
+				if discount > 0 {
+					if i < len(expanded)-1 {
+						d = (discount * p) / origTotal
+						usedDisc += d
+					} else {
+						d = discount - usedDisc
+					}
+				}
+				unitShares[i] = p - d
+			}
+
+			lines := make([]OrderLine, len(norm))
+			cursor := 0
+			payable := 0
+			for i, it := range norm {
+				sh := append([]int(nil), unitShares[cursor:cursor+it.Qty]...)
+				cursor += it.Qty
+				for _, v := range sh {
+					payable += v
+				}
+				lines[i] = OrderLine{Sku: it.Sku, Qty: it.Qty, Returned: 0, Shares: sh}
+			}
+
+			o = Order{
+				ID:       id,
+				Owner:    user,
+				Merchant: in.Merchant,
+				State:    "open",
+				CouponID: cid,
+				Amount:   payable,
+				Expires:  time.Now().UnixMilli() + ttl,
+				Lines:    lines,
+				Returns:  map[string]ReturnRec{},
+			}
+			saveOrder(t, o, false)
+			out = o
+			return
+		}
+
+		if !existed {
+			abort(404, "MISSING")
+		}
+		if isMerchOp && o.Merchant != merchHdr || !isMerchOp && op != "event" && o.Owner != user {
+			abort(403, "FORBIDDEN")
+		}
+		if o.State == "open" && time.Now().UnixMilli() >= o.Expires {
+			touchedSKUs = append(touchedSKUs, closeOrder(t, &o)...)
+		}
+
+		switch op {
+		case "get":
+		case "pay":
+			if !o.Paying && o.State == "open" {
+				o.Paying = true
+				if mode == "rpc" {
+					// Negative control: hold DB transaction while synchronously calling slow wallet HTTP
+					_ = send(Action{OrderID: o.ID, EventKey: o.ID + ":debit:once", Kind: "debit", Merchant: o.Merchant, Cents: o.Amount})
+				}
+				enqueue(t, o, "debit", "once", o.Amount)
+			}
+			if !o.Paid {
+				httpStatus = 202
+			}
+		case "event":
+			touchedSKUs = append(touchedSKUs, settleDebit(t, &o)...)
+		case "cancel":
+			if o.State != "open" && o.State != "closed" {
+				abort(409, "CONFLICT")
+			}
+			touchedSKUs = append(touchedSKUs, closeOrder(t, &o)...)
+		case "confirm":
+			if o.State == "confirmed" {
+				break
+			}
+			if o.State != "paid" {
+				abort(409, "CONFLICT")
+			}
+			o.State = "confirmed"
+		case "reject":
+			if o.State == "rejected" {
+				break
+			}
+			if o.State != "paid" {
+				abort(409, "CONFLICT")
+			}
+			o.State = "rejected"
+			rem := remainingPayable(&o)
+			for i := range o.Lines {
+				o.Lines[i].Returned = o.Lines[i].Qty
+			}
+			if !o.HasReturns && o.CouponID != "" {
+				exec(t, "UPDATE user_coupons SET state='available' WHERE id=$1", o.CouponID)
+			}
+			if rem > 0 {
+				enqueue(t, o, "refund", "reject_auto", rem)
+			}
+			enqueue(t, o, "rejected", "once", 0)
+		case "returns":
+			norm := canonicalItems(in.Items)
+			if prev, ok := o.Returns[key]; ok {
+				if !reflect.DeepEqual(prev.Items, norm) {
+					abort(409, "CONFLICT")
+				}
+				httpStatus = 202
+				break
+			}
+			if o.State != "paid" && o.State != "confirmed" {
+				abort(409, "CONFLICT")
+			}
+			lineIdx := map[string]int{}
+			for i, ln := range o.Lines {
+				lineIdx[ln.Sku] = i
+			}
+			refundCents := 0
+			for _, req := range norm {
+				idx, ok := lineIdx[req.Sku]
+				if !ok || o.Lines[idx].Returned+req.Qty > o.Lines[idx].Qty {
+					abort(409, "RETURN_EXCEEDED")
+				}
+				ln := &o.Lines[idx]
+				if mode == "rounding" {
+					// Negative control: naive proportional floor instead of tracking exact unit shares
+					refundCents += (ln.Shares[0]) * req.Qty
+				} else {
+					for k := 0; k < req.Qty; k++ {
+						refundCents += ln.Shares[ln.Returned+k]
+					}
+				}
+				ln.Returned += req.Qty
+			}
+			o.HasReturns = true
+			if o.CouponID != "" {
+				exec(t, "UPDATE user_coupons SET state='used' WHERE id=$1", o.CouponID)
+			}
+			o.Returns[key] = ReturnRec{Items: norm, Cents: refundCents}
+			enqueue(t, o, "refund", "ret_"+key, refundCents)
+			httpStatus = 202
+		default:
+			abort(404, "MISSING")
+		}
+		saveOrder(t, o, true)
+		out = o
+	})
+
+	if err != nil {
+		if f, ok := err.(fault); ok {
+			fail(f.status, f.code)
+		} else {
+			fail(503, "DB")
+		}
+		return
+	}
+	invalidateSKUs(touchedSKUs)
+	respond(httpStatus, renderOrder(out))
+}
+
+func send(a Action) bool {
+	url := os.Getenv("MERCHANT_BASE_URL") + "/merchants/" + a.Merchant + "/events"
+	if a.Kind == "debit" || a.Kind == "refund" {
+		url = os.Getenv("WALLET_BASE_URL") + "/wallet/" + a.Kind + "s"
+	}
+	c := http.Client{Timeout: 1200 * time.Millisecond}
+	res, e := c.Post(url, "application/json", bytes.NewReader(enc(a)))
+	if e != nil {
+		return false
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, res.Body)
+	return res.StatusCode == 200
+}
+
+func worker() {
+	for {
+		var s, k string
+		var version int
+		e := db.QueryRow(`UPDATE jobs SET due=now()+interval '1400 milliseconds', v=v+1
+			WHERE k=(SELECT k FROM jobs WHERE due<=now() ORDER BY due,k FOR UPDATE SKIP LOCKED LIMIT 1)
+			RETURNING k,body,v`).Scan(&k, &s, &version)
+		if e != nil {
+			time.Sleep(40 * time.Millisecond)
+			continue
+		}
+		var a Action
+		must(json.Unmarshal([]byte(s), &a))
+		if mode == "lease" && version > 1 {
+			a.EventKey += fmt.Sprint("/", version)
+		}
+		if !send(a) {
+			continue
+		}
+		var touched []string
+		_ = transact(func(t *sql.Tx) {
+			res, e := t.Exec("DELETE FROM jobs WHERE k=$1 AND v=$2", k, version)
+			must(e)
+			if n, _ := res.RowsAffected(); n == 0 {
+				return
+			}
+			lockKey(t, "ord:"+a.OrderID)
+			o, ok := loadOrder(t, a.OrderID)
+			if !ok {
+				return
+			}
+			if a.Kind == "debit" {
+				touched = settleDebit(t, &o)
+			} else if a.Kind == "refund" {
+				o.Refunded += a.Cents
+				if strings.Contains(a.EventKey, ":ret_") {
+					enqueue(t, o, "refunded", a.EventKey, a.Cents)
+				}
+			}
+			saveOrder(t, o, true)
+		})
+		invalidateSKUs(touched)
+	}
+}
+
+func main() {
+	ttl, _ = strconv.ParseInt(os.Getenv("ORDER_TTL_MS"), 10, 64)
+	if ttl <= 0 {
+		ttl = 4000
+	}
+	var err error
+	db, err = sql.Open("postgres", os.Getenv("DATABASE_URL"))
+	must(err)
+	db.SetMaxOpenConns(7)
+	cache = redis.NewClient(&redis.Options{Addr: strings.TrimPrefix(os.Getenv("REDIS_URL"), "redis://")})
+
+	t, err := db.Begin()
+	must(err)
+	if mode != "ddl" {
+		exec(t, "SELECT pg_advisory_xact_lock(92)")
+	}
+	ddl := `
+		CREATE TABLE IF NOT EXISTS stock(sku TEXT PRIMARY KEY, price INT, n INT);
+		CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, threshold INT, discount INT, quota INT);
+		CREATE TABLE IF NOT EXISTS user_coupons(id TEXT PRIMARY KEY, owner TEXT, code TEXT, state TEXT);
+		CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, body TEXT);
+		CREATE TABLE IF NOT EXISTS jobs(k TEXT PRIMARY KEY, body TEXT, due TIMESTAMPTZ DEFAULT now(), v INT DEFAULT 0);
+	`
+	if mode == "ddl" {
+		ddl = strings.ReplaceAll(ddl, "IF NOT EXISTS ", "")
+	}
+	exec(t, ddl)
+	must(t.Commit())
+
+	for range 10 {
+		go worker()
+	}
+	go func() {
+		for {
+			rows, e := db.Query("SELECT id FROM orders WHERE body::jsonb->>'state'='open' AND (body::jsonb->>'expires')::bigint<$1", time.Now().UnixMilli())
+			if e == nil {
+				var ids []string
+				for rows.Next() {
+					var id string
+					_ = rows.Scan(&id)
+					ids = append(ids, id)
+				}
+				rows.Close()
+				for _, id := range ids {
+					var touched []string
+					_ = transact(func(t *sql.Tx) {
+						lockKey(t, "ord:"+id)
+						if o, ok := loadOrder(t, id); ok {
+							touched = closeOrder(t, &o)
+							saveOrder(t, o, true)
+						}
+					})
+					invalidateSKUs(touched)
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+
+	srv := http.Server{Addr: ":" + os.Getenv("PORT"), Handler: http.HandlerFunc(handle)}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM)
+	go func() { <-stop; _ = srv.Shutdown(ctx) }()
+	if e := srv.ListenAndServe(); e != http.ErrServerClosed {
+		must(e)
+	}
+}

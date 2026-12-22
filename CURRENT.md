@@ -1,6 +1,7 @@
 # 当前总览 · v2.0.1
 
 [外卖交易与履约实验 · Gemini Medium 与 High 对照](experiments/takeout-v2/high/REPORT.md) · [Medium 试测](experiments/takeout-v2/medium/REPORT.md) · [离线校准](experiments/takeout-v2/REPORT.md)
+[新题包 #1 · 优惠券分摊与混沌 Fuzzer（零避坑提示）](experiments/coupon-chaos/README.md) · [新题包 #2 · 2.4 万行充电平台占桩计费与在线调价](experiments/csms-parking/README.md)
 
 ## v2.0.0 新题实验与专题归档
 
