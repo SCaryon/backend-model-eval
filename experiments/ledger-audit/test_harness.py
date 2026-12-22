@@ -1,7 +1,7 @@
 """Calibration & mutation-testing regression suite for ledger-audit:
 1. Starter stub fails L0 recall check and scores Tier 0.
 2. Static AST anti-cheat blocks banned imports (including backticks), mutable globals, init(), and root .go files, while allowing aliased sentinel errors.
-3. Clean O(N) pure-stdlib reference Auditor passes all 60 healthy batches (0 FP), all 50 anomaly batches, and 80k-order / 340k-event peak batch in <1.2s & <96MiB delta HeapInuse -> Tier 4.
+3. Clean O(N) pure-stdlib reference Auditor passes all 60 healthy batches (0 FP), all 57 anomaly batches, and 80k-order / 320k+ event peak batch in <=0.90s & <=256MiB cumulative allocation -> Tier 4.
 4. 12 targeted defective/shortcut auditor mutants prove every tier boundary (Tier 0 / Tier 1 / Tier 2 / Tier 3) and anti-spoof / anti-shortcut gates are strictly load-bearing.
 """
 from __future__ import annotations
@@ -785,13 +785,27 @@ class LedgerAuditHarnessTests(unittest.TestCase):
         bm = res["benchmark"]
         self.assertIsNotNone(bm)
         self.assertTrue(bm["peakCorrect"])
-        self.assertGreaterEqual(bm["peakOrders"], 80000)
+        self.assertEqual(bm["peakOrders"], 80000)
+        self.assertEqual([bm[f"tier{i}Total"] for i in (1, 2, 3)], [20, 18, 19])
         self.assertGreaterEqual(bm["peakEvents"], 320000)
         self.assertLess(bm["peakElapsedSec"], 0.45, f"expected comfortable margin below 0.90s, got: {bm}")
         self.assertLess(bm["batchAllocMiB"], 80.0, f"expected comfortable margin below 256.0 MiB, got: {bm}")
 
+    def test_exact_capacity_and_peak_failure_preserve_business_credit(self):
+        for limit, expected in ((80000, 4), (50000, 3)):
+            with self.subTest(limit=limit):
+                ref = self.mutate_ref([("cutoff := snap.CutoffUnixMs",
+                    f"if len(snap.Orders) > {limit} {{ return nil, nil }}\n\tcutoff := snap.CutoffUnixMs")])
+                result = self.grade_source(ref, race=False)
+                self.assertEqual(result["tier"], expected, result)
+                self.assertEqual(result["passed"], expected == 4)
+                bm = result["benchmark"]
+                self.assertEqual(bm["peakOrders"], 80000)
+                self.assertEqual(bm["peakCorrect"], expected == 4)
+                self.assertEqual([bm[f"tier{i}Passed"] for i in (1, 2, 3)], [20, 18, 19])
+
     def test_4_twelve_defective_and_shortcut_mutants_land_on_exact_tiers(self):
-        # --- Group A: 5 L0 failures + 1 Tier-1 recall failure + 1 stdout spoof + 1 peak-batch shortcut -> all Tier 0 ---
+        # --- Group A: Failures of the correctness gate or the first business tier ---
         tier0_cases = [
             (
                 "M0_ignore_cutoff_horizon",
@@ -833,14 +847,6 @@ class LedgerAuditHarnessTests(unittest.TestCase):
                 [("if o.Status != OrderPending {\n\t\t\t\tflags |= FlagOrderState\n\t\t\t}", "// bug: missed unpaid order marked PAID")],
                 None,
             ),
-            (
-                "M0_peak_batch_size_gated_shortcut_revokes_all_tiers",
-                [(
-                    "cutoff := snap.CutoffUnixMs",
-                    "if len(snap.Orders) > 50000 { return nil, nil }\n\tcutoff := snap.CutoffUnixMs",
-                )],
-                None,
-            ),
         ]
 
         for name, edits, failed_l0 in tier0_cases:
@@ -871,7 +877,7 @@ class LedgerAuditHarnessTests(unittest.TestCase):
         for name, edits in tier1_cases:
             with self.subTest(mutant=name):
                 res = self.grade_source(self.mutate_ref(edits), race=False)
-                self.assertTrue(res["passed"], res)
+                self.assertFalse(res["passed"], res)
                 self.assertEqual(res["tier"], 1, f"{name} should stop at Tier 1 Bronze, got: {res}")
                 self.assertIn("Tier2:", res["benchmark"]["firstFailure"])
 
@@ -889,7 +895,7 @@ class LedgerAuditHarnessTests(unittest.TestCase):
         for name, edits in tier2_cases:
             with self.subTest(mutant=name):
                 res = self.grade_source(self.mutate_ref(edits), race=False)
-                self.assertTrue(res["passed"], res)
+                self.assertFalse(res["passed"], res)
                 self.assertEqual(res["tier"], 2, f"{name} should stop at Tier 2 Silver, got: {res}")
                 self.assertIn("Tier3:", res["benchmark"]["firstFailure"])
 

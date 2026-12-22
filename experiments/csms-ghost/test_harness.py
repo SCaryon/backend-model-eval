@@ -61,6 +61,18 @@ class CSMSGhostHarnessTests(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(failure, p.stdout, p.stdout + p.stderr)
 
+    def test_starter_brief_keeps_outcomes_without_diagnosis(self):
+        with zipfile.ZipFile(HERE / "starter.zip") as z:
+            for name in ("TASK.md", "BOUNDS.md"):
+                self.assertEqual(z.read(name), (HERE / name).read_bytes())
+            text = (z.read("TASK.md") + z.read("BOUNDS.md")).decode()
+        for clue in ("TestGhost", "TokenResolver", "GrantAuthorization", "SessionOfTransaction",
+                     "Sessions()", "缓冲区", "指针", "切片", "深拷贝", "全局推送锁", "持有", "payloadPool"):
+            self.assertNotIn(clue, text)
+        for requirement in ("180 ms", "1.2 秒", "18 ms", "P95 ≤ 25 ms", "P99 ≤ 50 ms",
+                            "持久化", "超时", "重试", "用电量", "释放相关资源"):
+            self.assertIn(requirement, text)
+
     def test_snapshot_accessors_grants_and_durable_state(self):
         cases = [
             ("core/sessions.go", "return se.clone(), true", "return *se, true", "Session returned an aliased snapshot"),

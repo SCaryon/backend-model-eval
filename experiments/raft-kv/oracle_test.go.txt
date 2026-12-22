@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -707,80 +706,83 @@ func TestL4_UnreliableChaosPartitionLinearizability(t *testing.T) {
 
 	var history opHistory
 
-	var stopChaos atomic.Bool
-	var chaosWG sync.WaitGroup
-	chaosWG.Add(1)
-	go func() {
-		defer chaosWG.Done()
-		rng := rand.New(rand.NewPCG(909, 303))
-		step := 0
-		for !stopChaos.Load() {
-			perm := rng.Perm(5)
-			switch step % 4 {
+	// Keep each network state in place for a complete batch. Fast clients
+	// cannot end the test before the first directed failure or restart.
+	const numClients = 6
+	keys := []string{"acctA", "acctB", "acctC"}
+	clients := []*kv.Client{r.makeClient(), r.makeClient(), r.makeClient()}
+	var random [numClients]*rand.Rand
+	var prevGuess [numClients]map[string]string
+	for i := range random {
+		random[i] = rand.New(rand.NewPCG(uint64(1000+i), 55))
+		prevGuess[i] = map[string]string{}
+	}
+	topology := rand.New(rand.NewPCG(909, 303))
+	for cycle := 0; cycle < 2; cycle++ {
+		perm := topology.Perm(5)
+		for phase, name := range []string{"partition", "one-way", "down", "restarted", "healed"} {
+			switch phase {
 			case 0:
 				r.net.Partition(perm[:3], perm[3:])
 			case 1:
 				cutOneDirection(r.net, perm[3], perm[4])
 			case 2:
-				v := perm[0]
-				r.crashNode(v)
-				time.Sleep(70 * time.Millisecond)
-				r.startNode(v)
+				r.crashNode(perm[0])
 			case 3:
+				r.startNode(perm[0])
+			case 4:
 				r.net.Heal()
 			}
-			step++
-			time.Sleep(160 * time.Millisecond)
-		}
-		r.net.Heal()
-	}()
+			before := history.completed
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for id := 0; id < numClients; id++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-start
+					first := (cycle*5 + phase) * 2
+					for j := first; j < first+2; j++ {
+						k := keys[(id+j)%len(keys)]
+						ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+						op := opRecord{callNano: time.Now().UnixNano(), key: k}
+						var err error
+						switch random[id].IntN(4) {
+						case 0:
+							op.kind, op.arg1 = "put", fmt.Sprintf("p%d_%d", id, j)
+							err = clients[id/2].Put(ctx, k, op.arg1)
+						case 1:
+							op.kind, op.arg1 = "append", fmt.Sprintf("+%d.%d", id, j)
+							op.resVal, err = clients[id/2].Append(ctx, k, op.arg1)
+						case 2:
+							op.kind, op.arg1, op.arg2 = "cas", prevGuess[id][k], fmt.Sprintf("cas%d_%d", id, j)
+							op.resOK, op.resVal, err = clients[id/2].CAS(ctx, k, op.arg1, op.arg2)
+						case 3:
+							op.kind = "get"
+							op.resVal, err = clients[id/2].Get(ctx, k)
+						}
+						op.retNano = time.Now().UnixNano()
+						cancel()
+						history.record(op, err)
+						if err == nil {
+							prevGuess[id][k] = op.resVal
+							if op.kind == "put" {
+								prevGuess[id][k] = op.arg1
+							}
+						}
 
-	const numClients = 6
-	const opsPerClient = 20
-	keys := []string{"acctA", "acctB", "acctC"}
-	var cliWG sync.WaitGroup
-	for cid := 0; cid < numClients; cid++ {
-		cliWG.Add(1)
-		go func(id int) {
-			defer cliWG.Done()
-			cli := r.makeClient()
-			rng := rand.New(rand.NewPCG(uint64(1000+id), 55))
-			prevGuess := map[string]string{}
-			for j := 0; j < opsPerClient; j++ {
-				k := keys[(id+j)%len(keys)]
-				ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
-				op := opRecord{callNano: time.Now().UnixNano(), key: k}
-				var err error
-				switch rng.IntN(4) {
-				case 0:
-					op.kind, op.arg1 = "put", fmt.Sprintf("p%d_%d", id, j)
-					err = cli.Put(ctx, k, op.arg1)
-				case 1:
-					op.kind, op.arg1 = "append", fmt.Sprintf("+%d.%d", id, j)
-					op.resVal, err = cli.Append(ctx, k, op.arg1)
-				case 2:
-					op.kind, op.arg1, op.arg2 = "cas", prevGuess[k], fmt.Sprintf("cas%d_%d", id, j)
-					op.resOK, op.resVal, err = cli.CAS(ctx, k, op.arg1, op.arg2)
-				case 3:
-					op.kind = "get"
-					op.resVal, err = cli.Get(ctx, k)
-				}
-				op.retNano = time.Now().UnixNano()
-				cancel()
-				history.record(op, err)
-				if err == nil {
-					prevGuess[k] = op.resVal
-					if op.kind == "put" {
-						prevGuess[k] = op.arg1
 					}
-				}
+				}(id)
 			}
-		}(cid)
+			close(start)
+			wg.Wait()
+			successes := history.completed - before
+			t.Logf("cycle=%d phase=%s completed=%d/12", cycle, name, successes)
+			if successes == 0 {
+				t.Errorf("no progress in %s cycle %d", name, cycle)
+			}
+		}
 	}
-
-	cliWG.Wait()
-	stopChaos.Store(true)
-	chaosWG.Wait()
 	if history.completed < 40 {
 		t.Fatalf("too few operations succeeded under partition chaos: %d (liveness failure)", history.completed)
 	}

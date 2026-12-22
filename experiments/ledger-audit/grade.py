@@ -468,14 +468,14 @@ def run_stage_a(workdir: Path, target: str, use_docker: bool, race: bool) -> tup
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
 
 
-def run_stage_b(workdir: Path, use_docker: bool, nonce: str, end_nonce: str) -> tuple[int, str, str]:
+def run_stage_b(workdir: Path, use_docker: bool, nonce: str, end_nonce: str, *, peak=False) -> tuple[int, str, str]:
     ldflags = f"-X ledgeraudit.eval/internal/reconcilecheck_test.oracleNonce={nonce} -X ledgeraudit.eval/internal/reconcilecheck_test.oracleEndNonce={end_nonce}"
     if not use_docker:
         bin_path = workdir / "reconcilecheck_stageb.test"
         env = {
             **os.environ,
             "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local",
-            "CGO_ENABLED": "0", "GOMAXPROCS": "1", "AUDIT_STAGE_B": "1",
+            "CGO_ENABLED": "0", "GOMAXPROCS": "1", "AUDIT_STAGE_B": "1", "AUDIT_PEAK_ONLY": str(int(peak)),
         }
         cb = subprocess.run([find_go_bin(), "test", "-c", "-ldflags", ldflags, "-o", str(bin_path), "./internal/reconcilecheck"], cwd=workdir, env=env, capture_output=True, text=True, timeout=120)
         if cb.returncode != 0:
@@ -504,7 +504,7 @@ def run_stage_b(workdir: Path, use_docker: bool, nonce: str, end_nonce: str) -> 
         "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--cpus", "1", "--memory", "768m", "--memory-swap", "768m", "--pids-limit", "64",
         "--tmpfs", "/tmp:rw,exec,nosuid,size=64m,mode=1777",
-        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOMAXPROCS=1", "-e", "AUDIT_STAGE_B=1",
+        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOMAXPROCS=1", "-e", "AUDIT_STAGE_B=1", "-e", f"AUDIT_PEAK_ONLY={int(peak)}",
         GO_IMAGE,
         "sh", "-ec", f"cat > /tmp/stageb.test; chmod 0755 /tmp/stageb.test; go tool test2json -t /tmp/stageb.test -test.v -test.count=1 -test.timeout=120s -test.run '^{STAGE_B_TEST}$'",
     ]
@@ -556,6 +556,23 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
                 if rc_b == 0 and parsed_b.get(STAGE_B_TEST) == "pass" and match_cnt == 1 and bench_data is not None:
                     tier = int(bench_data.get("tier", 0))
 
+            # Keep the verified business score even if the peak process crashes.
+            if tier == 3:
+                nonce, end_nonce = secrets.token_hex(16), secrets.token_hex(16)
+                try:
+                    rc, raw, err_bench = run_stage_b(work, use_docker, nonce, end_nonce, peak=True)
+                    parsed, bench_failures, peak, cnt = parse_go_json(raw, nonce, end_nonce)
+                except subprocess.TimeoutExpired:
+                    rc, err_bench = 1, "peak run timed out"
+                if rc == 0 and parsed.get(STAGE_B_TEST) == "pass" and cnt == 1 and peak:
+                    for key in ("peakOrders", "peakEvents", "peakCorrect", "peakElapsedSec",
+                                "eventsPerSec", "batchAllocMiB", "firstFailure"):
+                        if key in peak:
+                            bench_data[key] = peak[key]
+                    if peak["peakCorrect"] and peak["tier"] == 4:
+                        tier = bench_data["tier"] = 4
+                else:
+                    bench_data["firstFailure"] = "Peak80k did not return a verified result"
             checks = {
                 "L0.compliance": True,
                 "L0.selfAndRaceTests": rc_self == 0,
@@ -567,7 +584,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
             }
             report = {
                 "compliant": True,
-                "passed": l0_ok and tier >= 1,
+                "passed": bool(l0_ok and tier >= 3 and bench_data["peakCorrect"]),
                 "tier": tier,
                 "tierName": TIER_NAMES[tier],
                 "audit": audit,

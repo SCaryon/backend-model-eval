@@ -1,0 +1,137 @@
+package kv
+
+import (
+	"bytes"
+	"encoding/gob"
+	"errors"
+	"raftkv.eval/internal/cluster"
+	"raftkv.eval/internal/raft"
+	"sync"
+	"time"
+)
+
+type command struct {
+	ID            [16]byte
+	Op, Key, A, B string
+}
+type result struct {
+	Value   string
+	Swapped bool
+}
+type state struct {
+	Values map[string]string
+	Done   map[[16]byte]result
+}
+type Server struct {
+	mu                     sync.Mutex
+	data                   state
+	rf                     *raft.Node
+	store                  *cluster.Persister
+	limit                  int
+	ch                     chan raft.ApplyMsg
+	stop, stopped, changed chan struct{}
+	once                   sync.Once
+}
+
+func pack(v any) []byte {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(v); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+func unpack(b []byte, v any) error { return gob.NewDecoder(bytes.NewReader(b)).Decode(v) }
+
+func NewServer(id, peers int, ep *cluster.Endpoint, p *cluster.Persister, limit int) *Server {
+	s := &Server{store: p, limit: limit, ch: make(chan raft.ApplyMsg, 256), stop: make(chan struct{}), stopped: make(chan struct{}), changed: make(chan struct{}), data: state{make(map[string]string), make(map[[16]byte]result)}}
+	s.rf = raft.NewNode(id, peers, ep, p, s.ch)
+	go s.apply()
+	return s
+}
+
+func (s *Server) Kill() { s.once.Do(func() { close(s.stop); s.rf.Kill(); <-s.stopped }) }
+
+// Reads also go through consensus. Keep the original reply across retries and snapshots.
+func (s *Server) HandleClient(op string, req []byte) ([]byte, error) {
+	var q command
+	if err := unpack(req, &q); err != nil {
+		return nil, err
+	}
+	if q.Op != op {
+		return nil, errors.New("operation mismatch")
+	}
+	if _, _, ok := s.rf.Propose(req); !ok {
+		return nil, errors.New("not leader")
+	}
+	timer := time.NewTimer(350 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		s.mu.Lock()
+		r, done := s.data.Done[q.ID]
+		changed := s.changed
+		s.mu.Unlock()
+		if done {
+			return pack(r), nil
+		}
+		select {
+		case <-s.stop:
+			return nil, errors.New("stopped")
+		case <-timer.C:
+			return nil, errors.New("timeout")
+		case <-changed:
+		}
+	}
+}
+
+func (s *Server) apply() {
+	defer close(s.stopped)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case m := <-s.ch:
+			s.mu.Lock()
+			if m.SnapshotValid {
+				var v state
+				if err := unpack(m.Snapshot, &v); err != nil {
+					panic(err)
+				}
+				s.data = v
+			} else if m.CommandValid {
+				var q command
+				if err := unpack(m.Command, &q); err != nil {
+					panic(err)
+				}
+				if _, seen := s.data.Done[q.ID]; !seen {
+					v := s.data.Values[q.Key]
+					var swapped bool
+					switch q.Op {
+					case "put":
+						v = q.A
+					case "append":
+						v += q.A
+					case "cas":
+						if v == q.A {
+							v = q.B
+							swapped = true
+						}
+					case "get":
+					default:
+						panic("unexpected command")
+					}
+					if q.Op != "get" {
+						s.data.Values[q.Key] = v
+					}
+					s.data.Done[q.ID] = result{v, swapped}
+				}
+				if s.limit > 0 && s.store.RaftStateSize() >= s.limit*3/4 {
+					s.rf.Compact(m.CommandIndex, pack(s.data))
+				}
+			}
+			close(s.changed)
+			s.changed = make(chan struct{})
+			s.mu.Unlock()
+		}
+	}
+}

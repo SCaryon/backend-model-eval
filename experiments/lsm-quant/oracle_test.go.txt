@@ -289,31 +289,60 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
+	// Derive the expected state from operations, never from the engine.
+	// Give conflicting writes distinct sequence numbers so scheduling cannot
+	// change the winner. A separate key per PUT makes lost writes observable
+	// even when a higher sequence would otherwise mask them.
 	const numKeys = 600
+	const writers = 4
+	type mutation struct {
+		key string
+		rec refRecord
+	}
+	var plans [writers][]mutation
+	committed := make(map[string]refRecord)
+	for w := range plans {
+		r := rand.New(rand.NewSource(int64(9100 + w)))
+		for i := 0; i < numKeys; i++ {
+			kIdx := r.Intn(numKeys)
+			seq := uint64(r.Intn(40)*writers*numKeys + i*writers + w + 1)
+			key := fmt.Sprintf("conc/key/%04d", kIdx)
+			rec := refRecord{seq: seq, deleted: r.Intn(5) == 0}
+			if !rec.deleted {
+				rec.metric = int64(kIdx*10) + int64(seq)
+				rec.payload = []byte(fmt.Sprintf("val-k%04d-s%d", kIdx, seq))
+			}
+			plans[w] = append(plans[w], mutation{key, rec})
+			if seq > committed[key].seq {
+				committed[key] = rec
+			}
+			unique := fmt.Sprintf("conc/unique/%d/%04d", w, i)
+			value := refRecord{seq: 1, metric: int64(i + 1), payload: []byte(unique)}
+			plans[w] = append(plans[w], mutation{unique, value})
+			committed[unique] = value
+		}
+	}
 	var wg sync.WaitGroup
-	for w := 0; w < 4; w++ {
-		w := w
+	start := make(chan struct{})
+	for _, plan := range plans {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := rand.New(rand.NewSource(int64(9100 + w)))
-			for i := 0; i < 600; i++ {
-				kIdx := r.Intn(numKeys)
-				key := []byte(fmt.Sprintf("conc/key/%04d", kIdx))
-				seq := uint64(1 + r.Intn(40))
-				if r.Intn(5) == 0 {
-					if err := eng.Delete(key, seq); err != nil {
-						t.Errorf("concurrent Delete: %v", err)
-						return
-					}
+			<-start
+			for i, m := range plan {
+				key := []byte(m.key)
+				v := m.rec
+				var err error
+				if v.deleted {
+					err = eng.Delete(key, v.seq)
 				} else {
-					pl := []byte(fmt.Sprintf("val-k%04d-s%d", kIdx, seq))
-					if err := eng.Put(key, int64(kIdx*10+int(seq)), pl, seq); err != nil {
-						t.Errorf("concurrent Put: %v", err)
-						return
-					}
+					err = eng.Put(key, v.metric, bytes.Clone(v.payload), v.seq)
 				}
-				if i%150 == 0 {
+				if err != nil {
+					t.Errorf("concurrent mutation %s: %v", key, err)
+					return
+				}
+				if i%300 == 0 {
 					if err := eng.Sync(); err != nil {
 						t.Errorf("concurrent Sync: %v", err)
 						return
@@ -327,6 +356,7 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			r := rand.New(rand.NewSource(int64(7700 + rd)))
 			for i := 0; i < 500; i++ {
 				kIdx := r.Intn(numKeys)
@@ -344,6 +374,7 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 			}
 		}()
 	}
+	close(start)
 	wg.Wait()
 	if t.Failed() {
 		_ = eng.Close()
@@ -379,22 +410,27 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 		t.Fatalf("engine persisted 0 bytes on disk after Sync()")
 	}
 
-	committed := make(map[string]refRecord, numKeys)
-	for i := 0; i < numKeys; i++ {
-		k := fmt.Sprintf("conc/key/%04d", i)
-		m, p, s, ok, err := eng.Get([]byte(k))
-		if err != nil {
-			t.Fatalf("post-sync Get(%s): %v", k, err)
-		}
-		if ok {
-			committed[k] = refRecord{seq: s, metric: m, payload: p}
-		} else {
-			committed[k] = refRecord{deleted: true}
+	committed[string(tombKey)] = refRecord{seq: 50, deleted: true}
+	for i := 0; i < 40; i++ {
+		committed[fmt.Sprintf("conc/sealed/%03d", i)] = refRecord{seq: 10, metric: 100, payload: sealedBlob}
+	}
+	wantAll := expectedRange(committed, nil, nil)
+	checkWrites := func(db *engine.Engine, stage string) {
+		t.Helper()
+		for k, exp := range committed {
+			m, p, s, ok, err := db.Get([]byte(k))
+			if err != nil || ok == exp.deleted || (!exp.deleted && (s != exp.seq || m != exp.metric || !bytes.Equal(p, exp.payload))) {
+				if strings.HasPrefix(k, "conc/sealed/") {
+					t.Fatalf("synced payload lost or damaged: %s", k)
+				}
+				t.Fatalf("%s concurrent write mismatch %s: found=%t seq=%d metric=%d err=%v, want found=%t seq=%d metric=%d", stage, k, ok, s, m, err, !exp.deleted, exp.seq, exp.metric)
+			}
 		}
 	}
-	wantAll, err := eng.RangeAggregate(nil, nil)
-	if err != nil || wantAll.Count == 0 {
-		t.Fatalf("post-sync RangeAggregate empty or failed: count=%d err=%v", wantAll.Count, err)
+	checkWrites(eng, "post-sync")
+	all, err := eng.RangeAggregate(nil, nil)
+	if err != nil || all.Count != wantAll.Count || all.Sum != wantAll.Sum || !bytes.Equal(all.MinKey, wantAll.MinKey) || !bytes.Equal(all.MaxKey, wantAll.MaxKey) {
+		t.Fatalf("post-sync aggregate mismatch: got %+v want %+v err=%v", all, wantAll, err)
 	}
 
 	// 1. Hard power-loss copy immediately after Sync() WITHOUT calling Close()
@@ -460,28 +496,7 @@ func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
 				t.Fatalf("recovered RangeAggregate mismatch:\n got=%+v\nwant=%+v (err=%v)", gotAll, wantAll, err)
 			}
 		}
-		for i := 0; i < numKeys; i++ {
-			k := fmt.Sprintf("conc/key/%04d", i)
-			exp := committed[k]
-			gm, gp, gs, ok, err := rec.Get([]byte(k))
-			if err != nil {
-				t.Fatalf("recovered Get(%s): %v", k, err)
-			}
-			if exp.deleted {
-				if ok {
-					t.Fatalf("recovered key %s unexpectedly resurrected", k)
-				}
-			} else if !ok || gm != exp.metric || gs != exp.seq || !bytes.Equal(gp, exp.payload) {
-				t.Fatalf("recovered key %s mismatch: got(ok=%v,m=%d,s=%d) want(m=%d,s=%d)", k, ok, gm, gs, exp.metric, exp.seq)
-			}
-		}
-		for i := 0; i < 40; i++ {
-			k := fmt.Sprintf("conc/sealed/%03d", i)
-			m, data, seq, ok, err := rec.Get([]byte(k))
-			if err != nil || !ok || m != 100 || seq != 10 || !bytes.Equal(data, sealedBlob) {
-				t.Fatalf("synced payload lost or damaged: %s", k)
-			}
-		}
+		checkWrites(rec, "recovered")
 		// Tombstone seq=50 must survive crash recovery!
 		if err := rec.Put(tombKey, 9999, []byte("zombie-after-crash"), 48); err != nil {
 			t.Fatalf("stale Put on recovered tombstone: %v", err)

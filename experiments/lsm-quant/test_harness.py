@@ -1315,6 +1315,15 @@ class LSMQuantHarnessTests(unittest.TestCase):
              'if fi, _ := wf.Stat(); fi.Size() > validPos {return nil, errors.New("cannot recover torn WAL")}; _ = wf.Truncate(validPos)'),
         ], grade.L0_TESTS[1], "cannot recover torn WAL")
 
+    def test_lost_acknowledged_write(self):
+        # A successful PUT must survive even if the lock was busy.
+        anchor = 'e.mu.Lock()\n\tdefer e.mu.Unlock()\n\tif curSeq, ok := e.maxKnownSeqLocked(key); ok && seq <= curSeq {'
+        for bug in ('if !e.mu.TryLock() { return nil }',
+                    'if string(key) == "conc/unique/1/0007" { return nil }; e.mu.Lock()'):
+            with self.subTest(bug=bug):
+                self.run_control([(anchor, anchor.replace("e.mu.Lock()", bug))],
+                                 grade.L0_TESTS[1], "concurrent write mismatch")
+
     def test_boundaries_and_crash_contents(self):
         get = "return best.metric, bytes.Clone(best.payload), best.seq, true, nil"
         cases = [

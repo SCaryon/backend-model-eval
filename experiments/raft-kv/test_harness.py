@@ -14,6 +14,17 @@ else:
 
 
 class RaftKVHarnessTests(unittest.TestCase):
+    def test_full_reference(self):
+        with tempfile.TemporaryDirectory() as d:
+            with zipfile.ZipFile(grade.STARTER) as zf:
+                zf.extractall(d)
+            for pkg, unit in [("raft", "raft"), ("kv", "client"), ("kv", "server")]:
+                data = (HERE / "testdata/reference" / (unit + ".go.txt")).read_bytes()
+                (Path(d) / "internal" / pkg / (unit + ".go")).write_bytes(data)
+            result = grade.grade(d, race=True)
+            self.assertTrue(result["passed"], result)
+            self.assertEqual(result["level"], 4)
+
     def test_all_minority_pairs_and_directional_delivery(self):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
@@ -41,6 +52,7 @@ class RaftKVHarnessTests(unittest.TestCase):
             ("L2", "duplicate", "non-contiguous ApplyMsg"),
             ("L2", "noLeader", "expected one leader"),
             ("L4", "normal", None),
+            ("L4", "stalledPhase", "no progress in one-way cycle 0"),
             ("L4", "noCAS", "CAS on missing key"),
         ]
         for level, scenario, failure in cases:
@@ -62,6 +74,9 @@ class RaftKVHarnessTests(unittest.TestCase):
                     text=True, capture_output=True, timeout=60)
                 self.assertIn(f"=== RUN   Test{level}_", p.stdout, p.stderr)
                 self.assertNotIn("DATA RACE", p.stdout)
+                if level == "L4":
+                    for phase in ("partition", "one-way", "down", "restarted", "healed"):
+                        self.assertEqual(p.stdout.count(f"phase={phase} completed="), 2)
                 if failure:
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn(failure, p.stdout, p.stderr)

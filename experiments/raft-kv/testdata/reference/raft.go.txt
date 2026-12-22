@@ -1,0 +1,432 @@
+// Reference implementation for offline calibration. Never part of starter.zip.
+package raft
+
+import (
+	"bytes"
+	"context"
+	"encoding/gob"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"raftkv.eval/internal/cluster"
+)
+
+type ApplyMsg struct {
+	CommandValid                bool
+	Command                     []byte
+	CommandIndex, CommandTerm   int
+	SnapshotValid               bool
+	Snapshot                    []byte
+	SnapshotIndex, SnapshotTerm int
+}
+
+type entry struct {
+	Term int
+	Data []byte
+}
+
+// Tail[0] is the compacted boundary, not a command.
+type disk struct {
+	Term, Vote, Base int
+	Tail             []entry
+}
+type request struct {
+	Term, Prev, PrevTerm, Commit int
+	Entries                      []entry
+	Image                        []byte
+}
+type reply struct {
+	Term, Next int
+	OK         bool
+}
+type Node struct {
+	mu sync.Mutex
+	disk
+	id, peers           int
+	ep                  *cluster.Endpoint
+	store               *cluster.Persister
+	apply               chan<- ApplyMsg
+	commit, sent        int
+	leader              bool
+	election, heartbeat time.Time
+	next, match         []int
+	wake                []chan struct{}
+	ready               chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+}
+
+func encode(v any) []byte {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(v); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+func decode(b []byte, v any) bool { return gob.NewDecoder(bytes.NewReader(b)).Decode(v) == nil }
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) last() int { return n.Base + len(n.Tail) - 1 }
+
+func (n *Node) term(i int) int { return n.Tail[i-n.Base].Term }
+
+func (n *Node) save() { n.store.SaveRaftState(encode(n.disk)) }
+
+func (n *Node) reset() {
+	n.election = time.Now().Add(time.Duration(300+rand.IntN(260)) * time.Millisecond)
+}
+
+func (n *Node) advance(t int) {
+	if t > n.Term {
+		n.Term = t
+		n.Vote = -1
+		n.leader = false
+		n.save()
+		n.reset()
+	}
+}
+
+func (n *Node) broadcast() {
+	for _, ch := range n.wake {
+		if ch != nil {
+			signal(ch)
+		}
+	}
+}
+
+func NewNode(id, peers int, ep *cluster.Endpoint, p *cluster.Persister, ch chan<- ApplyMsg) *Node {
+	n := &Node{id: id, peers: peers, ep: ep, store: p, apply: ch, ready: make(chan struct{}, 1), wake: make([]chan struct{}, peers), next: make([]int, peers), match: make([]int, peers)}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
+	// Decode into a zero value: gob omits Vote == 0, a valid peer ID.
+	if data := p.ReadRaftState(); len(data) == 0 {
+		n.disk = disk{Vote: -1, Tail: []entry{{}}}
+	} else if !decode(data, &n.disk) || len(n.Tail) == 0 {
+		panic("bad persistent state")
+	}
+	n.commit = n.Base
+	n.reset()
+	for i := range n.wake {
+		if i != id {
+			n.wake[i] = make(chan struct{}, 1)
+		}
+	}
+	ep.Register(n.receive)
+	for i, c := range n.wake {
+		if c != nil {
+			n.wg.Add(1)
+			go n.replicate(i, c)
+		}
+	}
+	n.wg.Add(2)
+	go n.clock()
+	go n.deliver()
+	signal(n.ready)
+	return n
+}
+
+func (n *Node) Kill() {
+	n.mu.Lock()
+	n.cancel()
+	n.ep.Close()
+	n.mu.Unlock()
+	n.wg.Wait()
+}
+
+func (n *Node) Status() (int, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.Term, n.leader && n.ctx.Err() == nil
+}
+
+func (n *Node) Propose(cmd []byte) (int, int, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.leader || n.ctx.Err() != nil {
+		return 0, n.Term, false
+	}
+	n.Tail = append(n.Tail, entry{n.Term, bytes.Clone(cmd)})
+	n.save()
+	n.tryCommit()
+	n.broadcast()
+	return n.last(), n.Term, true
+}
+
+func (n *Node) Compact(i int, b []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if i <= n.Base || i > n.sent || n.ctx.Err() != nil {
+		return
+	}
+	n.install(i, n.term(i), b)
+}
+
+func (n *Node) install(i, term int, b []byte) {
+	tail := []entry{{Term: term}}
+	if i <= n.last() && n.term(i) == term {
+		tail = append(tail, n.Tail[i-n.Base+1:]...)
+	}
+	n.Base, n.Tail = i, tail
+	n.store.Save(encode(n.disk), append([]byte{}, b...))
+	n.commit = max(n.commit, i)
+	signal(n.ready)
+}
+
+func (n *Node) receive(from int, method string, raw []byte) []byte {
+	var q request
+	if !decode(raw, &q) {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.ctx.Err() != nil {
+		return nil
+	}
+	n.advance(q.Term)
+	a := reply{Term: n.Term, Next: n.last() + 1}
+	if q.Term < n.Term {
+		return encode(a)
+	}
+	if method == "vote" {
+		term := n.term(n.last())
+		if (n.Vote < 0 || n.Vote == from) && (q.PrevTerm > term || q.PrevTerm == term && q.Prev >= n.last()) {
+			n.Vote = from
+			n.save()
+			n.reset()
+			a.OK = true
+		}
+		return encode(a)
+	}
+	n.leader = false
+	n.reset()
+	if method == "snapshot" {
+		if q.Prev > n.commit {
+			n.install(q.Prev, q.PrevTerm, q.Image)
+		}
+		a.OK = true
+		return encode(a)
+	}
+	if q.Prev < n.Base {
+		a.Next = n.Base + 1
+		return encode(a)
+	}
+	if q.Prev > n.last() {
+		return encode(a)
+	}
+	if n.term(q.Prev) != q.PrevTerm {
+		a.Next = q.Prev
+		for a.Next > n.Base+1 && n.term(a.Next-1) == n.term(q.Prev) {
+			a.Next--
+		}
+		return encode(a)
+	}
+	for j, e := range q.Entries {
+		k := q.Prev + 1 + j
+		if k > n.last() || n.term(k) != e.Term {
+			n.Tail = append(n.Tail[:k-n.Base], q.Entries[j:]...)
+			n.save()
+			break
+		}
+	}
+	if u := min(q.Commit, q.Prev+len(q.Entries)); u > n.commit {
+		n.commit = u
+		signal(n.ready)
+	}
+	a.OK = true
+	return encode(a)
+}
+
+func (n *Node) call(id int, method string, q request) (reply, bool) {
+	ctx, cancel := context.WithTimeout(n.ctx, 140*time.Millisecond)
+	defer cancel()
+	b, err := n.ep.Call(ctx, id, method, encode(q))
+	var a reply
+	ok := err == nil && decode(b, &a)
+	return a, ok
+}
+
+func (n *Node) clock() {
+	defer n.wg.Done()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case now := <-ticker.C:
+			n.mu.Lock()
+			if n.ctx.Err() == nil {
+				if n.leader {
+					if !now.Before(n.heartbeat) {
+						n.broadcast()
+						n.heartbeat = now.Add(95 * time.Millisecond)
+					}
+				} else if !now.Before(n.election) {
+					n.elect()
+				}
+			}
+			n.mu.Unlock()
+		}
+	}
+}
+
+// Only the local election that still holds this term can become leader.
+func (n *Node) elect() {
+	n.Term++
+	n.Vote = n.id
+	n.save()
+	n.reset()
+	q := request{Term: n.Term, Prev: n.last(), PrevTerm: n.term(n.last())}
+	votes := 1
+	win := func() {
+		if votes <= n.peers/2 || n.leader {
+			return
+		}
+		n.leader = true
+		for i := range n.next {
+			n.next[i] = n.last() + 1
+			n.match[i] = 0
+		}
+		n.heartbeat = time.Now().Add(95 * time.Millisecond)
+		n.broadcast()
+	}
+	win()
+	for i := 0; i < n.peers; i++ {
+		if i == n.id {
+			continue
+		}
+		n.wg.Add(1)
+		go func(peer int) {
+			defer n.wg.Done()
+			a, ok := n.call(peer, "vote", q)
+			if !ok {
+				return
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.ctx.Err() != nil {
+				return
+			}
+			n.advance(a.Term)
+			if q.Term == n.Term && a.OK {
+				votes++
+				win()
+			}
+		}(i)
+	}
+}
+
+func (n *Node) tryCommit() {
+	for k := n.last(); k > n.commit && n.term(k) == n.Term; k-- {
+		count := 1
+		for i, v := range n.match {
+			if i != n.id && v >= k {
+				count++
+			}
+		}
+		if count > n.peers/2 {
+			n.commit = k
+			signal(n.ready)
+			n.broadcast()
+			return
+		}
+	}
+}
+
+// One sender per follower keeps replies ordered. No locks span a network call.
+func (n *Node) replicate(i int, wake <-chan struct{}) {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-wake:
+		}
+		n.mu.Lock()
+		if n.ctx.Err() != nil {
+			n.mu.Unlock()
+			return
+		}
+		if !n.leader {
+			n.mu.Unlock()
+			continue
+		}
+		start := n.next[i]
+		method := "append"
+		q := request{Term: n.Term, Commit: n.commit}
+		if start <= n.Base {
+			method = "snapshot"
+			q.Prev = n.Base
+			q.Image = n.store.ReadSnapshot()
+		} else {
+			q.Prev = start - 1
+			q.Entries = append([]entry(nil), n.Tail[start-n.Base:]...)
+		}
+		q.PrevTerm = n.term(q.Prev)
+		n.mu.Unlock()
+		a, ok := n.call(i, method, q)
+		if !ok {
+			continue
+		}
+		n.mu.Lock()
+		if n.ctx.Err() != nil {
+			n.mu.Unlock()
+			return
+		}
+		n.advance(a.Term)
+		if n.leader && n.Term == q.Term {
+			if a.OK {
+				n.match[i] = q.Prev + len(q.Entries)
+				n.next[i] = n.match[i] + 1
+				n.tryCommit()
+			} else {
+				n.next[i] = max(1, min(a.Next, n.last()+1))
+			}
+			if n.next[i] <= n.last() {
+				signal(n.wake[i])
+			}
+		}
+		n.mu.Unlock()
+	}
+}
+
+func (n *Node) deliver() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-n.ready:
+		}
+		for {
+			n.mu.Lock()
+			if n.ctx.Err() != nil || n.sent >= n.commit {
+				n.mu.Unlock()
+				break
+			}
+			var msg ApplyMsg
+			if n.sent < n.Base {
+				n.sent = n.Base
+				msg = ApplyMsg{SnapshotValid: true, Snapshot: n.store.ReadSnapshot(), SnapshotIndex: n.Base, SnapshotTerm: n.term(n.Base)}
+			} else {
+				n.sent++
+				e := n.Tail[n.sent-n.Base]
+				msg = ApplyMsg{CommandValid: true, Command: bytes.Clone(e.Data), CommandIndex: n.sent, CommandTerm: e.Term}
+			}
+			n.mu.Unlock()
+			select {
+			case <-n.ctx.Done():
+				return
+			case n.apply <- msg:
+			}
+		}
+	}
+}
