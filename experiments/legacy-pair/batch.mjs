@@ -63,8 +63,10 @@ async function run(j){
  active.set(j.id,m)
  const save=()=>write(join(out,'attempt.json'),m,true)
  save()
- const {child,cwd,homeDir,receipt}=startSandboxAnswer({scope:'assessment-sandbox',provider:'agy',executable:exe,...j})
+ const {child,cwd,homeDir,receipt,session,dispose}=startSandboxAnswer({scope:'assessment-sandbox',provider:'agy',executable:exe,...j})
+ try{
  write(join(out,'request.json'),receipt)
+ // The exporter redacts document links using this path after cleanup.
  fs.writeFileSync(join(out,'location'),homeDir,{mode:0o600,flag:'wx'})
  m.workspaceHash=sha(cwd)
  const start=Date.now()
@@ -79,6 +81,7 @@ async function run(j){
  try{
   for await(const line of createInterface({input:child.stdout})){
    let e;try{e=JSON.parse(line)}catch{m.badLines=(m.badLines||0)+1;continue}
+   session.observe(e)
    const v=event(e,m,Date.now()-start)
    if(v.type==='init')m.mode=v.mode
    const oldAlerts=m.policyAlerts.length
@@ -115,12 +118,15 @@ async function run(j){
  m.ms=Date.now()-start;m.ended=stamp()
  if((m.code||!m.completed)&&tail)m.failures.push(category(tail))
  if(m.failures.includes('quota'))quotaHits++
+ m.policyAlerts.push(...session.finish())
+ m.isolation=session.receipt
  m.receipt=seal(cwd,out,j.key)
  m.stage='sealed'
- m.usable=!!(m.code===0&&m.completed&&!m.failed&&!m.timeout&&m.identity==='matched'&&!m.reroutes.length&&m.sessionHash)
+ m.usable=!!(!m.policyAlerts.length&&m.code===0&&m.completed&&!m.failed&&!m.timeout&&m.identity==='matched'&&!m.reroutes.length&&m.sessionHash)
  save()
  console.log(m.ended,j.id,m.stage,m.usable,m.ms,m.failures,m.policyAlerts)
  settled.push(m)
+ }finally{dispose()}
 }
 const answers=await Promise.allSettled(jobs.map(run))
 for(const r of answers)if(r.status==='rejected')console.log('dispatch failure',r.reason.message)

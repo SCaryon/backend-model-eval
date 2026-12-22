@@ -1,5 +1,7 @@
 # 外卖交易与履约 v2 · 离线校准
 
+[Neon 复测隔离核查](../../output/Neon-复测隔离核查.md) · [评测专用环境与登录复用](../repo-triage/SANDBOX.md)
+
 [外卖交易与履约实验 · Gemini Medium 与 High 对照](high/REPORT.md) · [Medium 试测](medium/REPORT.md) · [离线校准](REPORT.md)
 
 [Neon Medium 三次独立开发](../../output/Neon-Medium-三次独立开发.md) · [Neon High 三次独立开发](../../output/Neon-High-三次独立开发.md) · [重复下单排查](../../output/Neon-重复下单排查.md)

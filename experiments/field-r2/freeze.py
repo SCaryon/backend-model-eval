@@ -70,7 +70,7 @@ def approve():
     assert not (OUT/'plan.json').exists()
     subprocess.run(['node','--test','experiments/repo-triage/sandbox.test.mjs'],check=True)
     files=[HERE/n for n in ['batch.mjs','grade.py','diagnose.py','accept.py','pack.py','checkin.py']]
-    files += [ROOT/file for file in ['experiments/repo-triage/sandbox.mjs','v191/runner/lib.mjs','v191/runner/metadata.mjs','v191/runner/plan.mjs','v191/medium/plan.mjs']]
+    files += [ROOT/file for file in ['experiments/repo-triage/sandbox.mjs','v191/runner/lib.mjs','v191/runner/metadata.mjs','v191/runner/plan.mjs','v191/runner/isolation.mjs','v191/medium/flags.json','v191/medium/plan.mjs']]
     files += [OUT/n for n in ['catalog.json','inventory.json','probe.go.txt','im-check.go.txt','repair.diff','witness.go.txt','diagnose.py','reviews/records.json']]
     files += sorted((OUT/'controls').glob('*.json'))
     hashes={f.relative_to(ROOT).as_posix():sha(f.read_bytes()) for f in files}

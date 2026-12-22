@@ -12,6 +12,11 @@ fake=temp/'local.cjs'
 put(fake,r'''#!/usr/bin/env node
 const a=process.argv.slice(2),fs=require('node:fs'),assert=require('node:assert/strict')
 if(a[0]==='--version'){console.log('mock-local');process.exit()}
+if(a.includes('login'))process.exit(a.includes('--status')?0:1)
+if(a.includes('conversations')){console.log('No saved conversations found.');process.exit()}
+assert(a.includes('--new-project'))
+assert(a[a.indexOf('--gemini_dir')+1].startsWith(require('node:path').dirname(process.cwd())+'/'))
+fs.writeFileSync(a[a.indexOf('--log-file')+1],'enabling terminal sandbox\nConversation using project ID: '+require('node:crypto').randomUUID())
 assert(a.includes('--sandbox')&&a.includes('--no-server')&&a.includes('--disable-slash-commands'))
 assert(a.at(-1).includes('禁止使用记忆')&&a.at(-1).endsWith(fs.readFileSync('TASK.md','utf-8').trim()))
 const report=x=>console.log(JSON.stringify(x))
@@ -37,9 +42,7 @@ for job in plan['jobs']:
     assert m['plan']==fingerprint(plan) and m['sessionHash'] not in seen
     seen.add(m['sessionHash'])
     assert receipt['files']=={n:sha(v) for n,v in readzip(dest/'starters'/(job['key']+'.zip')).items()}
-    cwd=Path((d/'location').read_text())
-    assert cwd.name.startswith('assessment-') and cwd.parent.resolve()==Path(tempfile.gettempdir()).resolve()
-    shutil.rmtree(cwd)
+    assert m['isolation']['alerts']==[] and m['isolation']['projectHash'] and not Path((d/'location').read_text()).exists()
 record=dict(verified=len(seen),simulated=True,modelCalls=0,independentJobs=len(seen),identicalArchives=len(plan['jobs']),runner=sha((HERE/'batch.mjs').read_bytes()))
 print(record)
 save(OUT/'controls/mock.json',record)

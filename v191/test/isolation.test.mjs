@@ -1,0 +1,158 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {spawnSync} from 'node:child_process'
+import {once} from 'node:events'
+import {openSession,agyFlags} from '../runner/isolation.mjs'
+import {startSandboxAnswer} from '../../experiments/takeout-v2/sandbox.mjs'
+const scope='assessment-sandbox'
+const open=provider=>openSession({scope,provider})
+const dir=()=>fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'check-isolation-'))
+
+test('fresh profiles have no inherited app, cache, temp or workspace files',()=>{
+ const sessions=[open('codex'),open('codex'),open('agy'),openSession({scope:'assessment-review',provider:'agy'})]
+ try{
+  for(const field of ['HOME','CODEX_HOME','XDG_CACHE_HOME','XDG_CONFIG_HOME','GOCACHE','TMPDIR']){
+   assert.equal(new Set(sessions.map(s=>s.env[field])).size,sessions.length)
+   for(const s of sessions)assert(s.env[field].startsWith(s.root+'/'))
+  }
+  for(const s of sessions){
+   assert.equal(fs.statSync(s.root).mode&0o077,0)
+   assert(!fs.existsSync(join(s.profile,'.gemini')))
+   assert(!fs.existsSync(join(s.env.CODEX_HOME,'sessions')))
+   assert(!fs.existsSync(s.cwd))
+   assert(!s.env.OPENAI_API_KEY && !s.env.GEMINI_API_KEY && !s.env.CODEX_THREAD_ID)
+  }
+  for(const s of sessions.slice(2)){
+   const args=agyFlags({model:'test',effort:'medium'},'task',{log:s.log,review:s.receipt.scope==='assessment-review'})
+   assert.equal(args[args.indexOf('--gemini_dir')+1],join(s.profile,'.gemini'))
+   assert(args.includes('--new-project')&&args.includes('--no-server'))
+   assert.equal(args.includes('--resume'),false)
+   const acl=JSON.parse(args[args.indexOf('--settings')+1]).permissions.deny
+   assert.equal(acl.includes('write_file(*)'),s.receipt.scope==='assessment-review')
+   assert(!acl.some(x=>/knowledge|search_web|unsandboxed/.test(x)))
+  }
+ }finally{for(const s of sessions){s.dispose();s.dispose();assert(!fs.existsSync(s.root))}}
+})
+
+test('new agy projects are required, ignored rules invalidate the job',()=>{
+ for(const [text,err] of [
+  ['enabling terminal sandbox\nConversation using project ID: default-cli-project','new-project-unconfirmed'],
+  ['enabling terminal sandbox\nConversation using project ID: new\nignoring invalid deny entry "x"','invalid-client-policy'],
+  ['Conversation using project ID: new','sandbox-unconfirmed'],
+  [null,'missing-client-log']
+ ]){
+  const s=open('agy')
+  try{
+   if(text)fs.writeFileSync(s.log,text)
+   assert(s.finish().includes(err))
+  }finally{s.dispose()}
+ }
+})
+
+test('disallowed actions from either transport cannot be graded',()=>{
+ const s=open('agy'), c=open('codex')
+ try{
+  s.observe({step_update:{tool_name:'read_file',state:'DONE',tool_info:{parameters:{Path:'../other'}}}})
+  s.observe({step_update:{tool_name:'search_web'}})
+  c.observe({item:{type:'web_search'}})
+  assert(s.alerts.has('outside-project')&&s.alerts.has('disallowed-tool'))
+  assert(c.finish().includes('disallowed-tool'))
+ }finally{s.dispose();c.dispose()}
+})
+
+test('a launch failure deletes the partially unpacked sandbox',()=>{
+ let where
+ assert.throws(()=>startSandboxAnswer({scope,provider:'agy',key:'takeout',executable:'/mock',model:'demo',effort:'high'},
+  (_,args,opts)=>{where=opts.cwd;throw Error('simulated launch failure')}),/simulated launch failure/)
+ assert(where&&!fs.existsSync(where))
+})
+
+test('Codex CLI sees a private login copy, no desktop history, with independent cleanup',async t=>{
+ const root=dir()
+ const fake=join(root,'cli'),fixture=join(root,'fixture')
+ fs.mkdirSync(fixture)
+ fs.writeFileSync(join(fixture,'auth.json'),'marker',{mode:0o600})
+ fs.writeFileSync(join(fixture,'config.toml'),'canary')
+ fs.writeFileSync(join(fixture,'history.jsonl'),'canary')
+ fs.writeFileSync(fake,`#!/bin/sh
+set -eu
+cd "$CODEX_HOME"
+test "$(cat auth.json)" = marker
+test ! -f history.jsonl && test ! -f config.toml || exit 4
+if test "$2" = login; then exit 0; fi
+cat >/dev/null
+echo isolated > history.jsonl
+echo changed > auth.json
+`,{mode:0o700})
+ const prior=process.env.BENCH_CODEX_AUTH_FILE
+ process.env.BENCH_CODEX_AUTH_FILE=join(fixture,'auth.json')
+ t.after(()=>{
+  if(prior===undefined)delete process.env.BENCH_CODEX_AUTH_FILE
+  else process.env.BENCH_CODEX_AUTH_FILE=prior
+  fs.rmSync(root,{recursive:true,force:true})
+ })
+ const run=async()=>{
+  const r=startSandboxAnswer({scope,provider:'codex',model:'mock',executable:fake,key:'takeout',effort:'medium'})
+  try{
+   const [code]=await once(r.child,'close')
+   assert.equal(code,0)
+   assert.equal(r.receipt.auth,'private-auth-copy')
+   assert.deepEqual(r.session.finish(),[])
+   return r.homeDir
+  }finally{r.dispose()}
+ }
+ const results=await Promise.all([run(),run()])
+ assert.notEqual(results[0],results[1])
+ assert(results.every(p=>!fs.existsSync(p)))
+ assert.equal(fs.readFileSync(join(fixture,'auth.json'),'utf8'),'marker')
+ assert.equal(fs.readFileSync(join(fixture,'history.jsonl'),'utf8'),'canary')
+ fs.chmodSync(join(fixture,'auth.json'),0o644)
+ await assert.rejects(run(),/private auth file/)
+})
+
+test('no fallback after failed login, no work directories left on process exit',()=>{
+ const s=open('agy')
+ try{assert.throws(()=>s.authenticate('/usr/bin/false'),/login unavailable/)}finally{s.dispose()}
+ const script="import {openSession} from './v191/runner/isolation.mjs';const s=openSession({scope:'assessment-sandbox',provider:'codex'});console.log(s.root)"
+ const result=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8'})
+ assert.equal(result.status,0)
+ assert(result.stdout.trim()&&!fs.existsSync(result.stdout.trim()))
+})
+
+for(const key of ['coupon-chaos','csms-parking']){
+ test(key+' uses one isolated project per client with identical task text',async()=>{
+  const {startSandboxAnswer:launch}=await import('../../experiments/'+key+'/sandbox.mjs')
+  const roots=new Set(),prompts=new Set()
+  for(const provider of ['agy','codex']){
+   let prompt,opts,argv
+   const result=launch({scope,key,provider,model:'mock',effort:'medium',executable:'/mock'},(_,args,options)=>{
+    opts=options
+    argv=args
+    if(provider==='agy')prompt=args.at(-1)
+    return {stdin:{on(){},end(value){prompt=value}}}
+   })
+   try{
+    roots.add(result.homeDir)
+    prompts.add(prompt)
+    assert.equal(result.cwd,opts.cwd)
+    assert(prompt.includes(fs.readFileSync(join(result.cwd,'TASK.md'),'utf8').trim()))
+    assert(prompt.includes('BOUNDS.md')&&prompt.includes('禁止使用记忆'))
+    assert(!fs.existsSync(join(result.cwd,'driver.py')))
+    assert(!fs.existsSync(join(result.cwd,'oracle_test.go.txt')))
+    if(provider==='agy'){
+     assert(argv.includes('--new-project'))
+     assert(argv[argv.indexOf('--gemini_dir')+1].startsWith(result.homeDir+'/'))
+    }else{
+     assert(argv.includes('--ephemeral'))
+     assert(opts.env.CODEX_HOME.startsWith(result.homeDir+'/'))
+    }
+   }finally{result.dispose()}
+   assert(!fs.existsSync(result.homeDir))
+  }
+  assert.equal(roots.size,2)
+  assert.equal(prompts.size,1)
+ })
+}

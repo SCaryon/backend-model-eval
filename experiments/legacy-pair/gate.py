@@ -35,7 +35,7 @@ def approve(n):
  assert r['inputs']=={k:sha(b.encode() if isinstance(b,str) else b) for k,b in material().items()}
  assert load(C/'mock.json')['verified']==8
  files=[HERE/n for n in ('base.py','isolated.py','judge.py','batch.mjs','sandbox.mjs','checkin.py','gate.py','witness.py')]
- files+=[ROOT/n for n in ('experiments/repo-triage/sandbox.mjs','v191/runner/plan.mjs','v191/runner/lib.mjs','v191/runner/metadata.mjs','v191/medium/plan.mjs')]
+ files+=[ROOT/n for n in ('experiments/repo-triage/sandbox.mjs','v191/runner/plan.mjs','v191/runner/isolation.mjs','v191/medium/flags.json','v191/runner/lib.mjs','v191/runner/metadata.mjs','v191/medium/plan.mjs')]
  files += [OUT/'catalog.json',review,review.with_suffix('.md'),C/'mock.json',C/'prior.json',C/'calibration.json']+sorted(CHECK.glob('*.txt'))
  files+=sorted(C.glob('docker-*.json'))+sorted(C.glob('B-111-*.diff'))
  hashes={str(p.relative_to(ROOT)):sha(p.read_bytes()) for p in files}

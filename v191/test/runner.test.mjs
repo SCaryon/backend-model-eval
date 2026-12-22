@@ -134,6 +134,12 @@ test('goBin resolves GO_BIN first and falls back to PATH or HOME/sdk toolchains'
  fs.mkdirSync(dirname(sdkBin),{recursive:true})
  fs.writeFileSync(sdkBin,'#!/bin/sh\n',{mode:0o755})
  assert.equal(goBin({GO_BIN:'/custom/go',PATH:'',HOME:root}),'/custom/go')
+ // Installed system Go binaries would otherwise mask the synthetic SDK.
+ const access=fs.accessSync
+ t.mock.method(fs,'accessSync',(file,mode)=>{
+  if(!file.startsWith(root+'/'))throw new Error('absent in fixture')
+  return access(file,mode)
+ })
  assert.equal(goBin({PATH:'',HOME:root}),sdkBin)
  const pathDir=join(root,'bin'),pathBin=join(pathDir,'go')
  fs.mkdirSync(pathDir,{recursive:true})

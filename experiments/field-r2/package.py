@@ -18,7 +18,7 @@ def bundle():
         if p.suffix in ('.py','.mjs','.go','.txt','.html') and p.name!='view.cjs':add(p)
     for p in ('sandbox.mjs','sandbox.test.mjs','SANDBOX.md'):
         add(HERE.parent/'repo-triage'/p)
-    for group,names in [('runner',['lib.mjs','plan.mjs','judge.mjs','metadata.mjs','contract.mjs','box.mjs','collect.mjs']),('medium',['plan.mjs','flags.json'])]:
+    for group,names in [('runner',['isolation.mjs','lib.mjs','plan.mjs','judge.mjs','metadata.mjs','contract.mjs','box.mjs','collect.mjs']),('medium',['plan.mjs','flags.json'])]:
         for name in names:add(ROOT/'v191'/group/name)
     for p in ('ref.diff','snapshot.diff'):add(MV/p)
     for name in ['prepare.py','review.cjs']:add(B/name,'experiments/field-r2/review/'+name)

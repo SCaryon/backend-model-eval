@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import {tmpdir} from 'node:os'
+import {openSession,agyFlags,declaration} from '../../v191/runner/isolation.mjs'
 import {resolve,join,dirname} from 'node:path'
 import assert from 'node:assert/strict'
 import {execFileSync,spawn} from 'node:child_process'
@@ -13,15 +13,16 @@ assert(folder&&['freeze','start'].includes(mode))
 const dir=resolve(folder),src=join(dir,'starter')
 const exe=read('.local/repair-140-tools.json').agy
 const planFile=join(dir,'plan.json')
-const prompt=fs.readFileSync(join(src,'TASK.md'),'utf8').trim()
+const task=fs.readFileSync(join(src,'TASK.md'),'utf8').trim()
+const prompt=declaration+'\n\n'+task
 const verifier='experiments/backend-scope/judge.py'
 const version=execFileSync(exe,['--version'],{encoding:'utf8'}).trim()
-const policy={attempts:1,concurrency:4,minutes:45,effort:'medium',tests:'go test ./... in each independent module, preserve original tests and integration contracts',business:'3 independent endpoints + all 8 mixed deployments. Three parameter sets per check, upgrade old nodes to the submitted version. Require all 33 runs. No repair feedback.',regression:'Record submitted regression tests separately. No minimum number of files or latency threshold.',oracleHash:hash(verifier),runnerHash:hash('experiments/split-medium/trial.mjs'),source:hashes(src),version,cli:hash(exe),prompt,settings}
+const policy={attempts:1,concurrency:4,minutes:45,effort:'medium',tests:'go test ./... in each independent module, preserve original tests and integration contracts',business:'3 independent endpoints + all 8 mixed deployments. Three parameter sets per check, upgrade old nodes to the submitted version. Require all 33 runs. No repair feedback.',regression:'Record submitted regression tests separately. No minimum number of files or latency threshold.',oracleHash:hash(verifier),isolationHash:hash('v191/runner/isolation.mjs'),runnerHash:hash('experiments/split-medium/trial.mjs'),source:hashes(src),version,cli:hash(exe),prompt,settings}
 if(mode==='freeze'){
  const models=profiles(fs.readFileSync(selector,'utf8')).filter(x=>x.effort==='medium')
  assert.equal(models.length,4)
  const expected=read('output/跨项目选题/starters.json').split
- assert.equal(expected.prompt,prompt)
+ assert.equal(expected.prompt,task)
  assert.equal(expected.sha256,hash('output/跨项目选题/starters/split.zip'))
  assert.deepEqual(read('output/跨项目选题/builds.json').split.old,policy.source)
  const plan={models,policy,archive:expected.sha256,at:stamp()}
@@ -34,27 +35,21 @@ assert.deepEqual(plan.policy,policy)
 assert.equal(new Set(plan.models.map(x=>x.family)).size,4)
 assert(plan.models.every(j=>j.effort==='medium'&&/^gemini-(4-)?(neon|carbon|hydrogen|helium)-medium$/.test(j.model)))
 fs.writeFileSync(join(dir,'started.lock'),stamp(),{flag:'wx'})
-const jobs=plan.models.map(j=>{
- const cwd=fs.mkdtempSync(join('/private/tmp','one-order-'))
- const project=join(cwd,'project'),cache=join(cwd,'go-cache')
- fs.mkdirSync(cache)
+async function attempt(j){
+ const session=openSession({scope:'assessment-sandbox',provider:'agy',cgo:'0'})
+ try{
+ const {cwd:project,env,log:clientLog}=session
+ session.authenticate(exe)
  fs.cpSync(src,project,{recursive:true})
  assert.deepEqual(hashes(project),policy.source)
  const out=join(dir,j.family)
  fs.mkdirSync(out)
- fs.writeFileSync(join(out,'location'),cwd,{mode:0o600,flag:'wx'})
- return {j,project,cache,out}
-})
-async function attempt({j,project,cache,out}){
- const env={GOCACHE:cache,GOMAXPROCS:'3',GOENV:'off',GOTOOLCHAIN:'local',GOWORK:'off',CGO_ENABLED:'0',GOPROXY:'off',GOSUMDB:'off'}
- for(const k of ['HOME','USER','LANG','LOGNAME','LC_ALL','TMPDIR','PATH','SHELL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','ALL_PROXY'])if(process.env[k])env[k]=process.env[k]
- const acl=JSON.stringify(settings).replaceAll('{home}',env.HOME)
- const flags=['--mode','auto','--sandbox','--no-server','--settings',acl,'--output-format','stream-json','--print-timeout',policy.minutes+'m','--model',j.model,'--effort',j.effort,'-p',prompt]
+ const flags=agyFlags(j,prompt,{log:clientLog})
  const m={...initial(j.model),family:j.family,effort:j.effort,plan:digest(plan),workspaceHash:sha(project),started:stamp(),stage:'developing'}
  const save=()=>write(join(out,'attempt.json'),m,true)
  save()
  const start=Date.now()
- const proc=spawn(exe,flags,{cwd:project,env,stdio:['ignore','pipe','pipe'],detached:true})
+ const proc=session.attach(spawn(exe,flags,{cwd:project,env,stdio:['ignore','pipe','pipe'],detached:true}))
  let tail=''
  const done=new Promise(ok=>{
   proc.once('error',e=>{m.failures.push(category(e.message));ok(-1)})
@@ -67,6 +62,7 @@ async function attempt({j,project,cache,out}){
  try{
   for await(const line of createInterface({input:proc.stdout})){
    let e;try{e=JSON.parse(line)}catch{m.badLines=(m.badLines||0)+1;continue}
+   session.observe(e)
    const summary=event(e,m,Date.now()-start)
    if(e.event==='result'&&typeof e.result?.response==='string'){
     const answer=e.result.response.replaceAll(project,'<project>').replaceAll(env.HOME,'<home>')
@@ -96,12 +92,15 @@ async function attempt({j,project,cache,out}){
  receipt.changed=[...new Set([...Object.keys(policy.source),...Object.keys(receipt.files)])].filter(n=>receipt.files[n]!==policy.source[n])
  write(join(out,'receipt.json'),receipt)
  m.receipt=digest(receipt)
+ m.policyAlerts=session.finish()
+ m.isolation=session.receipt
  m.stage='sealed'
- m.usable=!!(m.code===0&&m.completed&&!m.failed&&!m.timeout&&m.identity==='matched'&&!m.reroutes.length&&m.sessionHash)
+ m.usable=!!(!m.policyAlerts.length&&m.code===0&&m.completed&&!m.failed&&!m.timeout&&m.identity==='matched'&&!m.reroutes.length&&m.sessionHash)
  save()
  console.log(j.family,m.stage,m.usable,m.ms,m.observed,receipt.changed.length,m.failures)
  return m
+ }finally{session.dispose()}
 }
-const result=await Promise.allSettled(jobs.map(attempt))
+const result=await Promise.allSettled(plan.models.map(attempt))
 for(const row of result)if(row.status==='rejected')console.error(row.reason)
 if(result.some(row=>row.status==='rejected'))process.exitCode=1

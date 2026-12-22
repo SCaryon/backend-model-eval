@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import {tmpdir} from 'node:os'
+import {openSession} from '../runner/isolation.mjs'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {spawn} from 'node:child_process'
@@ -17,22 +17,19 @@ export async function develop(path,ctx,job){
  assert.equal(hash(local.exe),plan.exeHash)
  const dir=join(path,'submissions',job.id)
  fs.mkdirSync(dir)
- const home=fs.mkdtempSync(join(tmpdir(),'field191-'))
- const wd=join(home,'project'),cache=join(home,'build-cache')
- fs.mkdirSync(cache)
+ const session=openSession({scope:'assessment-sandbox',provider:'agy',cgo:'0'})
+ try{
+ const {cwd:wd,env}=session
+ session.authenticate(local.exe)
  fs.cpSync(spec.dir,wd,{recursive:true})
  assert.deepEqual(hashes(wd),spec.starter)
  const m={...initial(job.model),job,plan:digest(plan),workspaceHash:sha(fs.realpathSync(wd)),anonymous:randomUUID(),startedAt:stamp()}
  const log=join(dir,'events.jsonl')
  fs.writeFileSync(log,'',{flag:'wx',mode:0o600})
  const save=()=>write(join(dir,'attempt.json'),m,true)
- const env={CGO_ENABLED:'0',GOENV:'off',GOMAXPROCS:'3',GOPROXY:'off',GOSUMDB:'off',GOWORK:'off',GOTOOLCHAIN:'local',GOCACHE:cache}
- for(const name of ['HOME','USER','LANG','LOGNAME','LC_ALL','TMPDIR','PATH','SHELL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','ALL_PROXY']){
-  if(process.env[name])env[name]=process.env[name]
- }
  save()
  const start=Date.now()
- const proc=spawn(local.exe,flags(job,env.HOME),{cwd:wd,env,stdio:['ignore','pipe','pipe'],detached:true})
+ const proc=session.attach(spawn(local.exe,flags(job,session.log),{cwd:wd,env,stdio:['ignore','pipe','pipe'],detached:true}))
  let stderr=''
  const finished=new Promise(done=>{
   proc.once('error',e=>{m.failures.push(category(e.message));done(-1)})
@@ -47,6 +44,7 @@ export async function develop(path,ctx,job){
   for await(const line of createInterface({input:proc.stdout})){
    let e
    try{e=JSON.parse(line)}catch{m.nonJSON=(m.nonJSON||0)+1;continue}
+   session.observe(e)
    const summary=event(e,m,Date.now()-start)
    fs.appendFileSync(log,JSON.stringify(summary)+'\n')
    if(m.events%24===0||summary.error)save()
@@ -65,10 +63,12 @@ export async function develop(path,ctx,job){
   m.failures.push('client')
  }
  if(m.completed&&!m.sessionHash){m.failed=true;m.failures.push('client')}
+ if(session.finish().length){m.failed=true;m.failures.push('client')}
+ m.isolation=session.receipt
  m.status=attempt(m)
  m.sealedAt=stamp()
  save()
  // The receipt and source bytes have already been sealed. Keep no CLI transcripts.
- fs.rmSync(home,{recursive:true,force:true})
  return m
+ }finally{session.dispose()}
 }

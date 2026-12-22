@@ -16,8 +16,12 @@ for model in plan['models']:
     out.mkdir(exist_ok=True)
     a=read(d/'attempt.json')
     if a['stage']!='sealed':continue
+    if not a.get('usable') or a.get('policyAlerts'):
+        print(name,'excluded from export, review attempt.json')
+        continue
     receipt=read(d/'receipt.json')
     info={k:a.get(k) for k in ['model','identity','observed','ms','stage','usable','started','ended','denied','failures','policyAlerts','reroutes','timeout','receipt','usage']}
+    if 'isolation' in a:info['isolation']=a['isolation']
     info['files']={}
     with zipfile.ZipFile(out/'submission.zip','w',zipfile.ZIP_DEFLATED) as z:
         for n,h in receipt['files'].items():

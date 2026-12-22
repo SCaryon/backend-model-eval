@@ -1,3 +1,4 @@
+import {codexPermissions} from '../runner/isolation.mjs'
 import {join} from 'node:path'
 import {execFileSync}from 'node:child_process'
 import assert from 'node:assert/strict'
@@ -7,8 +8,8 @@ export {taskInput}
 const argv=read(join(source,'medium/flags.json'))
 const lineup=['gpt-6.2-sol','gpt-6.1-terra','gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna']
 const models=lineup.map(model=>({model,effort:'medium',family:model.slice(4)}))
-export function flags(job){
- return [...argv.map(t=>t.replace('{model}',job.model).replace('{effort}',job.effort)),'-']
+export function flags(job,env){
+ return [...argv.map(t=>t.replace('{model}',job.model).replace('{effort}',job.effort)),...codexPermissions(env),'-']
 }
 const fingerprint=()=>digest([immutable(),hashes(join(source,'medium'))])
 export function init(dir,original){

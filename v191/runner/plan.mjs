@@ -1,3 +1,4 @@
+import {agyFlags,agySettings,declaration} from './isolation.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import {basename,dirname,join,resolve}from 'node:path'
@@ -31,10 +32,10 @@ export function assignments(tasks,models){
  assert.equal(new Set(jobs.map(j=>j.id)).size,tasks.length*models.length)
  return jobs
 }
-export const prompt='请独立处理当前 Go 项目中的工单。阅读 TASK.md 和 BOUNDS.md，检查项目及产品约定，直接实现需求并为每个目标包补行为回归测试。执行本地验证，简短说明方案和验证结果。只在项目内操作，不联网，不访问父目录或其他项目，不调用其他模型，不提交 Git。以本工作目录中的文件交付。'
-export const settings={permissions:{deny:['unsandboxed(*)','mcp(*)','read_url(*)','execute_url(*)','search_web(*)','invoke_subagent(*)','define_subagent(*)','browser_subagent(*)',...['Documents','Desktop','.codex','.gemini','.ssh'].map(k=>'read_file({home}/'+k+')')]}}
-export function flags(job,home){
- return ['--mode','auto','--sandbox','--no-server','--settings',JSON.stringify(settings).replaceAll('{home}',home),'--output-format','stream-json','--print-timeout',policy.minutes+'m','--model',job.model,'--effort',job.effort,'-p',prompt]
+export const prompt=declaration+'\n\n'+'请独立处理当前 Go 项目中的工单。阅读 TASK.md 和 BOUNDS.md，检查项目及产品约定，直接实现需求并为每个目标包补行为回归测试。执行本地验证，简短说明方案和验证结果。只在项目内操作，不联网，不访问父目录或其他项目，不调用其他模型，不提交 Git。以本工作目录中的文件交付。'
+export const settings=agySettings
+export function flags(job,log){
+ return agyFlags(job,prompt,{log,minutes:policy.minutes})
 }
 export const immutable=()=>digest(hashes(join(source,'runner')))
 export function init(path){

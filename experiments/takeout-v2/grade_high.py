@@ -13,6 +13,10 @@ def run(d,label,args):
     print(time.strftime('%T'),d.name,label,code,flush=True)
     return code
 def grade(d):
+    attempt=json.loads((d/'attempt.json').read_text())
+    if not attempt.get('usable') or attempt.get('policyAlerts'):
+        print(d.name, 'excluded from grading, review attempt.json', flush=True)
+        return
     sub=d/'submission'
     if not (sub/'cmd/server').is_dir():
         print(d.name,'no entry',flush=True)

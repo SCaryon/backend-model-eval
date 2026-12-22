@@ -16,6 +16,7 @@ def make():
  dest=here.parents[1]/'output/外卖交易与履约-v2-校准包.zip'
  dest.parent.mkdir(exist_ok=True)
  with zipfile.ZipFile(dest,'w') as z:
+  z.write(here.parent/'frozen-launchers.zip','experiments/frozen-launchers.zip')
   for n,b in sorted(data.items()):
    z.writestr(zipfile.ZipInfo('experiments/takeout-v2/'+n,(2026,1,1,0,0,0)),b,compress_type=zipfile.ZIP_DEFLATED)
  with tempfile.TemporaryDirectory() as tmp,zipfile.ZipFile(dest) as z:

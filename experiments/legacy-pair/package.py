@@ -11,12 +11,13 @@ def bundle():
    if not f.is_relative_to(HERE) and f.suffix!='.zip':
     assert not any(n in content for n in (str(Path.home()).encode(),b'/private/var/folders/',str(LAB).encode())),name
    entries[name]=content
+ include(ROOT/'experiments/frozen-launchers.zip')
  for f in OUT.rglob('*'):include(f)
  for f in HERE.rglob('*'):
   if f.name not in ['view.cjs']:include(f)
  for n in ('sandbox.mjs','sandbox.test.mjs','SANDBOX.md'):
   include(HERE.parent/'repo-triage'/n)
- for folder,names in [('runner',['lib.mjs','plan.mjs','judge.mjs','metadata.mjs','contract.mjs','box.mjs','collect.mjs']),('medium',['plan.mjs','flags.json'])]:
+ for folder,names in [('runner',['isolation.mjs','lib.mjs','plan.mjs','judge.mjs','metadata.mjs','contract.mjs','box.mjs','collect.mjs']),('medium',['plan.mjs','flags.json'])]:
   for n in names:include(ROOT/'v191'/folder/n)
  for n in ('provenance.json','size.go.txt'):include(ROOT/'output/仓库定位排查'/n)
  entries['README.md']=('''# 对账遗留代码对照 · 离线复核

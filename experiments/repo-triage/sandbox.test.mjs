@@ -22,6 +22,7 @@ test('real invocation path uses the exact same instruction in both transports; n
      assert(!seen.has(result.cwd));seen.add(result.cwd)
      assert.equal(result.cwd,got.opts.cwd)
      assert.notEqual(got.opts.env,process.env)
+     for(const key of ['HOME','TMPDIR','CODEX_HOME','GOCACHE','XDG_CONFIG_HOME'])assert(got.opts.env[key].startsWith(result.homeDir+'/'))
      const task=fs.readFileSync(join(result.cwd,'TASK.md'),'utf8').trim()
      const {args}=got
      const actual=provider==='agy'?args.at(-1):input
@@ -31,16 +32,17 @@ test('real invocation path uses the exact same instruction in both transports; n
      if(provider==='agy'){
        assert.equal(args.at(-2),'-p')
        assert.equal(input,undefined)
-       assert(args.includes('--sandbox')&&args.includes('--no-server'))
+       assert(args.includes('--sandbox')&&args.includes('--no-server')&&args.includes('--new-project'))
        const deny=JSON.parse(args[args.indexOf('--settings')+1]).permissions.deny
-       for(const control of ['search_web','mcp','read_url','invoke_subagent'])assert(deny.includes(control+'(*)'))
+       assert.deepEqual(deny.slice(0,3),['mcp(*)','read_url(*)','execute_url(*)'])
+       assert(args[args.indexOf('--gemini_dir')+1].startsWith(result.homeDir+'/'))
        first=actual
      }else{
        assert.equal(actual,first)
        assert(args.includes('--ephemeral')&&args.includes('web_search="disabled"'))
        assert.equal(args[args.indexOf('memories')-1],'--disable')
      }
-    }finally{fs.rmSync(result.homeDir,{recursive:true,force:true})}
+    }finally{result.dispose();assert(!fs.existsSync(result.homeDir))}
    }
  }
  assert.equal(seen.size,12)

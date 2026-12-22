@@ -3,23 +3,15 @@
 import fs from 'node:fs'
 import {execFileSync,spawn} from 'node:child_process'
 import {join,resolve} from 'node:path'
-import {tmpdir} from 'node:os'
 import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
-import {hash,sha} from '../../v191/runner/lib.mjs'
+import {hash,sha,walk} from '../../v191/runner/lib.mjs'
 import {flags as codexFlags} from '../../v191/medium/plan.mjs'
-import {settings as agyDefaults} from '../../v191/runner/plan.mjs'
-
-export const declaration='本次为独立评测。禁止使用记忆、历史会话、以往答案及任何外部搜索。不得联网查资料、访问其他项目或调用其他助手。仅可在本题沙箱内查找代码、修改文件并运行本地测试。'
+import {openSession,agyFlags,declaration} from '../../v191/runner/isolation.mjs'
+export {declaration}
 const here=fileURLToPath(new URL('.',import.meta.url))
 const output=resolve(here,'../../output')
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8'))
-const deny=[
- 'read_url_content','open_browser_url','read_browser_page','call_mcp_tool','read_resource',
- 'search_marketplace','run_workflow','list_resources','manage_inbox','send_message',
- 'read_knowledge','write_knowledge','delete_knowledge','search_knowledge'
-].map(k=>k+'(*)')
-
 export function sources(){
  const root=join(output,'新题修订与试跑')
  const {release,profiles}=read(join(root,'catalog.json'))
@@ -28,7 +20,7 @@ export function sources(){
  return profiles.map(t=>({key:t.key,archive:join(root,t.starter),fingerprint:t.sha}))
 }
 
-export function request({scope,provider,model,effort,task,home}){
+export function request({scope,provider,model,effort,task,log,env}){
  assert.equal(scope,'assessment-sandbox','only an assessment sandbox can use this entry')
  assert(['agy','codex'].includes(provider))
  assert(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(model))
@@ -37,42 +29,43 @@ export function request({scope,provider,model,effort,task,home}){
  const prompt=declaration+'\n\n'+task.trim()
  let args,stdin
  if(provider==='codex'){
-  args=codexFlags({model,effort});stdin=prompt
+  args=codexFlags({model,effort},env);stdin=prompt
   const disabled=k=>args.some((s,i)=>s==='--disable'&&args[i+1]===k)
   assert(disabled('memories')&&disabled('plugins')&&disabled('apps'))
   assert(args.includes('--ignore-user-config')&&args.includes('--ephemeral'))
-  assert(args.includes('web_search="disabled"')&&args[args.indexOf('--sandbox')+1]==='workspace-write')
+  assert(args.includes('web_search="disabled"')&&args.includes('default_permissions="benchmark"')&&!args.includes('--sandbox'))
   assert.equal(args.at(-1),'-')
  }else{
-  const permissions={deny:[...new Set([...agyDefaults.permissions.deny,...deny].map(rule=>rule.replaceAll('{home}',home)))]}
-  assert(permissions.deny.includes('search_web(*)'))
-  args=['--mode','auto','--sandbox','--no-server','--disable-slash-commands',
-        '--settings',JSON.stringify({permissions}),'--output-format','stream-json',
-        '--print-timeout','45m','--model',model,'--effort',effort,'-p',prompt]
+  args=agyFlags({model,effort},prompt,{log})
   stdin=null
  }
  return {provider,model,effort,args,stdin,prompt,promptHash:sha(prompt)}
 }
 
-// The runner receives a fresh workspace, not the reviewer directory. The caller
-// owns the returned child, time budget, capture, validation and cleanup.
-export function startSandboxAnswer(job,spawnClient=spawn){
+// Call dispose() in a finally block after sealing the workspace.
+export function launchAnswer(job,inputs,spawnClient=spawn,suffix=''){
  assert.equal(job.scope,'assessment-sandbox')
  assert(typeof job.executable==='string'&&job.executable.startsWith('/'))
- const input=sources().find(x=>x.key===job.key)
+ const input=inputs.find(x=>x.key===job.key)
  assert(input,'unknown release candidate')
  assert.equal(hash(input.archive),input.fingerprint)
- const homeDir=fs.mkdtempSync(join(tmpdir(),'assessment-'))
- const cwd=join(homeDir,'project'),cache=join(homeDir,'go-cache')
- fs.mkdirSync(cwd);fs.mkdirSync(cache)
- execFileSync('/usr/bin/unzip',['-q',input.archive,'-d',cwd],{stdio:'pipe'})
- const task=fs.readFileSync(join(cwd,'TASK.md'),'utf8')
- const config=request({...job,task,home:process.env.HOME})
- const env={GOCACHE:cache,GOENV:'off',GOMAXPROCS:'3',GOPROXY:'off',GOSUMDB:'off',GOWORK:'off',GOTOOLCHAIN:'local',CGO_ENABLED:'1'}
- for(const k of ['HOME','USER','LANG','LOGNAME','LC_ALL','TMPDIR','PATH','SHELL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','ALL_PROXY']){
-   if(process.env[k])env[k]=process.env[k]
- }
- const child=spawnClient(job.executable,config.args,{cwd,env,stdio:[config.stdin==null?'ignore':'pipe','pipe','pipe'],detached:true})
- if(config.stdin!==null){child.stdin.on('error',()=>{});child.stdin.end(config.stdin)}
- return {child,cwd,homeDir,receipt:{scope:job.scope,provider:job.provider,model:job.model,effort:job.effort,key:job.key,archive:input.fingerprint,taskHash:sha(task),declaration,promptHash:config.promptHash}}
+ const session=openSession(job)
+ const {cwd,env,root:homeDir,log}=session
+ try{
+  const files=execFileSync('/usr/bin/unzip',['-Z1',input.archive],{encoding:'utf8'}).trimEnd().split('\n')
+  assert(files.every(n=>!n.startsWith('/')&&!n.includes('\\')&&!n.split('/').includes('..')),'invalid starter path')
+  fs.mkdirSync(cwd)
+  execFileSync('/usr/bin/unzip',['-q',input.archive,'-d',cwd],{stdio:'pipe'})
+  assert(walk(cwd).every(f=>f.regular),'invalid starter entry')
+  const task=fs.readFileSync(join(cwd,'TASK.md'),'utf8')+suffix
+  const config=request({...job,task,log,env})
+  if(spawnClient===spawn)session.authenticate(job.executable)
+  const child=session.attach(spawnClient(job.executable,config.args,{cwd,env,stdio:[config.stdin==null?'ignore':'pipe','pipe','pipe'],detached:true}))
+  if(config.stdin!==null){child.stdin.on('error',()=>{});child.stdin.end(config.stdin)}
+  const receipt={...session.receipt,model:job.model,effort:job.effort,key:job.key,archive:input.fingerprint,taskHash:sha(task),declaration,promptHash:config.promptHash}
+  return {child,cwd,homeDir,receipt,session,dispose:session.dispose}
+ }catch(e){session.dispose();throw e}
+}
+export function startSandboxAnswer(job,spawnClient){
+ return launchAnswer(job,sources(),spawnClient)
 }
