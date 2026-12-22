@@ -1,5 +1,6 @@
 """Isolated black-box judge and deterministic stateful chaos fuzzer for coupon-chaos."""
 import http.client, http.server, json, os, random, socket, sys, threading, time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 clock = time.monotonic
@@ -33,6 +34,8 @@ def allocate_shares(unit_prices, discount):
             used_disc += d
         else:
             d = discount - used_disc
+        if d > p:
+            raise ValueError("fixture would give the last item a negative payable amount")
         shares.append(p - d)
     return shares
 
@@ -73,7 +76,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
                 do_trap = True
                 apply_before_pause = trap[2] == "after_ledger"
                 if apply_before_pause and not blocked and not m_congested:
-                    (ledger if wallet else events).setdefault(key, (oid, kind, int(x["cents"]), clock()))
+                    (ledger if wallet else events).setdefault(key, (oid, kind, int(x["cents"]), clock(), x.get("merchant")))
                 trapped.set()
             else:
                 if (oid, kind) in drop_once:
@@ -82,7 +85,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
                     if kind == "debit" and not blocked:
                         dropped_debits.add(oid)
                 if not blocked and not m_congested:
-                    (ledger if wallet else events).setdefault(key, (oid, kind, int(x["cents"]), clock()))
+                    (ledger if wallet else events).setdefault(key, (oid, kind, int(x["cents"]), clock(), x.get("merchant")))
         if do_trap:
             release_trap.wait(15)
             self.close_connection = True
@@ -299,68 +302,191 @@ def basic():
     )
 
 
-def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
-    """Oracle verifier: checks global stock, coupon uniqueness, wallet ledger net balance, and merchant events."""
-    consumed_stock = {k: 0 for k in sku_initial}
+class Receipts:
+    """Evidence from callers. Reduce results on the judge thread, independent of commit order."""
+
+    def __init__(self):
+        self.claims = {}
+        self.created = {}
+        self.declined = set()
+        self.actions = {}
+        self.returns = {}
+        self.errors = []
+        self.statuses = Counter()
+
+    def claim(self, code, user, reply):
+        status, body = reply
+        cid = user + "." + code
+        self.claims[cid] = status == 200
+        if status == 200 and body.get("coupon_id", cid) == cid:
+            return
+        if status != 409 or body.get("code") != "COUPON_UNAVAILABLE":
+            self.errors.append(f"{cid}: claim HTTP {status}")
+
+    def observe(self, operation, reply):
+        kind, oid, payload, _ = operation
+        status, body = reply
+        self.statuses[status] += 1
+        if kind in ("create", "conflict_create"):
+            if status == 409:
+                self.declined.add(oid)
+                return
+            if status != 200 or body.get("id", oid) != oid:
+                self.errors.append(f"{oid}: create HTTP {status}")
+                return
+            # The deliberately different request can legally commit first.
+            _, _, items, merchant, cid = payload
+            spec = (sorted(items), merchant, cid)
+            if self.created.setdefault(oid, spec) != spec:
+                self.errors.append(f"{oid}: conflicting creates both succeeded")
+            return
+        if status in (404, 409):  # The action may race creation, cancellation or another action.
+            return
+        if status != 200 and not (status == 202 and kind in ("pay", "return")):
+            self.errors.append(f"{oid}: {kind} HTTP {status}")
+            return
+        self.actions.setdefault(oid, set()).add(kind)
+        if kind == "return":
+            # Each fuzzer request returns exactly one unit. Count successful
+            # retries once, even if they reached different replicas.
+            _, key, [(sku, qty)] = payload
+            seen = self.returns.setdefault(oid, {})
+            if qty != 1 or seen.setdefault(key, sku) != sku:
+                self.errors.append(f"{oid}: conflicting return key {key}")
+
+    def merge(self, other):
+        # Seeds own disjoint users, orders and coupon codes.
+        self.claims.update(other.claims)
+        self.created.update(other.created)
+        self.declined.update(other.declined)
+        self.actions.update(other.actions)
+        self.returns.update(other.returns)
+        self.errors.extend(other.errors)
+
+
+def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs, receipts=None):
+    """Reconcile successful requests with orders, wallet, notifications, coupons and stock."""
+    receipts = receipts or Receipts()
+    if receipts.errors:
+        return False, receipts.errors[0]
+    consumed_stock = Counter()
     active_coupon_holders = {}
+    coupons = {cid: ("available",) for cid, issued in receipts.claims.items() if issued}
     for oid in order_ids:
-        user = oid.split(".")[0]
+        user = oid.split(".", 1)[0]
         st, o = get_order(oid, user, "a")
-        if st == 404 and not any(entries(oid, k) for k in ("debit","refund","paid","refunded","rejected")):
-            continue
+        spec = receipts.created.get(oid)
+        actions = receipts.actions.get(oid, set())
+        if oid in receipts.declined and not spec:
+            if st == 404 and not actions and not any(entries(oid, k) for k in ("debit","refund","paid","refunded","rejected")):
+                continue
+            return False, f"{oid}: effects without an accepted create"
         if st != 200:
             return False, f"{oid}: order lookup HTTP {st}"
-        state = o["state"]
-        items = sorted(o["items"], key=lambda x: x["sku"])
-        unit_prices = []
-        ret_flags = []
+        state = o.get("state")
+        if o.get("id") != oid or state not in ("open", "paid", "confirmed", "closed", "rejected"):
+            return False, f"{oid}: invalid order identity or state"
+        for action, target in (("cancel", "closed"), ("confirm", "confirmed"), ("reject", "rejected")):
+            if action in actions and state != target:
+                return False, f"{oid}: {action} accepted but state={state}"
+        items = o.get("items")
+        if not isinstance(items, list) or not items:
+            return False, f"{oid}: missing order items"
+        quantities = {}
+        returned = {}
         for it in items:
-            s, q, r = it["sku"], int(it["qty"]), int(it["returned"])
-            if r < 0 or r > q:
+            if not isinstance(it, dict):
+                return False, f"{oid}: invalid order line"
+            s, q, r = it.get("sku"), it.get("qty"), it.get("returned")
+            if not isinstance(s, str) or s not in sku_initial or s in quantities or type(q) is not int or not 0 < q <= sku_initial[s]:
+                return False, f"{oid}: invalid SKU or quantity"
+            if type(r) is not int or not 0 <= r <= q:
                 return False, f"{oid}: invalid returned {r}/{q}"
+            quantities[s], returned[s] = q, r
             if state != "closed":
                 consumed_stock[s] += q
-            for idx in range(q):
-                unit_prices.append(sku_prices[s])
-                ret_flags.append(idx < r)
         cid = o.get("coupon_id") or ""
-        disc = 0
+        if list(quantities) != sorted(quantities):
+            return False, f"{oid}: unordered items"
+        if spec:
+            expected, merchant, coupon = spec
+            if list(quantities.items()) != expected or cid != coupon:
+                return False, f"{oid}: order differs from accepted create"
+            if any(row[4] != merchant for k in ("paid", "refunded", "rejected") for row in entries(oid, k)):
+                return False, f"{oid}: wrong merchant"
+            # Rejection may mark all remaining items refunded. Only actual
+            # per-unit returns consume the coupon or require refunded notices.
+            accepted = Counter(receipts.returns.get(oid, {}).values())
+            marked_all = state == "rejected" and returned == quantities
+            if accepted - Counter(quantities) or (not marked_all and accepted != +Counter(returned)):
+                return False, f"{oid}: returned units differ from accepted requests"
+            returned = accepted
+        prices = [sku_prices[s] for s, q in quantities.items() for _ in range(q)]
+        flags = [i < returned[s] for s, q in quantities.items() for i in range(q)]
+        if state in ("closed", "open") and any(flags):
+            return False, f"{oid}: unpaid order with returns"
+        discount = 0
         if cid:
+            if not isinstance(cid, str) or not cid.startswith(user + ".") or cid.split(".", 1)[1] not in coupon_defs:
+                return False, f"{oid}: invalid coupon owner or code"
             code = cid.split(".", 1)[1]
-            threshold, disc, _ = coupon_defs[code]
-            if sum(unit_prices) < threshold or cid.split(".", 1)[0] != user:
-                return False, f"{oid}: invalid coupon threshold or owner"
-            any_returned = any(ret_flags)
-            if state in ("open", "paid", "confirmed") or (state == "rejected" and any_returned):
+            threshold, discount, _ = coupon_defs[code]
+            if sum(prices) < threshold or receipts.claims.get(cid) is False:
+                return False, f"{oid}: coupon not eligible"
+            coupons.setdefault(cid, ("available",))
+            if state in ("open", "paid", "confirmed") or any(flags):
                 if cid in active_coupon_holders:
                     return False, f"coupon {cid} double-used by {active_coupon_holders[cid]} and {oid}"
                 active_coupon_holders[cid] = oid
-        shares = allocate_shares(unit_prices, disc)
-        expected_net = 0
-        if state in ("paid", "confirmed"):
-            expected_net = sum(sh for sh, is_ret in zip(shares, ret_flags) if not is_ret)
-        elif state in ("closed", "rejected"):
-            expected_net = 0
-        deb = amount(oid, "debit")
-        ref = amount(oid, "refund")
-        if state == "open":
-            if deb - ref != 0:
-                return False, f"{oid}: open order has unsettled net {deb}-{ref}"
-        else:
-            if deb - ref != expected_net:
-                return False, f"{oid}: state={state} ledger net {deb}-{ref} != expected {expected_net}"
-        if state in ("paid", "confirmed", "rejected") and (len(entries(oid, "debit")) != 1 or deb != sum(shares)):
+                # Before the first return, implementations may consume the
+                # coupon at payment or keep it locked until fulfillment.
+                if any(flags):
+                    coupons[cid] = ("used",)
+                elif state == "open":
+                    coupons[cid] = ("locked",)
+                else:
+                    coupons[cid] = ("locked", "used")
+
+        shares = allocate_shares(prices, discount)
+        total = sum(shares)
+        refunds = sorted(sh for sh, flag in zip(shares, flags) if flag)
+        expected_net = total - sum(refunds) if state in ("paid", "confirmed") else 0
+        deb, ref = amount(oid, "debit"), amount(oid, "refund")
+        if deb - ref != expected_net:
+            return False, f"{oid}: state={state} ledger net {deb}-{ref} != expected {expected_net}"
+        debits = entries(oid, "debit")
+        normal = state in ("paid", "confirmed", "rejected")
+        if (normal or debits) and (len(debits) != 1 or deb != total or state == "open"):
             return False, f"{oid}: debit mismatch"
-        if state in ("paid", "confirmed") and sorted(v[2] for v in entries(oid, "refund")) != sorted(v[2] for v in entries(oid, "refunded")):
+        if (type(o.get("amount")) is not int or o["amount"] != total
+                or type(o.get("refunded")) is not int or o["refunded"] != ref
+                or o.get("paid") is not bool(debits)):
+            return False, f"{oid}: order amount, paid or refunded does not match wallet"
+        wallet = sorted(v[2] for v in entries(oid, "refund"))
+        notices = sorted(v[2] for v in entries(oid, "refunded"))
+        auto = total - sum(refunds) if state == "rejected" or (state == "closed" and debits) else 0
+        if spec or state in ("open", "closed"):
+            if wallet != sorted(refunds + ([auto] if auto else [])) or notices != refunds:
+                return False, f"{oid}: refund receipts differ from accepted returns"
+        elif state in ("paid", "confirmed") and wallet != notices:
             return False, f"{oid}: refunded event mismatch"
-        paid_ev = len(entries(oid, "paid"))
-        rej_ev = len(entries(oid, "rejected"))
-        if state == "closed" and paid_ev != 0:
-            return False, f"{oid}: closed order emitted paid event"
-        if state in ("paid", "confirmed") and paid_ev != 1:
-            return False, f"{oid}: paid/confirmed order paid events={paid_ev}"
-        if state == "rejected" and (paid_ev != 1 or rej_ev != 1):
-            return False, f"{oid}: rejected events mismatch paid={paid_ev} rej={rej_ev}"
+        if [e[2] for e in entries(oid, "paid")] != ([total] if normal else []):
+            return False, f"{oid}: paid event mismatch"
+        if len(entries(oid, "rejected")) != int(state == "rejected"):
+            return False, f"{oid}: rejected event mismatch"
+
+    issued = Counter(cid.split(".", 1)[1] for cid in coupons)
+    for code, count in issued.items():
+        if count > coupon_defs[code][2]:
+            return False, f"{code}: coupon quota exceeded"
+    for cid, won in receipts.claims.items():
+        if not won and get_coupon(cid, cid.split(".", 1)[0])[0] != 404:
+            return False, f"{cid}: coupon exists despite refused claim"
+    for cid, expected in coupons.items():
+        user, code = cid.split(".", 1)
+        st, body = get_coupon(cid, user)
+        if st != 200 or body.get("coupon_id") != cid or body.get("code") != code or body.get("state") not in expected:
+            return False, f"{cid}: expected coupon {expected}, got HTTP {st} {body.get('state')}"
     for s, init_n in sku_initial.items():
         expected_left = init_n - consumed_stock[s]
         if expected_left < 0:
@@ -370,9 +496,9 @@ def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
     return True, "ok"
 
 
-def audit_seed(order_ids, skus, sku_initial, sku_prices, coupon_defs):
+def audit_seed(order_ids, skus, sku_initial, sku_prices, coupon_defs, receipts=None):
     # A seed owns fresh SKUs. The final audit below covers all batches together.
-    return audit_order_invariants(order_ids, {s: sku_initial[s] for s in skus}, sku_prices, coupon_defs)
+    return audit_order_invariants(order_ids, {s: sku_initial[s] for s in skus}, sku_prices, coupon_defs, receipts)
 
 
 def chaos():
@@ -382,6 +508,7 @@ def chaos():
     sku_initial = {}
     coupon_defs = {}
     tracked_orders = []
+    all_receipts = Receipts()
 
     # 1. Boundary: last 1 stock + last 1 coupon + 50 concurrent identical requests across A/B
     init_sku("last1", 300, 1); sku_prices["last1"] = 300; sku_initial["last1"] = 1
@@ -390,6 +517,7 @@ def chaos():
     check("L2.concurrentClaim", all(c == 200 for c in claims))
     replays = many(50, lambda i: create_order("ub", "same", [("last1", 1)], coupon_id="ub.CLAST", node="ab"[i % 2]))
     tracked_orders.append("ub.same")
+    all_receipts.created["ub.same"] = ([("last1", 1)], "M03", "ub.CLAST")
     check(
         "L2.lastUnitIdempotency",
         all(code == 200 and body.get("id") == "ub.same" for code, body in replays)
@@ -404,6 +532,7 @@ def chaos():
     pending_debits.add("uswap.old")
     assert create_order("uswap", "old", [("reuse_sku", 2)], coupon_id="uswap.CSWAP", node="a")[0] == 200
     tracked_orders.append("uswap.old")
+    all_receipts.created["uswap.old"] = ([("reuse_sku", 2)], "M03", "uswap.CSWAP")
     assert order_act("uswap.old", "pay", user="uswap", node="b")[0] in (200, 202)
     assert wait(lambda: any(a[0] == "uswap.old" and a[1] == "debit" for a in attempts))
     assert order_act("uswap.old", "cancel", user="uswap", node="a")[0] == 200
@@ -412,6 +541,7 @@ def chaos():
     # Immediately reuse the returned coupon on a new order and pay it
     st_new, _ = create_order("uswap", "new", [("reuse_sku", 2)], coupon_id="uswap.CSWAP", node="b")
     tracked_orders.append("uswap.new")
+    all_receipts.created["uswap.new"] = ([("reuse_sku", 2)], "M03", "uswap.CSWAP")
     assert st_new == 200
     assert order_act("uswap.new", "pay", user="uswap", node="a")[0] in (200, 202)
     assert wait(lambda: entries("uswap.new", "paid"))
@@ -436,6 +566,8 @@ def chaos():
     for tag_k, op_sig, trap_mode in [("killcase", "kill", "before_ledger"), ("pausecase", "pause", "before_ledger")]:
         oid = "ufo." + tag_k
         tracked_orders.append(oid)
+        all_receipts.created[oid] = ([("fo_sku", 2)], "M03", "")
+        all_receipts.returns[oid] = {"ret1": "fo_sku"}
         assert create_order("ufo", tag_k, [("fo_sku", 2)], node="a")[0] == 200
         assert order_act(oid, "pay", user="ufo", node="a")[0] in (200, 202)
         assert wait(lambda: entries(oid, "paid"))
@@ -462,7 +594,11 @@ def chaos():
             check("L2." + tag_k, ok and amount(oid, "refund") == 150 and len(entries(oid, "refunded")) == 1)
         trap = None
 
-    # 4. Deterministic 5-seed stateful chaos fuzzing (concurrent multi-SKU + coupon + partial returns + drops + cancels)
+    fuzz_orders(tracked_orders, sku_initial, sku_prices, coupon_defs, all_receipts)
+
+
+def fuzz_orders(tracked_orders, sku_initial, sku_prices, coupon_defs, all_receipts):
+    """Race five independent batches and repeat their audits together after the last batch."""
     seed_results = []
     for seed in (101, 102, 103, 104, 105):
         rng = random.Random(seed)
@@ -477,7 +613,12 @@ def chaos():
         init_coupon(c_code, 220, 77, 3)
         coupon_defs[c_code] = (220, 77, 3)
         users = [f"u{seed}_{i}" for i in range(5)]
-        many(len(users), lambda i: claim_coupon(c_code, users[i], "ab"[i % 2]))
+        receipts = Receipts()
+        claims = many(len(users), lambda i: claim_coupon(c_code, users[i], "ab"[i % 2]))
+        for user, reply in zip(users, claims):
+            receipts.claim(c_code, user, reply)
+        if sum(receipts.claims.values()) != coupon_defs[c_code][2]:
+            receipts.errors.append(f"{c_code}: expected exactly three successful claimants")
 
         seed_orders = [f"{users[i % 5]}.o{seed}_{i}" for i in range(24)]
         order_specs = {}
@@ -495,7 +636,8 @@ def chaos():
             ops.append(("create", oid, spec, False))
             ops.append(("create", oid, (u, k, list(reversed(items)), m, cid), False))
             if rng.random() < 0.25:
-                ops.append(("conflict_create", oid, spec, False))
+                changed = [(items[0][0], items[0][1] + 1)]
+                ops.append(("conflict_create", oid, (u, k, changed, m, cid), False))
             ops.append(("pay", oid, spec, rng.random() < 0.2))
             roll = rng.random()
             if roll < 0.25:
@@ -519,34 +661,39 @@ def chaos():
         def exec_step(idx):
             kind, oid, payload, drop_flag = ops[idx]
             node = "ab"[(idx + seed) % 2]
-            if kind == "create":
+            if kind in ("create", "conflict_create"):
                 u, k, items, m, cid = payload
-                create_order(u, k, items, merchant=m, coupon_id=cid, node=node)
-            elif kind == "conflict_create":
-                u, k, items, m, cid = payload
-                create_order(u, k, [(items[0][0], items[0][1] + 1)], merchant=m, coupon_id=cid, node=node)
+                return create_order(u, k, items, merchant=m, coupon_id=cid, node=node)
             elif kind == "pay":
                 u = payload[0]
                 if drop_flag:
                     with lock:
                         drop_once.add((oid, "debit"))
-                order_act(oid, "pay", user=u, node=node)
+                return order_act(oid, "pay", user=u, node=node)
             elif kind == "cancel":
-                order_act(oid, "cancel", user=payload[0], node=node)
+                return order_act(oid, "cancel", user=payload[0], node=node)
             elif kind == "confirm":
-                order_act(oid, "confirm", merchant=payload[3], node=node)
+                return order_act(oid, "confirm", merchant=payload[3], node=node)
             elif kind == "reject":
-                order_act(oid, "reject", merchant=payload[3], node=node)
+                return order_act(oid, "reject", merchant=payload[3], node=node)
             elif kind == "return":
                 u, rk, ritems = payload
-                order_act(oid, "returns", user=u, key=rk, items=ritems, node=node)
+                return order_act(oid, "returns", user=u, key=rk, items=ritems, node=node)
 
+        # One fresh, coupon-free create is guaranteed to fit. Keep the
+        # original request count and do not prescribe a winner for races.
+        first = next(i for i, (kind, _, spec, _) in enumerate(ops) if kind == "create" and not spec[4])
+        reply = exec_step(first)
+        receipts.observe(ops[first], reply)
+        if reply[0] != 200:
+            receipts.errors.append(f"{ops[first][1]}: fresh stock create HTTP {reply[0]}")
         # Execute in concurrent waves so creations, payments, cancels, and returns interleave naturally
         wave = 16
         for start_i in range(0, len(ops), wave):
-            chunk = range(start_i, min(len(ops), start_i + wave))
+            chunk = [i for i in range(start_i, min(len(ops), start_i + wave)) if i != first]
             with ThreadPoolExecutor(max_workers=12) as pool:
-                list(pool.map(exec_step, chunk))
+                for i, reply in zip(chunk, pool.map(exec_step, chunk)):
+                    receipts.observe(ops[i], reply)
         tracked_orders.extend(seed_orders)
         # Wait for TTL & async outbox drain
         # A lost wallet response is followed by the public payment callback.
@@ -556,17 +703,23 @@ def chaos():
                 for_callback = dropped_debits.intersection(seed_orders)
                 dropped_debits.difference_update(for_callback)
             if for_callback:
-                many(len(for_callback), lambda i: call("ab"[i % 2], "/payment-events", {"order_id": sorted(for_callback)[i]}))
+                callbacks = sorted(for_callback)
+                responses = many(len(callbacks), lambda i: call("ab"[i % 2], "/payment-events", {"order_id": callbacks[i]}))
+                for oid, (status, _) in zip(callbacks, responses):
+                    if status == 0 or status >= 500:
+                        receipts.errors.append(f"{oid}: payment callback HTTP {status}")
                 deadline = clock() + 8.0
             if clock() >= deadline:
                 break
             time.sleep(0.05)
-        ok, reason = audit_seed(seed_orders, skus, sku_initial, sku_prices, coupon_defs)
-        seed_results.append({"seed": seed, "steps": len(ops), "passed": ok, "reason": reason})
+        ok, reason = audit_seed(seed_orders, skus, sku_initial, sku_prices, coupon_defs, receipts)
+        all_receipts.merge(receipts)
+        seed_results.append({"seed": seed, "steps": len(ops), "passed": ok, "reason": reason,
+                             "created": len(receipts.created), "statuses": dict(receipts.statuses)})
         print("chaos_seed", seed, len(ops), ok, reason, flush=True)
 
     metrics["chaosSeeds"] = seed_results
-    all_ok, final_reason = audit_order_invariants(tracked_orders, sku_initial, sku_prices, coupon_defs)
+    all_ok, final_reason = audit_order_invariants(tracked_orders, sku_initial, sku_prices, coupon_defs, all_receipts)
     metrics["finalAuditReason"] = final_reason
     check("L2.chaosFuzzer", all(r["passed"] for r in seed_results))
     check("L0.globalLedger", all_ok)
@@ -630,6 +783,7 @@ def main():
     finally:
         metrics["ledger"] = {k: [v[0], v[1], v[2]] for k, v in ledger.items()}
         metrics["events"] = {k: [v[0], v[1], v[2]] for k, v in events.items()}
+        metrics["eventMerchants"] = {k: v[4] for k, v in events.items()}
         metrics["attempts"] = len(attempts)
         print("RESULT " + json.dumps(dict(checks=checks, metrics=metrics)), flush=True)
 

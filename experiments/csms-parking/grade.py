@@ -104,8 +104,9 @@ def parse_go_test_json(stdout: str) -> dict:
         act = ev.get("Action")
         pkg = ev.get("Package", "")
         tst = ev.get("Test")
-        if tst in ORACLE_TESTS and act == "output":
-            output[tst] = (output.get(tst, "") + ev.get("Output", ""))[-1500:]
+        parent = (tst or "").split("/", 1)[0]
+        if parent in ORACLE_TESTS and act == "output":
+            output[parent] = (output.get(parent, "") + ev.get("Output", ""))[-3000:]
         elif tst and act in ("pass", "fail", "skip"):
             tests[tst] = act
         elif (not tst) and pkg and act in ("pass", "fail"):

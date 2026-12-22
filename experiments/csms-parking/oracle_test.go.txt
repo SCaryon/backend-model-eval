@@ -482,20 +482,22 @@ func TestL1_GracePeriodMultiPauseAndExactVAT(t *testing.T) {
 	r.now = t0.Add(13 * time.Minute)
 	r.sendStatus(1, "Charging", r.now)
 
-	// 13..23m: Charging for another 10m (total charging = 20m = 1200s, +5000 Wh -> total 10.000 kWh)
-	r.now = t0.Add(23 * time.Minute)
+	// Charge 9m59s now and one second after the next pause. Never rely on
+	// the order of two contradictory status reports with the same timestamp.
+	r.now = t0.Add(23*time.Minute - time.Second)
 	r.sendMeterWh(1, txID, 20000, r.now)
 	r.sendStatus(1, "SuspendedEV", r.now)
 
-	// 23..31m10s: SuspendedEV for 8m10s -> cumulative idle = 3m + 8m10s = 11m10s.
+	// 22:59..30:59 and 31:00..31:10 bring cumulative idle to 11m10s.
 	// Subtracting 5m grace -> billable raw parking = 6m10s = 370s -> step 60s ceil -> 420s (7 minutes = 0.70 EUR)!
 	// A live session must already reflect chargeable idle time before stopping.
-	r.now = t0.Add(31 * time.Minute)
+	r.now = t0.Add(31*time.Minute - time.Second)
 	r.sendStatus(1, "Charging", r.now)
 	active := r.fetchOCPIList("sessions")
 	if len(active) != 1 || math.Abs(parkingVolume(active[0])-6.0/60) > 0.00011 {
 		t.Error("live Session must expose six minutes of billable parking")
 	}
+	r.now = t0.Add(31 * time.Minute)
 	r.sendStatus(1, "SuspendedEV", r.now)
 	r.now = t0.Add(31*time.Minute + 10*time.Second)
 	r.stopTx(txID, 20000, r.now)
@@ -559,6 +561,28 @@ func TestL1_GracePeriodMultiPauseAndExactVAT(t *testing.T) {
 }
 
 func TestL1_WithinGraceNoParkingCharge(t *testing.T) {
+	for _, tc := range []struct{ name, settings string }{
+		{"omitted", ""},
+		{"zero", "    parking_price: \"0\"\n    parking_grace_period: 5m\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, `
+  tariff:
+    id: T-DURATION
+    energy_price: "0.30"
+    time_price: "1.20"
+`+tc.settings, "")
+			c := billAfterPause(r, "SuspendedEV", true)
+			// Disabled parking retains the full 25 minutes of TIME, including
+			// the last 15 minutes in SuspendedEV. Energy adds 1.50 EUR.
+			if got := parseE4(t, c["total_time_cost"], "time"); got != 5000 {
+				t.Errorf("TIME e4 = %d, want 5000 for the full session", got)
+			}
+			if got := parseE4(t, c["total_cost"], "total"); got != 20000 {
+				t.Errorf("disabled parking total e4 = %d, want 20000", got)
+			}
+		})
+	}
 	r := newRig(t, `
   tariff:
     id: T-GRACE
@@ -737,6 +761,40 @@ func validateCreditHistory(before, after []map[string]any, original map[string]a
 }
 
 func TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit(t *testing.T) {
+	// A subsequent valid update or a credit based on a previous snapshot
+	// cannot tell us which tariff will be used by a new customer.
+	for _, tc := range []struct {
+		name    string
+		tariff  any
+		restart bool
+		want    int64
+	}{
+		{"invalidKeepsRate", map[string]any{"id": "T-BAD", "parking_price": "-5.00"}, false, 6000},
+		{"free", nil, false, 0},
+		{"freeAfterRestart", nil, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, `
+  tariff:
+    id: T-BEFORE
+    energy_price: "0.30"
+    parking_price: "6.00"
+`, "")
+			ok, _, msg := r.socketRaw(map[string]any{"op": "tariff_set", "tariff": tc.tariff})
+			if ok != (tc.tariff == nil) {
+				t.Fatalf("unexpected tariff_set ok=%v: %s", ok, msg)
+			}
+			if tc.restart {
+				r.restart()
+			}
+			tx := r.startTx(1, "TAG-PROBE", 0, r.now)
+			r.now = r.now.Add(10 * time.Minute)
+			r.stopTx(tx, 2000, r.now)
+			if got := parseE4(t, onlyCDR(r)["total_cost"], "total"); got != tc.want {
+				t.Fatalf("new order e4 = %d, want %d", got, tc.want)
+			}
+		})
+	}
 	r := newRig(t, `
   tariff:
     id: T-OLD
@@ -937,15 +995,54 @@ func TestL2_CrashRestartAndLegacyStateBackwardCompat(t *testing.T) {
 	_ = rLegacy
 }
 
+func onlyCDR(r *rig) map[string]any {
+	r.t.Helper()
+	bills := r.fetchOCPIList("cdrs")
+	if len(bills) != 1 {
+		r.t.Fatalf("expected 1 CDR, got %d", len(bills))
+	}
+	return bills[0]
+}
+
+func billAfterPause(r *rig, status string, timestamp bool) map[string]any {
+	r.t.Helper()
+	tx := r.startTx(1, "TAG-PAUSE", 0, r.now)
+	r.now = r.now.Add(10 * time.Minute)
+	r.sendMeterWh(1, tx, 5000, r.now)
+	if timestamp {
+		r.sendStatus(1, status, r.now)
+	} else {
+		r.ocppCall("StatusNotification", map[string]any{"connectorId": 1, "errorCode": "NoError", "status": status})
+	}
+	r.now = r.now.Add(15 * time.Minute)
+	r.stopTx(tx, 5000, r.now)
+	return onlyCDR(r)
+}
+
 func TestL2_OfflineBackfillHistoricalTimestamps(t *testing.T) {
-	r := newRig(t, `
+	const tariff = `
   tariff:
     id: T-OFFLINE
     energy_price: "0.30"
     parking_price: "6.00"
     parking_step_size: 60
     parking_grace_period: 5m
-`, "")
+`
+	for _, tc := range []struct {
+		name, status string
+		timestamp    bool
+	}{
+		{"stationPause", "SuspendedEVSE", true},
+		{"serverClock", "SuspendedEV", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := billAfterPause(newRig(t, tariff, ""), tc.status, tc.timestamp)
+			if got := parseE4(t, c["total_cost"], "total"); got != 25000 {
+				t.Fatalf("5 kWh plus 10 billable minutes e4 = %d, want 25000", got)
+			}
+		})
+	}
+	r := newRig(t, tariff, "")
 
 	tHist := time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC)
 	// Server wall-clock is 2 hours later (10:00), station replays offline historical timestamps from 08:00..08:25!

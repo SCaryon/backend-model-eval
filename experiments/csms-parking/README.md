@@ -20,6 +20,8 @@
 5. `TestL2_CrashRestartAndLegacyStateBackwardCompat`：验证“已在线调价 + 在途会话处于停充中途”时重启服务后的状态与动态费率持久化恢复，以及挂载升级前旧版 `state.json` 的零损向后兼容。
 6. `TestL2_OfflineBackfillHistoricalTimestamps`：验证充电桩离线断网期间停充占桩、2 小时后按历史时间戳补报时按桩端真实事件时间计费。
 
+六项计分保持不变。多次停充用例中，恢复充电与再次停充间隔 1 秒，避免依赖同刻消息的处理顺序。子测试覆盖未配置或显式关闭占桩费时的全程 TIME、`SuspendedEVSE`、缺少时间戳时的服务时钟，以及非法调价、切换免费和重启后立即新开的订单。
+
 ## 红冲验收依据
 
 按 [OCPI 2.3.0 Credit CDRs](https://github.com/ocpi/ocpi/blob/2.3.0/release/core/mod_cdrs.asciidoc#mod_cdrs_credit_cdrs) 和起始工程 `internal/core/cdr_test.go` 的既有约定，只有总额中的税前金额和各笔税额变号。红冲单使用新 ID，引用原单，设置红冲标记和新的更新时间，其他业务数据照录。已出具的话单不能被修改。

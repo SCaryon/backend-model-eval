@@ -154,17 +154,27 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
         def retract(r,no):
             x=current[r,no]
             if not x[2]:current[r,no]=(x[0],x[1],1,None)
-        def page(r,cut=0,limit=8):
-            rows=[(n,v) for (x,n),v in current.items() if x==r and (not cut or n<cut)]
+        def page(r,cut=0,limit=8,ledger=current):
+            rows=[(n,v) for (x,n),v in ledger.items() if x==r and (not cut or n<cut)]
             return [dict(seq=n,body='' if v[2] else v[1],recalled=bool(v[2])) for n,v in sorted(rows,reverse=True)[:limit]]
         def fields(rows,keys):
             if not isinstance(rows,list):raise Wrong('expected a list')
             return [{k:a[k] for k in keys} for a in rows]
         def history(rows):return fields(rows,('seq','body','recalled'))
-        def read(r,cut=0,c=views):
-            got=c('list',room=r,before=cut,limit=8)['items']
-            check(history(got),page(r,cut),'history '+r)
+        def read(r,cut=0,c=views,limit=8,team='alpha'):
+            ledger=current if team=='alpha' else protected['east']
+            got=c('list',team=team,room=r,before=cut,limit=limit)['items']
+            check(history(got),page(r,cut,limit,ledger),f'history {team}/{r} before={cut} limit={limit}')
             return got
+        def scan(team='alpha',client=views):
+            # The oldest position also exists in the other company's archive.
+            # Compare every page (including the empty tail) against the ledger.
+            read(room,2,client,team=team)
+            before=0
+            while True:
+                rows=read(room,before,client,limit=100,team=team)
+                if not rows:break
+                before=rows[-1]['seq']
         def inbox():
             rooms=[]
             for r in sorted({a for a,n in current}):
@@ -184,9 +194,10 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
 
         def guard():
             for z in ('east','west'):check(records(d,z,'beta'),protected[z],'other tenant '+z)
-            check(other('list',team='beta',room=room,before=0,limit=1)['items'][0]['body'].startswith('beta'),True,'tenant boundary')
+            read(room,c=other,limit=1,team='beta')
+            scan('beta',other)
             no_shadow(d)
-        def converge(z,n):
+        def converge(z,n,key):
             # Exercise both directions. At EVERY maintenance opportunity, including the
             # last, overlap the live path with promotion. This catches stale writers.
             turns=0
@@ -217,6 +228,12 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
                 turns+=1
                 if turns==2 and strict:ops.start()
             status(z,n)
+            # A lost success response can be retried while the destination
+            # is still current. It must not start a second migration.
+            move(z,key)
+            status(z,n)
+            scan()
+            scan('beta',other)
             measurements[z+'CatchupTicks']=turns
         def visible(z):
             nonlocal previous_high
@@ -273,12 +290,14 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
             check(touched(d,'west',base,[(room,x),('room-01',y)])<=64,True,'single slice without online inserts')
             visible('east')
             events.append('三路投同一请求及两路维护')
-            converge('west',1)
+            converge('west',1,job)
             # Keep all workers alive across the promotion and use their original connections.
             if strict:visible('west')
             move('east',job,'conflict');move('west','redundant','conflict')
             events.append('不停进程切到归档区')
             stash=detach(d,'east',clients)
+            # beta still lives in east, so only query alpha while it is offline.
+            scan()
             read(room,cut);inbox()
             check(chat('send',room=room,key=oldkey,body=current[room,1][1])['seq'],1,'revoked receipt after move')
             chat('send',room=room,key=oldkey,body='changed',expect='conflict')
@@ -306,7 +325,7 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
             relay('queue',room=room,key='backLater',body='hello backLater')
             move('east','undo')
             # Even the first return tick must exercise the online workload.
-            converge('east',2)
+            converge('east',2,'undo')
             visible('east')
             sent=say(alt,'return');note(room,'return',sent);read(room)
             check(current[room,4][2],0,'first recall fixture')
@@ -314,6 +333,8 @@ def exercise(mapping,size,nt=7,strict=True,parallel=False):
             visible('east')
             move('west',job);ops('tick');status('east',2);guard()
             detach(d,'west',clients)
+            scan()
+            scan('beta',other)
             note(room,'backLater',relay('deliver',room=room,key='backLater')['seq'])
             for c in clients:c.start()
             check(say(chat,'return'),sent,'receipt after rollback')

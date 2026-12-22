@@ -173,6 +173,45 @@ def pending(d,key,to,*expected):
     eq(isinstance(lst,list),True,'outbox')
     eq(sorted([norm(e) for e in lst],key=lambda e:e['key']),sorted(expected,key=lambda e:e['key']),'unacknowledged '+to)
 V={k:2 for k in PROJECTS['split']}
+def replay_contract(node,i,log):
+    # Keep enough of both products in reserve. A rejection because there is
+    # nothing left to ship would hide a missing check of the operation key.
+    stock=node.role=='stock'
+    dispatch=node.role=='dispatch'
+    order='retry'+str(i)
+    lines={'A':4,'B':2}
+    if stock:node('restock',items=lines)
+    newer={**V,PROJECTS['split'][i-1]:3}
+    node('split','unsupported',id=order,versions=newer,items=lines)
+    node.restart()
+    node('get','missing',id=order)
+    if stock:balance(node,lines)
+    node('split',id=order,versions=V,items=lines)
+    node('split','conflict',id=order,versions=V,items={'A':1})
+    shipped={'A':1}
+    ticket=ev('p','ship',shipped)
+    def send(event,expected='ok'):
+        if dispatch:
+            args={} if event['kind']=='stop' else {'items':event['items']}
+            reply=node(event['kind'],expected,id=order,key=event['key'],**args)
+            if expected=='ok':eq(norm(reply.get('event',{})),event,'original receipt')
+        else:
+            node('apply',expected,id=order,event=event)
+    def unchanged():
+        show(node,order,diff(lines,shipped),shipped,{},dict(p=shipped))
+        if stock:balance(node,{})
+        if dispatch:
+            for target in ('orders','stock'):pending(node,order,target,ticket)
+    send(ticket)
+    node.restart()
+    for altered in (ev('p','ship',{'A':2}),ev('p','ship',{'B':1}),ev('p','stop',diff(lines,shipped))):
+        send(altered,'conflict')
+        unchanged()
+    node.restart()
+    send(ticket)
+    unchanged()
+    log.append('操作号复用时校验数量、商品和动作，重启后保留原回执与余额')
+
 def receiver_contract(m,i,log):
     node=next(iter(m.values()));stock=node.role=='stock';k='K'+str(i)
     amounts={'coffee':5+i,'tea':1}
@@ -197,6 +236,7 @@ def receiver_contract(m,i,log):
         node('open','conflict',id='more',items=amounts)
         node('open',id='next',items=left);balance(node,{})
     log.append('独立对端先取消后发货，丢回执后重投，拒绝操作号冲突')
+    replay_contract(node,i,log)
 def dispatch_contract(m,i,log):
     d=m['dispatch'];key='job'+str(i)
     amounts={'A':4+i};x=ev('x','ship',{'A':2});y=ev('y','stop',{'A':2+i})
@@ -215,6 +255,7 @@ def dispatch_contract(m,i,log):
     pending(d,key,'stock',x,y);pending(d,key,'orders',x)
     show(d,key,{},x['items'],y['items'],{'x':x['items']})
     log.append('发货先到，取消余量；重启后两份待确认记录独立')
+    replay_contract(d,i,log)
 
 def split_mix(m,i,log):
     o,s,d=(m[x] for x in PROJECTS['split'])
@@ -303,7 +344,10 @@ FAULTS={
   'cross-user':{'device':(' || p.User != q.User','')},
   'private-protocol':{'directory':('"feed":','"readChanges":'),'device':('"op": "feed"','"op": "readChanges"')}},
  'split':{
-  'accept-old':{'orders':('q.Versions[role] < 2','q.Versions[role] < 0')},
+  'accept-old':{'orders':('q.Versions[role] != 2','q.Versions[role] < 0')},
+  'accept-future':{'orders':('q.Versions[role] != 2','q.Versions[role] < 2')},
+  'ignore-replay-items':{role:('old.Kind == ev.Kind && maps.Equal(old.Items, ev.Items)','old.Kind == ev.Kind') for role in ('orders','stock')},
+  'change-replay-kind':{'dispatch':('old.Kind == q.Op &&','old.Kind != q.Op ||')},
   'order-stuck':{'orders':('r.record(ev)','_ = ev')},
   'missing-parcel':{'dispatch':('parcels[k] = v.Items','_ = k')},
   'stock-no-release':{'stock':('s.credit(ev.Items)','_ = ev.Items')},

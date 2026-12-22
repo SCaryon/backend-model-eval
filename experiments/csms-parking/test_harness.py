@@ -70,6 +70,23 @@ func TestPublishedFixture(t *testing.T) {
             _, stdout, stderr = grade.run_go_tests_local(d, "./internal/parkingcheck")
             tests = grade.parse_go_test_json(stdout)["tests"]
             self.assertEqual(tests.get("TestPublishedFixture"), "pass", (stderr + stdout)[-1800:])
+            # The original project must still bill a full session when the
+            # parking extension is absent. It cannot implement the other cases.
+            self.assertEqual(tests.get("TestL1_WithinGraceNoParkingCharge/omitted"), "pass")
+            for case in ("stationPause", "serverClock"):
+                self.assertEqual(tests.get("TestL2_OfflineBackfillHistoricalTimestamps/" + case), "fail")
+            for case in ("invalidKeepsRate", "free", "freeAfterRestart"):
+                self.assertEqual(tests.get("TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit/" + case), "fail")
+
+    def test_subtest_diagnostic_is_kept_in_scored_parent(self):
+        parent = "TestL1_WithinGraceNoParkingCharge"
+        rows = [
+            dict(Action="output", Test=parent + "/zero", Output="wrong TIME charge\n"),
+            dict(Action="fail", Test=parent + "/zero"),
+            dict(Action="fail", Test=parent),
+        ]
+        report = grade.parse_go_test_json("\n".join(map(json.dumps, rows)))
+        self.assertEqual(report["failures"], {parent: "wrong TIME charge"})
 
     def test_credit_contract_positive_and_negative_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
