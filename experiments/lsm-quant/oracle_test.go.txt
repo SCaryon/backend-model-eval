@@ -1,0 +1,758 @@
+package lsmcheck_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"lsmquant.eval/internal/engine"
+)
+
+type refRecord struct {
+	seq     uint64
+	deleted bool
+	metric  int64
+	payload []byte
+}
+
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+func expectedRange(ref map[string]refRecord, startKey, endKey []byte) engine.RangeStats {
+	var st engine.RangeStats
+	for k, r := range ref {
+		if r.deleted || r.seq == 0 {
+			continue
+		}
+		kb := []byte(k)
+		if len(startKey) > 0 && bytes.Compare(kb, startKey) < 0 {
+			continue
+		}
+		if len(endKey) > 0 && bytes.Compare(kb, endKey) >= 0 {
+			continue
+		}
+		st.Count++
+		st.Sum += r.metric
+		if st.MinKey == nil || bytes.Compare(kb, st.MinKey) < 0 {
+			st.MinKey = cloneBytes(kb)
+		}
+		if st.MaxKey == nil || bytes.Compare(kb, st.MaxKey) > 0 {
+			st.MaxKey = cloneBytes(kb)
+		}
+	}
+	return st
+}
+
+func TestL0_LWWZombieResurrectionAndRangeSemantics(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := engine.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// 1. Slice aliasing isolation check
+	kbuf := []byte("alias/key/01")
+	pbuf := []byte("original-payload-bytes")
+	if err := eng.Put(kbuf, 100, pbuf, 5); err != nil {
+		t.Fatalf("Put alias: %v", err)
+	}
+	kbuf[0] ^= 0xff
+	pbuf[0] ^= 0xff
+	m, gotP, gotSeq, ok, err := eng.Get([]byte("alias/key/01"))
+	if err != nil || !ok || m != 100 || gotSeq != 5 || string(gotP) != "original-payload-bytes" {
+		t.Fatalf("input slice mutation leaked into engine: ok=%v m=%d seq=%d p=%q err=%v", ok, m, gotSeq, gotP, err)
+	}
+	gotP[0] ^= 0xff
+	_, gotP2, _, ok2, _ := eng.Get([]byte("alias/key/01"))
+	if !ok2 || string(gotP2) != "original-payload-bytes" {
+		t.Fatalf("returned slice mutation leaked into engine: %q", gotP2)
+	}
+
+	// 2. Explicit pre-delete tombstone & zombie resurrection traps
+	if err := eng.Delete([]byte("trap/pre-deleted"), 10); err != nil {
+		t.Fatalf("pre-delete: %v", err)
+	}
+	// Stale Put with seq <= 10 must NOT resurrect pre-deleted key!
+	if err := eng.Put([]byte("trap/pre-deleted"), 999, []byte("zombie"), 9); err != nil {
+		t.Fatalf("stale put after pre-delete: %v", err)
+	}
+	if err := eng.Put([]byte("trap/pre-deleted"), 999, []byte("zombie-eq"), 10); err != nil {
+		t.Fatalf("equal-seq put after pre-delete: %v", err)
+	}
+	if _, _, _, found, err := eng.Get([]byte("trap/pre-deleted")); err != nil || found {
+		t.Fatalf("zombie resurrection on pre-deleted key! found=%v err=%v", found, err)
+	}
+	// Higher seq=11 MUST resurrect it
+	if err := eng.Put([]byte("trap/pre-deleted"), 77, []byte("reborn"), 11); err != nil {
+		t.Fatalf("resurrect put: %v", err)
+	}
+	if gm, gp, gs, found, err := eng.Get([]byte("trap/pre-deleted")); err != nil || !found || gm != 77 || gs != 11 || string(gp) != "reborn" {
+		t.Fatalf("expected reborn key: found=%v m=%d seq=%d p=%q err=%v", found, gm, gs, gp, err)
+	}
+
+	// 3. Randomized out-of-order LWW + Delete fuzz against ground-truth map
+	ref := map[string]refRecord{
+		"alias/key/01":     {seq: 5, metric: 100, payload: []byte("original-payload-bytes")},
+		"trap/pre-deleted": {seq: 11, metric: 77, payload: []byte("reborn")},
+	}
+	rng := rand.New(rand.NewSource(20261222))
+	keys := make([]string, 320)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("acct/%02d/item/%04d", i%16, i)
+	}
+	for step := 0; step < 3500; step++ {
+		k := keys[rng.Intn(len(keys))]
+		seq := uint64(1 + rng.Intn(28))
+		isDel := rng.Intn(10) < 3
+		cur := ref[k]
+		if isDel {
+			if err := eng.Delete([]byte(k), seq); err != nil {
+				t.Fatalf("step %d Delete(%s, %d): %v", step, k, seq, err)
+			}
+			if seq > cur.seq {
+				ref[k] = refRecord{seq: seq, deleted: true}
+			}
+		} else {
+			metric := int64(rng.Intn(20000) - 8000)
+			pl := make([]byte, rng.Intn(300))
+			for j := range pl {
+				pl[j] = byte(rng.Intn(251))
+			}
+			if err := eng.Put([]byte(k), metric, pl, seq); err != nil {
+				t.Fatalf("step %d Put(%s, %d): %v", step, k, seq, err)
+			}
+			if seq > cur.seq {
+				ref[k] = refRecord{seq: seq, deleted: false, metric: metric, payload: pl}
+			}
+		}
+	}
+
+	// Verify every key via Get
+	for _, k := range keys {
+		exp := ref[k]
+		gm, gp, gs, found, err := eng.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if exp.seq == 0 || exp.deleted {
+			if found {
+				t.Fatalf("key %s expected absent/deleted (seq=%d del=%v), got found=true seq=%d", k, exp.seq, exp.deleted, gs)
+			}
+		} else {
+			if !found || gm != exp.metric || gs != exp.seq || !bytes.Equal(gp, exp.payload) {
+				t.Fatalf("key %s mismatch: got(found=%v,m=%d,seq=%d,len=%d) want(m=%d,seq=%d,len=%d)", k, found, gm, gs, len(gp), exp.metric, exp.seq, len(exp.payload))
+			}
+		}
+	}
+
+	// Verify 60 range queries (including nil bounds, empty intervals, exact singletons)
+	bounds := [][]byte{nil, []byte(""), []byte("acct/00/"), []byte("acct/04/item/0080"), []byte("acct/09/"), []byte("acct/15/item/0319"), []byte("zzzz")}
+	for _, s := range bounds {
+		for _, e := range bounds {
+			got, err := eng.RangeAggregate(s, e)
+			if err != nil {
+				t.Fatalf("RangeAggregate(%q, %q): %v", s, e, err)
+			}
+			want := expectedRange(ref, s, e)
+			if got.Count != want.Count || got.Sum != want.Sum || !bytes.Equal(got.MinKey, want.MinKey) || !bytes.Equal(got.MaxKey, want.MaxKey) {
+				t.Fatalf("RangeAggregate(%q, %q) mismatch:\n got=%+v (min=%q max=%q)\nwant=%+v (min=%q max=%q)",
+					s, e, got, got.MinKey, got.MaxKey, want, want.MinKey, want.MaxKey)
+			}
+		}
+	}
+}
+
+func copyDirSnapshot(t *testing.T, src string) string {
+	t.Helper()
+	dst := t.TempDir()
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, 0o644)
+	})
+	if err != nil {
+		t.Fatalf("copyDirSnapshot: %v", err)
+	}
+	return dst
+}
+
+func largestRegularFile(t *testing.T, dir string) string {
+	t.Helper()
+	var best string
+	var bestSize int64 = -1
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err == nil && info.Size() > bestSize {
+			bestSize = info.Size()
+			best = p
+		}
+		return nil
+	})
+	if best == "" || bestSize <= 0 {
+		t.Fatalf("engine wrote no non-empty persistent files into dir after Sync()")
+	}
+	return best
+}
+
+func TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := engine.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const numKeys = 600
+	var wg sync.WaitGroup
+	// 4 concurrent writers + 4 concurrent readers under -race
+	for w := 0; w < 4; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(int64(9100 + w)))
+			for i := 0; i < 600; i++ {
+				kIdx := r.Intn(numKeys)
+				key := []byte(fmt.Sprintf("conc/key/%04d", kIdx))
+				seq := uint64(1 + r.Intn(40))
+				if r.Intn(5) == 0 {
+					if err := eng.Delete(key, seq); err != nil {
+						t.Errorf("concurrent Delete: %v", err)
+						return
+					}
+				} else {
+					pl := []byte(fmt.Sprintf("val-k%04d-s%d", kIdx, seq))
+					if err := eng.Put(key, int64(kIdx*10+int(seq)), pl, seq); err != nil {
+						t.Errorf("concurrent Put: %v", err)
+						return
+					}
+				}
+				if i%150 == 0 {
+					if err := eng.Sync(); err != nil {
+						t.Errorf("concurrent Sync: %v", err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	for rd := 0; rd < 4; rd++ {
+		rd := rd
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(int64(7700 + rd)))
+			for i := 0; i < 500; i++ {
+				kIdx := r.Intn(numKeys)
+				key := []byte(fmt.Sprintf("conc/key/%04d", kIdx))
+				if _, _, _, _, err := eng.Get(key); err != nil {
+					t.Errorf("concurrent Get: %v", err)
+					return
+				}
+				if i%25 == 0 {
+					if _, err := eng.RangeAggregate([]byte("conc/key/0100"), []byte("conc/key/0400")); err != nil {
+						t.Errorf("concurrent RangeAggregate: %v", err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if t.Failed() {
+		_ = eng.Close()
+		return
+	}
+
+	// Plant an explicit high-seq tombstone before Sync to verify tombstone seq survives crash recovery
+	tombKey := []byte("conc/tombstone-survivor")
+	if err := eng.Put(tombKey, 500, []byte("before-del"), 45); err != nil {
+		t.Fatalf("Put tombKey: %v", err)
+	}
+	if err := eng.Delete(tombKey, 50); err != nil {
+		t.Fatalf("Delete tombKey: %v", err)
+	}
+
+	if err := eng.Sync(); err != nil {
+		t.Fatalf("final Sync: %v", err)
+	}
+
+	// Snapshot ground-truth directly from engine right after Sync (BEFORE Close, simulating hard power loss!)
+	committed := make(map[string]refRecord, numKeys)
+	for i := 0; i < numKeys; i++ {
+		k := fmt.Sprintf("conc/key/%04d", i)
+		m, p, s, ok, err := eng.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("post-sync Get(%s): %v", k, err)
+		}
+		if ok {
+			committed[k] = refRecord{seq: s, metric: m, payload: p}
+		} else {
+			committed[k] = refRecord{deleted: true}
+		}
+	}
+	wantAll, err := eng.RangeAggregate(nil, nil)
+	if err != nil || wantAll.Count == 0 {
+		t.Fatalf("post-sync RangeAggregate empty or failed: count=%d err=%v", wantAll.Count, err)
+	}
+
+	// Copy raw disk directory WHILE engine is still open (simulating kill -9 right after Sync)
+	crashSnapGarbage := copyDirSnapshot(t, dir)
+	// Inject a 19-byte torn-write garbage tail onto the largest data/WAL file!
+	victimFile := largestRegularFile(t, crashSnapGarbage)
+	f, err := os.OpenFile(victimFile, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open victim file: %v", err)
+	}
+	_, _ = f.Write([]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x13, 0x7f, 0xaa, 0x55, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xfe})
+	_ = f.Close()
+
+	// Also append unsynced writes and truncate tail by 9 bytes in a second crash copy
+	for u := 0; u < 40; u++ {
+		_ = eng.Put([]byte(fmt.Sprintf("unsynced/tail/%03d", u)), 12345, bytes.Repeat([]byte("U"), 200), 99)
+	}
+	crashSnapTrunc := copyDirSnapshot(t, dir)
+	victimTrunc := largestRegularFile(t, crashSnapTrunc)
+	if info, err := os.Stat(victimTrunc); err == nil && info.Size() > 16 {
+		_ = os.Truncate(victimTrunc, info.Size()-9)
+	}
+	_ = eng.Close()
+
+	// Recover from torn-write garbage tail snapshot and verify 100% synced state + tombstone seq durability!
+	rec1, err := engine.Open(crashSnapGarbage)
+	if err != nil {
+		t.Fatalf("Open after torn-write garbage tail failed: %v", err)
+	}
+	defer func() { _ = rec1.Close() }()
+
+	gotAll, err := rec1.RangeAggregate(nil, nil)
+	if err != nil || gotAll.Count != wantAll.Count || gotAll.Sum != wantAll.Sum || !bytes.Equal(gotAll.MinKey, wantAll.MinKey) || !bytes.Equal(gotAll.MaxKey, wantAll.MaxKey) {
+		t.Fatalf("recovered RangeAggregate mismatch after torn-write:\n got=%+v\nwant=%+v (err=%v)", gotAll, wantAll, err)
+	}
+	for i := 0; i < numKeys; i++ {
+		k := fmt.Sprintf("conc/key/%04d", i)
+		exp := committed[k]
+		gm, gp, gs, ok, err := rec1.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("recovered Get(%s): %v", k, err)
+		}
+		if exp.deleted {
+			if ok {
+				t.Fatalf("recovered key %s unexpectedly resurrected", k)
+			}
+		} else if !ok || gm != exp.metric || gs != exp.seq || !bytes.Equal(gp, exp.payload) {
+			t.Fatalf("recovered key %s mismatch: got(ok=%v,m=%d,s=%d) want(m=%d,s=%d)", k, ok, gm, gs, exp.metric, exp.seq)
+		}
+	}
+	// Verify tombstone seq=50 survived restart: stale Put(seq=48) must STILL be rejected!
+	if err := rec1.Put(tombKey, 9999, []byte("zombie-after-crash"), 48); err != nil {
+		t.Fatalf("stale Put on recovered tombstone: %v", err)
+	}
+	if _, _, _, found, err := rec1.Get(tombKey); err != nil || found {
+		t.Fatalf("tombstone seq lost across crash recovery! stale seq=48 resurrected seq=50 deleted key")
+	}
+
+	// Recover from truncated unsynced tail snapshot: must open cleanly without returning corrupted frames
+	rec2, err := engine.Open(crashSnapTrunc)
+	if err != nil {
+		t.Fatalf("Open after truncated unsynced tail failed: %v", err)
+	}
+	defer func() { _ = rec2.Close() }()
+	for u := 0; u < 40; u++ {
+		_, gp, _, ok, err := rec2.Get([]byte(fmt.Sprintf("unsynced/tail/%03d", u)))
+		if err != nil {
+			t.Fatalf("rec2 Get unsynced/%03d returned error: %v", u, err)
+		}
+		if ok && !bytes.Equal(gp, bytes.Repeat([]byte("U"), 200)) {
+			t.Fatalf("rec2 exposed corrupted partial payload of len %d", len(gp))
+		}
+	}
+}
+
+type benchReport struct {
+	Tier             int     `json:"tier"`
+	MemoryOK         bool    `json:"memoryOk"`
+	PeakHeapAllocMiB float64 `json:"peakHeapAllocMiB"`
+	PeakHeapInuseMiB float64 `json:"peakHeapInuseMiB"`
+	OpsPerSec        float64 `json:"opsPerSec"`
+	GetP50Us         float64 `json:"getP50Us"`
+	GetP99Us         float64 `json:"getP99Us"`
+	RangeP99Us       float64 `json:"rangeP99Us"`
+	WriteSec         float64 `json:"writeSec"`
+	QuerySec         float64 `json:"querySec"`
+}
+
+func makeBenchKey(buf []byte, idx int) []byte {
+	// Deterministic non-sequential bucketed 24-byte key: "k/<4-hex-bucket>/<16-hex>"
+	h := uint64(idx)*0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	bucket := uint16(h >> 48)
+	return fmt.Appendf(buf[:0], "k/%04x/%016x", bucket, uint64(idx))
+}
+
+func fillPayload(dst []byte, pool []byte, idx int, seq uint64) {
+	off := (idx * 37) % (len(pool) - len(dst))
+	copy(dst, pool[off:off+len(dst)])
+	binary.LittleEndian.PutUint64(dst[:8], uint64(idx)^0xa5a5a5a55a5a5a5a)
+	binary.LittleEndian.PutUint64(dst[len(dst)-8:], seq*0x517cc1b727220a95)
+}
+
+func TestL1ToL4_MemoryCappedTieredBenchmark(t *testing.T) {
+	if os.Getenv("LSM_BENCH_RUN") != "1" {
+		t.Skip("benchmark runs exclusively in non-race stage B (LSM_BENCH_RUN=1)")
+	}
+
+	const (
+		distinctKeys   = 140000
+		updateOps      = 10000
+		deleteOps      = 10000
+		payloadBytes   = 576 // 140,000 * (24 + 576) = ~84 MiB raw uncompressible data > 52 MiB HeapInuse limit
+		getQueries     = 60000
+		rangeQueries   = 1000
+		heapInuseLimit = 52 << 20 // 52 MiB hard Go heap in-use limit (container cap 64 MiB)
+		softMemLimit   = 44 << 20 // 44 MiB runtime GC target
+	)
+
+	// Pre-allocate tiny 128 KiB entropy pool & compact 1.1 MiB ground-truth state array BEFORE measuring
+	entropyPool := make([]byte, 128<<10)
+	rng := rand.New(rand.NewSource(0x20261222))
+	_, _ = rng.Read(entropyPool)
+	// Compact truth per keyIdx: >0 means alive at seq, <0 means deleted at -seq
+	truthSeq := make([]int8, distinctKeys)
+
+	runtime.GC()
+	prevLimit := debug.SetMemoryLimit(softMemLimit)
+	defer debug.SetMemoryLimit(prevLimit)
+
+	var peakAlloc atomic.Uint64
+	var peakInuse atomic.Uint64
+	stopSampler := make(chan struct{})
+	samplerDone := make(chan struct{})
+	go func() {
+		defer close(samplerDone)
+		var ms runtime.MemStats
+		tk := time.NewTicker(3 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopSampler:
+				return
+			case <-tk.C:
+				runtime.ReadMemStats(&ms)
+				for {
+					cur := peakAlloc.Load()
+					if ms.HeapAlloc <= cur || peakAlloc.CompareAndSwap(cur, ms.HeapAlloc) {
+						break
+					}
+				}
+				for {
+					cur := peakInuse.Load()
+					if ms.HeapInuse <= cur || peakInuse.CompareAndSwap(cur, ms.HeapInuse) {
+						break
+					}
+				}
+			}
+		}
+	}()
+
+	checkPeak := func() {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapInuse > heapInuseLimit {
+			// Give GC one immediate chance in case of transient garbage before declaring hard violation
+			runtime.GC()
+			runtime.ReadMemStats(&ms)
+		}
+		if ms.HeapAlloc > peakAlloc.Load() {
+			peakAlloc.Store(ms.HeapAlloc)
+		}
+		if ms.HeapInuse > peakInuse.Load() {
+			peakInuse.Store(ms.HeapInuse)
+		}
+	}
+
+	dir := t.TempDir()
+	eng, err := engine.Open(dir)
+	if err != nil {
+		close(stopSampler)
+		<-samplerDone
+		t.Fatalf("Open: %v", err)
+	}
+
+	keyBuf := make([]byte, 0, 32)
+	valBuf := make([]byte, payloadBytes)
+	verifyBuf := make([]byte, payloadBytes)
+
+	tWriteStart := time.Now()
+	// 1. 140,000 distinct inserts in pseudo-random key order (stride coprime to distinctKeys)
+	const stride = 86599 // gcd(86599, 140000) == 1
+	idx := 17
+	for i := 0; i < distinctKeys; i++ {
+		idx = (idx + stride) % distinctKeys
+		keyBuf = makeBenchKey(keyBuf, idx)
+		fillPayload(valBuf, entropyPool, idx, 2)
+		metric := int64((idx%1000)-400)*3 + 2
+		if err := eng.Put(keyBuf, metric, valBuf, 2); err != nil {
+			close(stopSampler)
+			<-samplerDone
+			_ = eng.Close()
+			t.Fatalf("Put(%d): %v", idx, err)
+		}
+		truthSeq[idx] = 2
+		if i%20000 == 19999 {
+			checkPeak()
+		}
+	}
+
+	// 2. 10,000 updates (half fresh seq=4, half stale seq=1 which MUST be ignored!)
+	for i := 0; i < updateOps; i++ {
+		kIdx := (i * 131) % distinctKeys
+		keyBuf = makeBenchKey(keyBuf, kIdx)
+		if i%2 == 0 {
+			fillPayload(valBuf, entropyPool, kIdx, 4)
+			metric := int64((kIdx%1000)-400)*3 + 4
+			if err := eng.Put(keyBuf, metric, valBuf, 4); err != nil {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("update Put: %v", err)
+			}
+			truthSeq[kIdx] = 4
+		} else {
+			fillPayload(valBuf, entropyPool, kIdx, 1)
+			if err := eng.Put(keyBuf, 999999, valBuf, 1); err != nil {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("stale Put: %v", err)
+			}
+		}
+	}
+
+	// 3. 10,000 deletes (8,000 fresh seq=5 tombstones, 2,000 stale seq=1 deletes which MUST be ignored!)
+	for i := 0; i < deleteOps; i++ {
+		kIdx := (i*97 + 13) % distinctKeys
+		keyBuf = makeBenchKey(keyBuf, kIdx)
+		if i%5 != 0 {
+			if err := eng.Delete(keyBuf, 5); err != nil {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("Delete seq=5: %v", err)
+			}
+			truthSeq[kIdx] = -5
+		} else {
+			if err := eng.Delete(keyBuf, 1); err != nil {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("stale Delete seq=1: %v", err)
+			}
+		}
+	}
+
+	if err := eng.Sync(); err != nil {
+		close(stopSampler)
+		<-samplerDone
+		_ = eng.Close()
+		t.Fatalf("Sync: %v", err)
+	}
+	writeSec := time.Since(tWriteStart).Seconds()
+	checkPeak()
+
+	// 4. Point Get + RangeAggregate mixed query benchmark
+	getLatNs := make([]int64, getQueries)
+	rangeLatNs := make([]int64, rangeQueries)
+	startBuf := make([]byte, 0, 32)
+	endBuf := make([]byte, 0, 32)
+
+	tQueryStart := time.Now()
+	for q := 0; q < getQueries; q++ {
+		t0 := time.Now()
+		if q%3 == 2 {
+			// Negative lookup (non-existent key)
+			keyBuf = fmt.Appendf(keyBuf[:0], "k/%04x/ffffffff%08x", uint16(q*257), uint32(q))
+			_, _, _, found, err := eng.Get(keyBuf)
+			getLatNs[q] = time.Since(t0).Nanoseconds()
+			if err != nil || found {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("negative Get unexpectedly found or failed: found=%v err=%v", found, err)
+			}
+		} else {
+			kIdx := (q * 7919) % distinctKeys
+			keyBuf = makeBenchKey(keyBuf, kIdx)
+			gm, gp, gs, found, err := eng.Get(keyBuf)
+			getLatNs[q] = time.Since(t0).Nanoseconds()
+			if err != nil {
+				close(stopSampler)
+				<-samplerDone
+				_ = eng.Close()
+				t.Fatalf("Get(%d) err: %v", kIdx, err)
+			}
+			st := truthSeq[kIdx]
+			if st < 0 {
+				if found {
+					close(stopSampler)
+					<-samplerDone
+					_ = eng.Close()
+					t.Fatalf("deleted key %d returned found=true", kIdx)
+				}
+			} else {
+				wantSeq := uint64(st)
+				wantMetric := int64((kIdx%1000)-400)*3 + int64(wantSeq)
+				if !found || gm != wantMetric || gs != wantSeq || len(gp) != payloadBytes {
+					close(stopSampler)
+					<-samplerDone
+					_ = eng.Close()
+					t.Fatalf("Get(%d) mismatch: found=%v m=%d/%d seq=%d/%d len=%d", kIdx, found, gm, wantMetric, gs, wantSeq, len(gp))
+				}
+				if q%50 == 0 {
+					fillPayload(verifyBuf, entropyPool, kIdx, wantSeq)
+					if !bytes.Equal(gp, verifyBuf) {
+						close(stopSampler)
+						<-samplerDone
+						_ = eng.Close()
+						t.Fatalf("Get(%d) payload bytes corrupted", kIdx)
+					}
+				}
+			}
+		}
+	}
+
+	for rq := 0; rq < rangeQueries; rq++ {
+		bStart := uint16((rq * 73) & 0xffff)
+		span := uint16(32 + (rq%4)*64) // ~50 to ~500 keys per range scan
+		if uint32(bStart)+uint32(span) > 0xffff {
+			bStart = 0xff00
+			span = 0x00fe
+		}
+		startBuf = fmt.Appendf(startBuf[:0], "k/%04x/", bStart)
+		endBuf = fmt.Appendf(endBuf[:0], "k/%04x/", bStart+span)
+		t0 := time.Now()
+		st, err := eng.RangeAggregate(startBuf, endBuf)
+		rangeLatNs[rq] = time.Since(t0).Nanoseconds()
+		if err != nil {
+			close(stopSampler)
+			<-samplerDone
+			_ = eng.Close()
+			t.Fatalf("RangeAggregate(%q, %q): %v", startBuf, endBuf, err)
+		}
+		if st.Count > 0 && (bytes.Compare(st.MinKey, startBuf) < 0 || bytes.Compare(st.MaxKey, endBuf) >= 0) {
+			close(stopSampler)
+			<-samplerDone
+			_ = eng.Close()
+			t.Fatalf("RangeAggregate bounds violated: [%q, %q) got min=%q max=%q", startBuf, endBuf, st.MinKey, st.MaxKey)
+		}
+	}
+	querySec := time.Since(tQueryStart).Seconds()
+	checkPeak()
+
+	close(stopSampler)
+	<-samplerDone
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 5. Reopen & verify exact global Count + Sum across all 140,000 keys!
+	reopened, err := engine.Open(dir)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	var expCount uint64
+	var expSum int64
+	for kIdx, st := range truthSeq {
+		if st > 0 {
+			expCount++
+			expSum += int64((kIdx%1000)-400)*3 + int64(st)
+		}
+	}
+	fullStats, err := reopened.RangeAggregate(nil, nil)
+	if err != nil || fullStats.Count != expCount || fullStats.Sum != expSum {
+		t.Fatalf("reopened full RangeAggregate mismatch: got(count=%d,sum=%d) want(count=%d,sum=%d) err=%v",
+			fullStats.Count, fullStats.Sum, expCount, expSum, err)
+	}
+
+	sort.Slice(getLatNs, func(i, j int) bool { return getLatNs[i] < getLatNs[j] })
+	sort.Slice(rangeLatNs, func(i, j int) bool { return rangeLatNs[i] < rangeLatNs[j] })
+
+	totalWeightedOps := float64(distinctKeys + updateOps + deleteOps + getQueries + rangeQueries*20)
+	totalSec := writeSec + querySec
+	opsPerSec := totalWeightedOps / totalSec
+	getP50Us := float64(getLatNs[len(getLatNs)*50/100]) / 1000.0
+	getP99Us := float64(getLatNs[len(getLatNs)*99/100]) / 1000.0
+	rangeP99Us := float64(rangeLatNs[len(rangeLatNs)*99/100]) / 1000.0
+	pAllocMiB := float64(peakAlloc.Load()) / (1024.0 * 1024.0)
+	pInuseMiB := float64(peakInuse.Load()) / (1024.0 * 1024.0)
+	memOK := peakInuse.Load() <= heapInuseLimit
+
+	tier := 0
+	if memOK {
+		tier = 1
+		if opsPerSec >= 12000 && getP99Us <= 2000 {
+			tier = 2
+		}
+		if tier == 2 && opsPerSec >= 45000 && getP99Us <= 400 {
+			tier = 3
+		}
+		if tier == 3 && opsPerSec >= 110000 && getP99Us <= 120 {
+			tier = 4
+		}
+	}
+
+	rep := benchReport{
+		Tier:             tier,
+		MemoryOK:         memOK,
+		PeakHeapAllocMiB: pAllocMiB,
+		PeakHeapInuseMiB: pInuseMiB,
+		OpsPerSec:        opsPerSec,
+		GetP50Us:         getP50Us,
+		GetP99Us:         getP99Us,
+		RangeP99Us:       rangeP99Us,
+		WriteSec:         writeSec,
+		QuerySec:         querySec,
+	}
+	rawJSON, _ := json.Marshal(rep)
+	fmt.Printf("BENCH_RESULT %s\n", string(rawJSON))
+	if !memOK {
+		t.Fatalf("MEMORY_LIMIT_EXCEEDED: peak HeapInuse %.2f MiB > 52.00 MiB hard ceiling (HeapAlloc %.2f MiB)", pInuseMiB, pAllocMiB)
+	}
+}

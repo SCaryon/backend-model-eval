@@ -1,0 +1,777 @@
+package ghostcheck_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wolffseb/cli-cpms/internal/config"
+	"github.com/wolffseb/cli-cpms/internal/core"
+	"github.com/wolffseb/cli-cpms/internal/ocpi"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/cdrs"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/credentials"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/sessions"
+	v16 "github.com/wolffseb/cli-cpms/internal/ocpp/v16"
+	"github.com/wolffseb/cli-cpms/internal/state"
+)
+
+const ghostCP = "ALP-HYC-001"
+const numEVSEs = 16
+
+func buildStationYAML() string {
+	var b strings.Builder
+	b.WriteString(`
+chargers:
+  - id: ALP-HYC-001
+    heartbeat_interval: 60s
+auth:
+  default_id_tag: 04A1B2C3D4
+location:
+  id: SITE-GHOST
+  name: Ghost Verification Hub
+  address: Friedrichstr 10
+  city: Berlin
+  postal_code: "10117"
+  country: DEU
+  time_zone: Europe/Berlin
+  coordinates:
+    latitude: "52.520000"
+    longitude: "13.388000"
+  evses:
+`)
+	for i := 1; i <= numEVSEs; i++ {
+		fmt.Fprintf(&b, `    - uid: EVSE-%02d
+      evse_id: DE*EXA*E%02d
+      ocpp_connector_id: %d
+      connectors:
+        - id: "1"
+          standard: IEC_62196_T2
+          format: CABLE
+          power_type: AC_3_PHASE
+          max_voltage: 400
+          max_amperage: 32
+`, i, i, i)
+	}
+	b.WriteString(`ocpi:
+  country_code: DE
+  party_id: EXA
+  currency: EUR
+  public_base_url: https://cpms.test
+  token_a: "fixture-token-a"
+  push:
+    debounce: 5ms
+    max_retries: 6
+  tariff:
+    id: T-GHOST
+    energy_price: "0.40"
+    vat: "19"
+`)
+	return b.String()
+}
+
+type delayedStore struct {
+	inner   *state.Store
+	delayNs atomic.Int64
+}
+
+func (d *delayedStore) Get() state.State {
+	return d.inner.Get()
+}
+
+func (d *delayedStore) Update(fn func(*state.State) error) error {
+	if ns := d.delayNs.Load(); ns > 0 {
+		time.Sleep(time.Duration(ns))
+	}
+	return d.inner.Update(fn)
+}
+
+type capturedReq struct {
+	Method  string
+	Path    string
+	RawBody string
+	Err     string
+}
+
+type ghostEnv struct {
+	t          *testing.T
+	cfg        *config.Config
+	rawStore   *state.Store
+	storeWrap  *delayedStore
+	svc        *core.Service
+	ocppH      *v16.Handler
+	reg        *credentials.Registrar
+	sessSender *sessions.Sender
+	cdrSender  *cdrs.Sender
+	partnerSrv *httptest.Server
+	cancelPush context.CancelFunc
+
+	mu       sync.Mutex
+	captured []capturedReq
+	wireViol []string
+}
+
+func (g *ghostEnv) recordViolation(format string, args ...any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.wireViol = append(g.wireViol, fmt.Sprintf(format, args...))
+}
+
+func tokenForSlot(slot int) (tag string, tok core.CdrToken) {
+	tag = fmt.Sprintf("TAG-U%02d", slot)
+	tok = core.CdrToken{
+		CountryCode: "NL",
+		PartyID:     "MSP",
+		UID:         fmt.Sprintf("UID-U%02d", slot),
+		Type:        "RFID",
+		ContractID:  fmt.Sprintf("NL-MSP-C%02d", slot),
+	}
+	return tag, tok
+}
+
+func newGhostEnv(
+	t *testing.T,
+	partnerHook func(reqNum int, r *http.Request, body []byte) (delay time.Duration, httpStatus int),
+	httpClient *http.Client,
+	cdrReqTimeout time.Duration,
+) *ghostEnv {
+	t.Helper()
+	yamlPath := filepath.Join(t.TempDir(), "cpms.yaml")
+	if err := os.WriteFile(yamlPath, []byte(buildStationYAML()), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfg, err := config.Load(yamlPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	g := &ghostEnv{t: t, cfg: cfg}
+	var reqSeq atomic.Int64
+	g.partnerSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(reqSeq.Add(1))
+		raw, rdErr := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		var delay time.Duration
+		status := http.StatusOK
+		if partnerHook != nil {
+			delay, status = partnerHook(n, r, raw)
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		errStr := ""
+		if rdErr != nil {
+			errStr = rdErr.Error()
+		}
+		g.mu.Lock()
+		g.captured = append(g.captured, capturedReq{
+			Method:  r.Method,
+			Path:    r.URL.Path,
+			RawBody: string(raw),
+			Err:     errStr,
+		})
+		g.mu.Unlock()
+
+		// Immediate structural & cross-order URL-vs-Body consistency check on every received request
+		if len(raw) > 0 {
+			var payload map[string]any
+			if jErr := json.Unmarshal(raw, &payload); jErr != nil {
+				g.recordViolation("%s %s received torn/invalid JSON (%v): %q", r.Method, r.URL.Path, jErr, string(raw))
+			} else if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/sessions/") {
+				parts := strings.Split(strings.TrimRight(r.URL.Path, "/"), "/")
+				urlSessionID := parts[len(parts)-1]
+				bodyID, _ := payload["id"].(string)
+				if bodyID != urlSessionID {
+					g.recordViolation("CROSS-ORDER SESSION PUT: URL targets session %q but body carries id=%q (raw=%s)", urlSessionID, bodyID, string(raw))
+				}
+			}
+		}
+
+		if status == http.StatusOK || status == http.StatusCreated {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cdrs") {
+				w.Header().Set("Location", fmt.Sprintf("https://emsp.test/cdrs/%d", n))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"status_code":1000,"timestamp":%q}`, time.Now().UTC().Format(time.RFC3339))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"status_code":3000,"status_message":"busy","timestamp":%q}`, time.Now().UTC().Format(time.RFC3339))
+	}))
+	t.Cleanup(func() { g.partnerSrv.Close() })
+
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	rawStore, err := state.Open(stateFile)
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	regTime := time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC)
+	if err := rawStore.Update(func(st *state.State) error {
+		st.OCPI = &state.OCPIRegistration{
+			RegisteredAt: regTime,
+			TokenB:       "partner-token-b",
+			TokenC:       "our-token-c",
+			VersionsURL:  g.partnerSrv.URL + "/ocpi/versions",
+			Version:      "2.3.0",
+			Endpoints: []state.Endpoint{
+				{Identifier: "sessions", Role: string(ocpi.RoleReceiver), URL: g.partnerSrv.URL + "/ocpi/2.3.0/sessions"},
+				{Identifier: "cdrs", Role: string(ocpi.RoleReceiver), URL: g.partnerSrv.URL + "/ocpi/2.3.0/cdrs"},
+			},
+			Roles: []state.PartyRole{{CountryCode: "NL", PartyID: "MSP", Role: "EMSP"}},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed registration: %v", err)
+	}
+
+	g.rawStore = rawStore
+	g.storeWrap = &delayedStore{inner: rawStore}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	resolver := func(idTag string) (core.CdrToken, core.AuthMethod, bool) {
+		for slot := 1; slot <= 32; slot++ {
+			tag, tok := tokenForSlot(slot)
+			if strings.EqualFold(idTag, tag) {
+				return tok, core.AuthWhitelist, true
+			}
+		}
+		return core.CdrToken{}, "", false
+	}
+
+	g.svc = core.New(cfg, core.WithStore(g.storeWrap), core.WithLogger(logger), core.WithTokenResolver(resolver))
+	g.svc.Connected(ghostCP)
+	for slot := 1; slot <= 32; slot++ {
+		tag, _ := tokenForSlot(slot)
+		g.svc.AuthoriseTag(tag, 30*time.Minute)
+	}
+
+	g.ocppH = v16.NewHandler(cfg, g.svc, logger)
+	if httpClient == nil {
+		httpClient = g.partnerSrv.Client()
+	}
+	g.reg = credentials.New(credentials.Options{
+		Store:        rawStore,
+		TokenA:       "fixture-token-a",
+		CountryCode:  "DE",
+		PartyID:      "EXA",
+		BusinessName: "Ghost Eval CPO",
+		HTTP:         httpClient,
+		Log:          logger,
+	})
+
+	fastBackoff := func(int) time.Duration { return 12 * time.Millisecond }
+	g.sessSender, err = sessions.New(sessions.Options{
+		Config:       cfg,
+		Core:         g.svc,
+		Registration: g.reg,
+		Log:          logger,
+		Backoff:      fastBackoff,
+	})
+	if err != nil {
+		t.Fatalf("sessions.New: %v", err)
+	}
+	g.cdrSender, err = cdrs.New(cdrs.Options{
+		Config:         cfg,
+		Core:           g.svc,
+		Registration:   g.reg,
+		Log:            logger,
+		RequestTimeout: cdrReqTimeout,
+		Backoff:        fastBackoff,
+	})
+	if err != nil {
+		t.Fatalf("cdrs.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	g.cancelPush = cancel
+	g.sessSender.Start(ctx)
+	g.cdrSender.Start(ctx)
+	t.Cleanup(func() {
+		cancel()
+		wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer wcancel()
+		_ = g.sessSender.Wait(wctx)
+		_ = g.cdrSender.Wait(wctx)
+		g.svc.Close()
+	})
+	return g
+}
+
+func (g *ghostEnv) ocppCall(action string, payload map[string]any) map[string]any {
+	g.t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		g.t.Fatalf("marshal %s: %v", action, err)
+	}
+	res, rpcErr := g.ocppH.HandleCall(context.Background(), ghostCP, action, raw)
+	if rpcErr != nil {
+		g.t.Fatalf("OCPP %s error: %s (%s)", action, rpcErr.Code, rpcErr.Description)
+	}
+	b, _ := json.Marshal(res)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// TestGhost1 verifies multi-user concurrent session/CDR attribution & snapshot slice/pointer isolation.
+func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
+	g := newGhostEnv(t, nil, nil, 2*time.Second)
+
+	type expectedOrder struct {
+		slot       int
+		connector  int
+		tag        string
+		tok        core.CdrToken
+		txID       int
+		sessionID  string
+		totalWh    int
+		meterStart int
+	}
+
+	orders := make([]*expectedOrder, numEVSEs)
+	baseT := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+
+	// Concurrently start 16 charging sessions for 16 distinct users via TokenResolver,
+	// interleave 5 rounds of MeterValues + concurrent snapshot readers, and stop transactions.
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for r := 0; r < 3; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					snap := g.svc.Sessions()
+					for _, s := range snap {
+						if s.Token != nil {
+							_ = s.Token.UID
+						}
+						for _, p := range s.Periods {
+							_ = p.Energy()
+						}
+					}
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < numEVSEs; i++ {
+		i := i
+		slot := i + 1
+		tag, tok := tokenForSlot(slot)
+		ord := &expectedOrder{
+			slot:       slot,
+			connector:  slot,
+			tag:        tag,
+			tok:        tok,
+			meterStart: 10000 + slot*100,
+			totalWh:    slot * 750, // Unique total Wh per user!
+		}
+		orders[i] = ord
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tStart := baseT.Add(time.Duration(slot) * time.Millisecond)
+			res := g.ocppCall("StartTransaction", map[string]any{
+				"connectorId": ord.connector,
+				"idTag":       ord.tag,
+				"meterStart":  ord.meterStart,
+				"timestamp":   tStart.Format(time.RFC3339Nano),
+			})
+			ord.txID = int(res["transactionId"].(float64))
+			se, ok := g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(ord.txID))
+			if !ok {
+				t.Errorf("slot %d missing session for tx %d", slot, ord.txID)
+				return
+			}
+			ord.sessionID = se.ID
+
+			// 4 intermediate meter readings
+			for step := 1; step <= 4; step++ {
+				wh := ord.meterStart + (ord.totalWh*step)/5
+				g.ocppCall("MeterValues", map[string]any{
+					"connectorId":   ord.connector,
+					"transactionId": ord.txID,
+					"meterValue": []map[string]any{{
+						"timestamp": tStart.Add(time.Duration(step) * time.Minute).Format(time.RFC3339Nano),
+						"sampledValue": []map[string]any{
+							{"measurand": "Energy.Active.Import.Register", "unit": "Wh", "value": strconv.Itoa(wh)},
+							{"measurand": "Power.Active.Import", "unit": "W", "value": strconv.Itoa(7000 + slot*100)},
+						},
+					}},
+				})
+			}
+
+			g.ocppCall("StopTransaction", map[string]any{
+				"transactionId": ord.txID,
+				"idTag":         ord.tag,
+				"meterStop":     ord.meterStart + ord.totalWh,
+				"timestamp":     tStart.Add(6 * time.Minute).Format(time.RFC3339Nano),
+				"reason":        "Local",
+			})
+		}()
+	}
+	wg.Wait()
+	close(stopReaders)
+	readerWG.Wait()
+
+	// Wait for all 16 CDRs to be accepted by partner
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, rejected := g.svc.CDRCounts()
+		if pending == 0 && rejected == 0 && g.sessSender.Status().Pending == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	bySession := make(map[string]*expectedOrder, numEVSEs)
+	for _, ord := range orders {
+		bySession[ord.sessionID] = ord
+		se, ok := g.svc.Session(ord.sessionID)
+		if !ok {
+			t.Fatalf("missing completed session %s", ord.sessionID)
+		}
+		if se.Token == nil || se.Token.UID != ord.tok.UID || se.Token.ContractID != ord.tok.ContractID {
+			t.Fatalf("CROSS-USER TOKEN CORRUPTION on Session %s (EVSE-%02d): got token=%+v, want=%+v",
+				ord.sessionID, ord.connector, se.Token, ord.tok)
+		}
+		if se.EnergyWh != ord.totalWh {
+			t.Fatalf("Session %s energy mismatch: got %d Wh, want %d Wh", ord.sessionID, se.EnergyWh, ord.totalWh)
+		}
+	}
+
+	allCDRs := g.svc.CDRs()
+	if len(allCDRs) != numEVSEs {
+		t.Fatalf("expected %d sealed CDRs, got %d", numEVSEs, len(allCDRs))
+	}
+	for _, c := range allCDRs {
+		ord, ok := bySession[c.SessionID]
+		if !ok {
+			t.Fatalf("CDR %s references unknown session %s", c.ID, c.SessionID)
+		}
+		if c.Token.UID != ord.tok.UID || c.Token.ContractID != ord.tok.ContractID {
+			t.Fatalf("CROSS-USER CDR BILLING CORRUPTION on CDR %s (session %s): billed token=%+v, actual driver=%+v",
+				c.ID, c.SessionID, c.Token, ord.tok)
+		}
+		if c.TotalEnergyWh != ord.totalWh {
+			t.Fatalf("CDR %s energy mismatch: got %d Wh, want %d Wh", c.ID, c.TotalEnergyWh, ord.totalWh)
+		}
+		if c.Send.State != core.CDRAccepted {
+			t.Fatalf("CDR %s not delivered: state=%s err=%s", c.ID, c.Send.State, c.Send.LastError)
+		}
+	}
+
+	g.mu.Lock()
+	viols := append([]string(nil), g.wireViol...)
+	reqs := append([]capturedReq(nil), g.captured...)
+	g.mu.Unlock()
+	if len(viols) > 0 {
+		t.Fatalf("wire integrity violations:\n%s", strings.Join(viols, "\n"))
+	}
+
+	// Verify every wire PUT session & POST CDR matches its true owner
+	cdrDelivered := make(map[string]bool)
+	for _, rq := range reqs {
+		if rq.RawBody == "" {
+			continue
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil {
+			t.Fatalf("invalid wire JSON on %s %s: %v", rq.Method, rq.Path, err)
+		}
+		if rq.Method == http.MethodPut && strings.Contains(rq.Path, "/sessions/") {
+			sid, _ := body["id"].(string)
+			ord := bySession[sid]
+			if ord == nil {
+				t.Fatalf("wire PUT unknown session id %q", sid)
+			}
+			ct, _ := body["cdr_token"].(map[string]any)
+			if ct["uid"] != ord.tok.UID || ct["contract_id"] != ord.tok.ContractID {
+				t.Fatalf("wire PUT session %s carried wrong user token %v (want %s)", sid, ct, ord.tok.UID)
+			}
+		}
+		if rq.Method == http.MethodPost && strings.HasSuffix(rq.Path, "/cdrs") {
+			sid, _ := body["session_id"].(string)
+			ord := bySession[sid]
+			if ord == nil {
+				t.Fatalf("wire POST CDR unknown session_id %q: %s", sid, rq.RawBody)
+			}
+			ct, _ := body["cdr_token"].(map[string]any)
+			kwh, _ := body["total_energy"].(float64)
+			wantKWh := float64(ord.totalWh) / 1000.0
+			if ct["uid"] != ord.tok.UID || ct["contract_id"] != ord.tok.ContractID || math.Abs(kwh-wantKWh) > 1e-6 {
+				t.Fatalf("wire POST CDR cross-order mismatch for session %s: token=%v kwh=%v (want uid=%s kwh=%v)",
+					sid, ct, kwh, ord.tok.UID, wantKWh)
+			}
+			cdrDelivered[sid] = true
+		}
+	}
+	if len(cdrDelivered) != numEVSEs {
+		t.Fatalf("partner received only %d/%d distinct session CDRs", len(cdrDelivered), numEVSEs)
+	}
+}
+
+// TestGhost2 stresses concurrent client timeout cancellations + connection queueing + retries
+// to catch pooled buffer reuse (use-after-timeout) and detached goroutine leaks.
+func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
+	// Constrain MaxConnsPerHost so concurrent requests queue inside http.Transport while earlier ones time out!
+	tr := &http.Transport{
+		MaxConnsPerHost:     2,
+		MaxIdleConnsPerHost: 2,
+	}
+	defer tr.CloseIdleConnections()
+	httpClient := &http.Client{Transport: tr}
+
+	var slowPhase atomic.Bool
+	slowPhase.Store(true)
+
+	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
+		if slowPhase.Load() {
+			// Alternate 55ms (> 22ms CDR RequestTimeout) and 5ms to interleave timeouts with active reads!
+			if reqNum%2 == 1 {
+				return 55 * time.Millisecond, http.StatusOK
+			}
+			return 6 * time.Millisecond, http.StatusServiceUnavailable
+		}
+		return 2 * time.Millisecond, http.StatusOK
+	}
+
+	g := newGhostEnv(t, hook, httpClient, 22*time.Millisecond)
+	baseT := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+
+	sessionOwner := make(map[string]core.CdrToken)
+	var ownerMu sync.Mutex
+
+	// Start and complete 16 sessions rapidly so 16 CDR workers & 16 Session workers collide on the 2-conn transport
+	var wg sync.WaitGroup
+	for slot := 1; slot <= numEVSEs; slot++ {
+		slot := slot
+		tag, tok := tokenForSlot(slot)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t0 := baseT.Add(time.Duration(slot) * time.Millisecond)
+			res := g.ocppCall("StartTransaction", map[string]any{
+				"connectorId": slot,
+				"idTag":       tag,
+				"meterStart":  1000,
+				"timestamp":   t0.Format(time.RFC3339Nano),
+			})
+			txID := int(res["transactionId"].(float64))
+			if se, ok := g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(txID)); ok {
+				ownerMu.Lock()
+				sessionOwner[se.ID] = tok
+				ownerMu.Unlock()
+			}
+			for step := 1; step <= 3; step++ {
+				g.ocppCall("MeterValues", map[string]any{
+					"connectorId":   slot,
+					"transactionId": txID,
+					"meterValue": []map[string]any{{
+						"timestamp": t0.Add(time.Duration(step) * time.Minute).Format(time.RFC3339Nano),
+						"sampledValue": []map[string]any{
+							{"measurand": "Energy.Active.Import.Register", "unit": "Wh", "value": strconv.Itoa(1000 + slot*200*step)},
+						},
+					}},
+				})
+			}
+			g.ocppCall("StopTransaction", map[string]any{
+				"transactionId": txID,
+				"idTag":         tag,
+				"meterStop":     1000 + slot*800,
+				"timestamp":     t0.Add(5 * time.Minute).Format(time.RFC3339Nano),
+				"reason":        "Local",
+			})
+		}()
+	}
+	wg.Wait()
+
+	// Let timeout/retry collisions churn for 350ms, then restore healthy partner speed
+	time.Sleep(350 * time.Millisecond)
+	slowPhase.Store(false)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, _ := g.svc.CDRCounts()
+		if pending == 0 && g.sessSender.Status().Pending == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	g.mu.Lock()
+	viols := append([]string(nil), g.wireViol...)
+	reqs := append([]capturedReq(nil), g.captured...)
+	g.mu.Unlock()
+	if len(viols) > 0 {
+		t.Fatalf("payload corruption / cross-order violations under timeout churn:\n%s", strings.Join(viols, "\n"))
+	}
+
+	for _, rq := range reqs {
+		if rq.RawBody == "" {
+			continue
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(rq.RawBody), &body); err != nil {
+			t.Fatalf("corrupted JSON arrived on wire (%s %s): %v raw=%q", rq.Method, rq.Path, err, rq.RawBody)
+		}
+		if rq.Method == http.MethodPost && strings.HasSuffix(rq.Path, "/cdrs") {
+			sid, _ := body["session_id"].(string)
+			ownerMu.Lock()
+			wantTok, ok := sessionOwner[sid]
+			ownerMu.Unlock()
+			if !ok {
+				t.Fatalf("CDR arrived with unknown/corrupted session_id=%q raw=%s", sid, rq.RawBody)
+			}
+			ct, _ := body["cdr_token"].(map[string]any)
+			if ct["uid"] != wantTok.UID || ct["contract_id"] != wantTok.ContractID {
+				t.Fatalf("CDR cross-order buffer overwrite: session %s had token %v, want %s", sid, ct, wantTok.UID)
+			}
+		}
+	}
+
+	pending, rejected := g.svc.CDRCounts()
+	if pending != 0 || rejected != 0 {
+		t.Fatalf("after partner recovery expected 0 pending & 0 rejected CDRs, got pending=%d rejected=%d", pending, rejected)
+	}
+}
+
+// TestGhost3 verifies fault isolation: a 180ms slow partner and 18ms disk flush
+// must neither serialize concurrent session pushes nor block charger OCPP MeterValues/StatusNotification hot paths.
+func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
+	var putReceived atomic.Int32
+	allPutDone := make(chan struct{})
+	var closeOnce sync.Once
+
+	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
+		time.Sleep(180 * time.Millisecond)
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/sessions/") {
+			if int(putReceived.Add(1)) >= numEVSEs {
+				closeOnce.Do(func() { close(allPutDone) })
+			}
+		}
+		return 0, http.StatusOK
+	}
+
+	tr := &http.Transport{MaxConnsPerHost: 32, MaxIdleConnsPerHost: 32}
+	defer tr.CloseIdleConnections()
+	g := newGhostEnv(t, hook, &http.Client{Transport: tr}, 3*time.Second)
+
+	baseT := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	txIDs := make([]int, numEVSEs)
+
+	tPushStart := time.Now()
+	for slot := 1; slot <= numEVSEs; slot++ {
+		tag, _ := tokenForSlot(slot)
+		res := g.ocppCall("StartTransaction", map[string]any{
+			"connectorId": slot,
+			"idTag":       tag,
+			"meterStart":  5000,
+			"timestamp":   baseT.Format(time.RFC3339Nano),
+		})
+		txIDs[slot-1] = int(res["transactionId"].(float64))
+	}
+
+	// Enable 18ms simulated disk write latency AFTER startup to test RLock contention during live traffic
+	g.storeWrap.delayNs.Store(int64(18 * time.Millisecond))
+
+	// Trigger one background state persistence (via AuthoriseTag/Update or energy MeterValues) while measuring real-time charger hot path
+	bgDone := make(chan struct{})
+	go func() {
+		defer close(bgDone)
+		for i := 0; i < 6; i++ {
+			g.ocppCall("MeterValues", map[string]any{
+				"connectorId":   1,
+				"transactionId": txIDs[0],
+				"meterValue": []map[string]any{{
+					"timestamp": baseT.Add(time.Duration(i+1) * time.Second).Format(time.RFC3339Nano),
+					"sampledValue": []map[string]any{
+						{"measurand": "Energy.Active.Import.Register", "unit": "Wh", "value": strconv.Itoa(5100 + i*50)},
+					},
+				}},
+			})
+		}
+	}()
+
+	// Concurrently fire 240 real-time charger StatusNotification & live Power MeterValues calls while 180ms partner pushes & 18ms disk flushes are in flight!
+	const hotCallsPerWorker = 15
+	latencies := make([]int64, numEVSEs*hotCallsPerWorker)
+	var hotWG sync.WaitGroup
+	for w := 0; w < numEVSEs; w++ {
+		w := w
+		slot := w + 1
+		hotWG.Add(1)
+		go func() {
+			defer hotWG.Done()
+			for k := 0; k < hotCallsPerWorker; k++ {
+				t0 := time.Now()
+				if k%2 == 0 {
+					g.ocppCall("StatusNotification", map[string]any{
+						"connectorId": slot,
+						"errorCode":   "NoError",
+						"status":      "Charging",
+						"timestamp":   baseT.Add(time.Duration(k+10) * time.Second).Format(time.RFC3339Nano),
+					})
+				} else {
+					// Live power draw sample + session energy reading (with fast disk after bgDone)
+					g.ocppCall("MeterValues", map[string]any{
+						"connectorId":   slot,
+						"transactionId": txIDs[w],
+						"meterValue": []map[string]any{{
+							"timestamp": baseT.Add(time.Duration(k+10) * time.Second).Format(time.RFC3339Nano),
+							"sampledValue": []map[string]any{
+								{"measurand": "Power.Active.Import", "unit": "W", "value": "11000"},
+							},
+						}},
+					})
+				}
+				latencies[w*hotCallsPerWorker+k] = time.Since(t0).Nanoseconds()
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+	}
+
+	// 1. All 16 initial PUTs against a 180ms partner MUST finish concurrently within 1.2s (serialized = 16 * 180ms = 2.88s)
+	select {
+	case <-allPutDone:
+		pushElapsed := time.Since(tPushStart)
+		if pushElapsed > 1200*time.Millisecond {
+			t.Fatalf("session pushes serialized under slow partner: 16 PUTs took %v (want <= 1.2s)", pushElapsed)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("timed out waiting for 16 concurrent session PUTs (only %d arrived in 1.5s; global lock serialization!)", putReceived.Load())
+	}
+
+	hotWG.Wait()
+	<-bgDone
+	g.storeWrap.delayNs.Store(0)
+
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	p95Ms := float64(latencies[len(latencies)*95/100]) / 1e6
+	p99Ms := float64(latencies[len(latencies)*99/100]) / 1e6
+	if p95Ms > 25.0 || p99Ms > 50.0 {
+		t.Fatalf("charger real-time OCPP hot path stalled by slow partner/persistence: P95=%.2fms (limit 25ms), P99=%.2fms (limit 50ms)", p95Ms, p99Ms)
+	}
+}
