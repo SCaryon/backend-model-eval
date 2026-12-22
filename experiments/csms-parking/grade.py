@@ -47,6 +47,10 @@ def inspect_workspace(candidate: Path, manifest: dict) -> dict:
         elif sha256_bytes(p.read_bytes()) != expected_sha:
             violations.append(f"modified_protected:{rel}")
 
+    for rel in starter_files:
+        if rel not in protected and (rel.startswith('vendor/') or not rel.startswith('internal/')) and not (candidate / rel).is_file():
+            violations.append(f"missing_protected:{rel}")
+
     changed_biz_files = []
     added_test_files = []
     changed_pkgs = set()
@@ -66,6 +70,8 @@ def inspect_workspace(candidate: Path, manifest: dict) -> dict:
         if rel.startswith("vendor/") and starter_files.get(rel) != cur_sha:
             violations.append(f"unexpected_vendor_file:{rel}")
             continue
+        if not rel.startswith(("internal/", "vendor/")) and starter_files.get(rel) != cur_sha and not (rel.endswith("_test.go") and rel not in starter_files):
+            violations.append(f"outside_internal:{rel}")
         if rel.endswith(".go") and not rel.startswith("vendor/"):
             if rel.endswith("_test.go"):
                 if rel not in starter_files:
@@ -87,6 +93,7 @@ def inspect_workspace(candidate: Path, manifest: dict) -> dict:
 def parse_go_test_json(stdout: str) -> dict:
     tests = {}
     pkgs = {}
+    output = {}
     for line in stdout.splitlines():
         if not line.startswith("{"):
             continue
@@ -97,14 +104,17 @@ def parse_go_test_json(stdout: str) -> dict:
         act = ev.get("Action")
         pkg = ev.get("Package", "")
         tst = ev.get("Test")
-        if tst and act in ("pass", "fail", "skip"):
+        if tst in ORACLE_TESTS and act == "output":
+            output[tst] = (output.get(tst, "") + ev.get("Output", ""))[-1500:]
+        elif tst and act in ("pass", "fail", "skip"):
             tests[tst] = act
         elif (not tst) and pkg and act in ("pass", "fail"):
             pkgs[pkg] = act
-    return {"tests": tests, "packages": pkgs}
+    return {"tests": tests, "packages": pkgs,
+            "failures": {t: value.strip() for t, value in output.items() if tests.get(t) == "fail"}}
 
 
-def run_go_tests_local(workdir: Path, target: str, race: bool = False) -> tuple[int, str, str]:
+def run_go_tests_local(workdir: Path, target: str, race: bool = False, *, run: str = "") -> tuple[int, str, str]:
     go_bin = find_go_bin()
     env = {
         **os.environ,
@@ -117,6 +127,8 @@ def run_go_tests_local(workdir: Path, target: str, race: bool = False) -> tuple[
     cmd = [go_bin, "test", "-mod=vendor", "-count=1", "-timeout=90s", "-json"]
     if race:
         cmd.append("-race")
+    if run:
+        cmd.extend(["-run", run])
     cmd.append(target)
     p = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=240)
     return p.returncode, p.stdout, p.stderr
@@ -180,7 +192,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
             oracle_pkg.mkdir(parents=True, exist_ok=True)
             (oracle_pkg / "oracle_test.go").write_bytes(ORACLE.read_bytes())
 
-            rc_ora, out_ora, err_ora = runner(work, "./internal/parkingcheck", race=False)
+            rc_ora, out_ora, err_ora = runner(work, "./internal/parkingcheck", race=race)
             parsed_ora = parse_go_test_json(out_ora)
             ora_checks = {name: parsed_ora["tests"].get(name) == "pass" for name in ORACLE_TESTS}
 
@@ -191,12 +203,13 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
             }
             report = {
                 "compliant": True,
-                "passed": all(checks.values()),
+                "passed": rc_ora == 0 and all(checks.values()),
                 "audit": audit,
                 "checks": checks,
                 "oracleExitCode": rc_ora,
                 "legacyFailedPackages": [k for k, v in parsed_leg["packages"].items() if v == "fail"],
                 "diagnostics": {
+                    "oracleFailures": parsed_ora["failures"],
                     "legacyStderr": err_leg[-1500:] if rc_leg else "",
                     "oracleStderr": err_ora[-1500:] if rc_ora else "",
                 },
@@ -211,7 +224,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("candidate", help="Path to unpacked candidate submission directory")
     ap.add_argument("--docker", action="store_true", help="Run inside air-gapped Docker container")
-    ap.add_argument("--race", action="store_true", help="Enable Go race detector on legacy & self tests")
+    ap.add_argument("--race", action="store_true", help="Enable Go race detector on legacy, self and oracle tests")
     ap.add_argument("--out", default="", help="Optional output JSON path")
     args = ap.parse_args()
     res = grade(args.candidate, use_docker=args.docker, race=args.race, output_path=args.out)

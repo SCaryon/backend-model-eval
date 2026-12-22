@@ -1,0 +1,821 @@
+package parkingcheck_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/wolffseb/cli-cpms/internal/config"
+	"github.com/wolffseb/cli-cpms/internal/control"
+	"github.com/wolffseb/cli-cpms/internal/control/socket"
+	"github.com/wolffseb/cli-cpms/internal/core"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/cdrs"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/sessions"
+	v16 "github.com/wolffseb/cli-cpms/internal/ocpp/v16"
+	"github.com/wolffseb/cli-cpms/internal/state"
+)
+
+const oracleCP = "ALP-HYC-001"
+
+var emspTok = core.CdrToken{
+	CountryCode: "NL",
+	PartyID:     "MSP",
+	UID:         "TOK-9001",
+	Type:        "RFID",
+	ContractID:  "NL-MSP-C9001",
+}
+
+const baseYAML = `
+chargers:
+  - id: ALP-HYC-001
+    heartbeat_interval: 60s
+server:
+  listen: 127.0.0.1:0
+auth:
+  default_id_tag: 04A1B2C3D4
+location:
+  id: SITE-01
+  name: Oracle Site
+  address: Hauptstr 1
+  city: Berlin
+  postal_code: "10115"
+  country: DEU
+  coordinates:
+    latitude: "52.520000"
+    longitude: "13.405000"
+  evses:
+    - uid: EVSE-1
+      evse_id: DE*EXA*E001
+      ocpp_connector_id: 1
+      connectors:
+        - id: "1"
+          standard: IEC_62196_T2
+          format: CABLE
+          power_type: AC_3_PHASE
+    - uid: EVSE-2
+      evse_id: DE*EXA*E002
+      ocpp_connector_id: 2
+      connectors:
+        - id: "1"
+          standard: IEC_62196_T2
+          format: CABLE
+          power_type: AC_3_PHASE
+ocpi:
+  country_code: DE
+  party_id: EXA
+  currency: EUR
+`
+
+type rig struct {
+	originalYAML string
+	t            *testing.T
+	dir          string
+	stateF       string
+	sockPath     string
+	now          time.Time
+	cfg          *config.Config
+	store        *state.Store
+	svc          *core.Service
+	ocppH        *v16.Handler
+	ctl          *control.Service
+	sockSrv      *socket.Server
+	cancel       context.CancelFunc
+}
+
+func loadYAMLConfig(t *testing.T, yamlBody string) (*config.Config, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "cpms.yaml")
+	if err := os.WriteFile(p, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	return config.Load(p)
+}
+
+func newRig(t *testing.T, tariffYAML string, existingStateFile string) *rig {
+	t.Helper()
+	cfg, err := loadYAMLConfig(t, baseYAML+tariffYAML)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	// Short path in /tmp so Unix domain socket never exceeds 104 bytes on macOS/Linux.
+	shortDir, err := os.MkdirTemp("/tmp", "cpms-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	stateFile := existingStateFile
+	if stateFile == "" {
+		stateFile = filepath.Join(shortDir, "state.json")
+	}
+	st, err := state.Open(stateFile)
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+
+	r := &rig{
+		originalYAML: baseYAML + tariffYAML,
+		t:            t,
+		dir:          shortDir,
+		stateF:       stateFile,
+		sockPath:     filepath.Join(shortDir, "ctl.sock"),
+		now:          time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC),
+		cfg:          cfg,
+		store:        st,
+	}
+	r.boot()
+	t.Cleanup(func() { r.shutdown() })
+	return r
+}
+
+func (r *rig) boot() {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	clockFn := func() time.Time { return r.now }
+	r.svc = core.New(r.cfg, core.WithStore(r.store), core.WithClock(clockFn), core.WithLogger(logger))
+	r.ocppH = v16.NewHandler(r.cfg, r.svc, logger, v16.WithClock(clockFn))
+	r.ctl = control.New(control.Options{Config: r.cfg, Core: r.svc, Log: logger})
+	srv, err := socket.Listen(socket.Options{Path: r.sockPath, Log: logger})
+	if err != nil {
+		r.t.Fatalf("socket.Listen: %v", err)
+	}
+	srv.Attach(r.ctl, r.svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	r.sockSrv = srv
+	srv.Serve(ctx)
+	r.svc.Connected(oracleCP)
+}
+
+func (r *rig) shutdown() {
+	if r.sockSrv != nil {
+		r.sockSrv.Close()
+		r.sockSrv = nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	if r.ctl != nil {
+		r.ctl.Close()
+		r.ctl = nil
+	}
+	if r.svc != nil {
+		r.svc.Close()
+		r.svc = nil
+	}
+}
+
+func (r *rig) restart() {
+	r.shutdown()
+	fresh, err := loadYAMLConfig(r.t, r.originalYAML)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.cfg = fresh
+	st, err := state.Open(r.stateF)
+	if err != nil {
+		r.t.Fatalf("reopen state: %v", err)
+	}
+	r.store = st
+	r.boot()
+}
+
+func (r *rig) ocppCall(action string, payload map[string]any) map[string]any {
+	r.t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		r.t.Fatalf("marshal %s: %v", action, err)
+	}
+	res, rpcErr := r.ocppH.HandleCall(context.Background(), oracleCP, action, raw)
+	if rpcErr != nil {
+		r.t.Fatalf("OCPP %s failed: %s (%s)", action, rpcErr.Code, rpcErr.Description)
+	}
+	b, _ := json.Marshal(res)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func (r *rig) socketRaw(req map[string]any) (bool, json.RawMessage, string) {
+	r.t.Helper()
+	req["v"] = socket.Version
+	conn, err := net.DialTimeout("unix", r.sockPath, 3*time.Second)
+	if err != nil {
+		r.t.Fatalf("dial unix socket: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	line, _ := json.Marshal(req)
+	if _, err := conn.Write(append(line, '\n')); err != nil {
+		r.t.Fatalf("write unix socket: %v", err)
+	}
+	reply, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		r.t.Fatalf("read unix socket: %v", err)
+	}
+	var env struct {
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(reply, &env); err != nil {
+		r.t.Fatalf("unmarshal socket reply %s: %v", reply, err)
+	}
+	errCode := ""
+	if env.Error != nil {
+		errCode = env.Error.Code + ":" + env.Error.Message
+	}
+	return env.OK, env.Result, errCode
+}
+
+func (r *rig) fetchOCPIList(kind string) []map[string]any {
+	r.t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://cpms.test/ocpi/2.3.0/cpo/"+kind, nil)
+	if kind == "sessions" {
+		req.URL.RawQuery = "date_from=2020-01-01T00:00:00Z"
+	}
+	w := httptest.NewRecorder()
+	if kind == "cdrs" {
+		p, err := cdrs.NewProvider(cdrs.ProviderOptions{History: r.svc, URL: "https://cpms.test/ocpi/2.3.0/cpo/cdrs"})
+		if err != nil {
+			r.t.Fatalf("cdrs.NewProvider: %v", err)
+		}
+		p.Module().Routes[0].Handler(w, req)
+	} else {
+		p, err := sessions.NewProvider(sessions.ProviderOptions{Config: r.cfg, History: r.svc, URL: "https://cpms.test/ocpi/2.3.0/cpo/sessions"})
+		if err != nil {
+			r.t.Fatalf("sessions.NewProvider: %v", err)
+		}
+		for _, rt := range p.Module().Routes {
+			if rt.Method == http.MethodGet && rt.Path == "" {
+				rt.Handler(w, req)
+				break
+			}
+		}
+	}
+	if w.Code != http.StatusOK {
+		r.t.Fatalf("OCPI GET %s status=%d body=%s", kind, w.Code, w.Body.String())
+	}
+	var env struct {
+		StatusCode int              `json:"status_code"`
+		Data       []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		r.t.Fatalf("decode OCPI %s: %v", kind, err)
+	}
+	if env.StatusCode != 1000 {
+		r.t.Fatalf("OCPI %s status_code=%d", kind, env.StatusCode)
+	}
+	return env.Data
+}
+
+func (r *rig) startTx(connector int, tag string, meterStart int, at time.Time) int {
+	tok := emspTok
+	tok.UID = "UID-" + tag
+	r.svc.GrantAuthorization(core.Authorization{
+		IDTag:     tag,
+		Token:     tok,
+		Method:    core.AuthCommand,
+		Reference: "ref-" + tag,
+	}, 10*time.Minute)
+	res := r.ocppCall("StartTransaction", map[string]any{
+		"connectorId": connector,
+		"idTag":       tag,
+		"meterStart":  meterStart,
+		"timestamp":   at.UTC().Format(time.RFC3339Nano),
+	})
+	return int(res["transactionId"].(float64))
+}
+
+func (r *rig) sendStatus(connector int, status string, at time.Time) {
+	r.ocppCall("StatusNotification", map[string]any{
+		"connectorId": connector,
+		"errorCode":   "NoError",
+		"status":      status,
+		"timestamp":   at.UTC().Format(time.RFC3339Nano),
+	})
+}
+
+func (r *rig) sendMeterWh(connector, txID, wh int, at time.Time) {
+	r.ocppCall("MeterValues", map[string]any{
+		"connectorId":   connector,
+		"transactionId": txID,
+		"meterValue": []map[string]any{{
+			"timestamp": at.UTC().Format(time.RFC3339Nano),
+			"sampledValue": []map[string]any{{
+				"value":     strconv.Itoa(wh),
+				"measurand": "Energy.Active.Import.Register",
+				"unit":      "Wh",
+			}},
+		}},
+	})
+}
+
+func (r *rig) stopTx(txID, meterStop int, at time.Time) {
+	r.ocppCall("StopTransaction", map[string]any{
+		"transactionId": txID,
+		"meterStop":     meterStop,
+		"timestamp":     at.UTC().Format(time.RFC3339Nano),
+		"reason":        "Local",
+	})
+}
+
+func asNumStr(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		return x.String()
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+func parseE4(t *testing.T, priceObj any, field string) int64 {
+	t.Helper()
+	m, ok := priceObj.(map[string]any)
+	if !ok {
+		t.Fatalf("expected price object for %s, got %#v", field, priceObj)
+	}
+	raw := asNumStr(m["before_taxes"])
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		t.Fatalf("parse %s before_taxes %q: %v", field, raw, err)
+	}
+	return int64(math.Round(f * 10000))
+}
+
+func parseTaxE4(t *testing.T, priceObj any, field string) int64 {
+	t.Helper()
+	m := priceObj.(map[string]any)
+	taxes, _ := m["taxes"].([]any)
+	if len(taxes) == 0 {
+		return 0
+	}
+	tm := taxes[0].(map[string]any)
+	f, err := strconv.ParseFloat(asNumStr(tm["amount"]), 64)
+	if err != nil {
+		t.Fatalf("parse %s tax: %v", field, err)
+	}
+	return int64(math.Round(f * 10000))
+}
+
+func parkingVolume(obj map[string]any) float64 {
+	total := 0.0
+	periods, _ := obj["charging_periods"].([]any)
+	for _, p := range periods {
+		dims, _ := p.(map[string]any)["dimensions"].([]any)
+		for _, d := range dims {
+			dim := d.(map[string]any)
+			if dim["type"] == "PARKING_TIME" {
+				v, _ := dim["volume"].(float64)
+				total += v
+			}
+		}
+	}
+	return total
+}
+func requireTariff(t *testing.T, c map[string]any, id string, price float64) {
+	t.Helper()
+	ts, _ := c["tariffs"].([]any)
+	for _, v := range ts {
+		tariff := v.(map[string]any)
+		if tariff["id"] != id {
+			continue
+		}
+		es, _ := tariff["elements"].([]any)
+		for _, e := range es {
+			ps, _ := e.(map[string]any)["price_components"].([]any)
+			for _, v := range ps {
+				pc := v.(map[string]any)
+				if pc["type"] == "PARKING_TIME" && pc["price"] == price {
+					return
+				}
+			}
+		}
+	}
+	t.Errorf("missing locked parking tariff %s at %.2f", id, price)
+}
+
+func TestL1_YAMLConfigValidation(t *testing.T) {
+	valid := baseYAML + `
+  tariff:
+    id: T-PARK-1
+    energy_price: "0.40"
+    time_price: "1.80"
+    parking_price: "6.00"
+    parking_step_size: 60
+    parking_grace_period: 5m
+    vat: "19"
+`
+	if _, err := loadYAMLConfig(t, valid); err != nil {
+		t.Fatalf("expected valid parking tariff YAML to load, got error: %v", err)
+	}
+	for name, badSnippet := range map[string]string{
+		"negative_parking_price": "    id: T1\n    parking_price: \"-1.00\"\n",
+		"negative_step_size":     "    id: T1\n    parking_price: \"2.00\"\n    parking_step_size: -30\n",
+		"negative_grace_period":  "    id: T1\n    parking_price: \"2.00\"\n    parking_grace_period: -5m\n",
+	} {
+		if _, err := loadYAMLConfig(t, baseYAML+"  tariff:\n"+badSnippet); err == nil {
+			t.Fatalf("%s: expected config.Load to reject invalid parking tariff", name)
+		}
+	}
+}
+
+func TestL1_GracePeriodMultiPauseAndExactVAT(t *testing.T) {
+	// Energy: 0.35/kWh (step 1 Wh), Time: 2.40/h (step 60s), Parking: 6.00/h (step 60s, grace 5m), VAT: 19%
+	r := newRig(t, `
+  tariff:
+    id: T-PARK-BASE
+    energy_price: "0.35"
+    time_price: "2.40"
+    parking_price: "6.00"
+    energy_step_size: 1
+    time_step_size: 60
+    parking_step_size: 60
+    parking_grace_period: 5m
+    vat: "19"
+`, "")
+
+	t0 := r.now
+	txID := r.startTx(1, "TAG01", 10000, t0)
+
+	// 0..10m: Charging (10m charging, +5000 Wh)
+	r.now = t0.Add(10 * time.Minute)
+	r.sendMeterWh(1, txID, 15000, r.now)
+	r.sendStatus(1, "SuspendedEV", r.now)
+
+	// Implicit contract check (v16/status.go): SuspendedEV MUST keep roaming EVSE status CHARGING!
+	if st, ok := r.svc.EVSEStatus("EVSE-1"); !ok || st != core.StatusCharging {
+		t.Fatalf("roaming EVSE status during SuspendedEV must remain CHARGING, got %v", st)
+	}
+
+	// 10..13m: SuspendedEV for 3m (cumulative idle = 3m <= 5m grace) -> resumes Charging
+	r.now = t0.Add(13 * time.Minute)
+	r.sendStatus(1, "Charging", r.now)
+
+	// 13..23m: Charging for another 10m (total charging = 20m = 1200s, +5000 Wh -> total 10.000 kWh)
+	r.now = t0.Add(23 * time.Minute)
+	r.sendMeterWh(1, txID, 20000, r.now)
+	r.sendStatus(1, "SuspendedEV", r.now)
+
+	// 23..31m10s: SuspendedEV for 8m10s -> cumulative idle = 3m + 8m10s = 11m10s.
+	// Subtracting 5m grace -> billable raw parking = 6m10s = 370s -> step 60s ceil -> 420s (7 minutes = 0.70 EUR)!
+	// A live session must already reflect chargeable idle time before stopping.
+	r.now = t0.Add(31 * time.Minute)
+	r.sendStatus(1, "Charging", r.now)
+	active := r.fetchOCPIList("sessions")
+	if len(active) != 1 || math.Abs(parkingVolume(active[0])-6.0/60) > 0.00011 {
+		t.Error("live Session must expose six minutes of billable parking")
+	}
+	r.sendStatus(1, "SuspendedEV", r.now)
+	r.now = t0.Add(31*time.Minute + 10*time.Second)
+	r.stopTx(txID, 20000, r.now)
+
+	cdrList := r.fetchOCPIList("cdrs")
+	if len(cdrList) != 1 {
+		t.Fatalf("expected 1 OCPI CDR, got %d", len(cdrList))
+	}
+	c := cdrList[0]
+
+	// Exact 4-decimal integer arithmetic (amountScale = 10_000):
+	// Energy: 10 kWh * 0.35 = 3.5000 (35000)
+	// Time: 1200s / 3600 * 2.40 = 0.8000 (8000)
+	// Parking: ceil(370s, 60s)=420s / 3600 * 6.00 = 0.7000 (7000)
+	// Sum before_taxes = 3.5000 + 0.8000 + 0.7000 = 5.0000 (50000), VAT 19% = 0.9500 (9500)
+	if got := parseE4(t, c["total_energy_cost"], "total_energy_cost"); got != 35000 {
+		t.Fatalf("total_energy_cost before_taxes e4 = %d, want 35000", got)
+	}
+	if got := parseE4(t, c["total_time_cost"], "total_time_cost"); got != 8000 {
+		t.Fatalf("total_time_cost before_taxes e4 = %d, want 8000 (20m active charging)", got)
+	}
+	if c["total_parking_cost"] == nil {
+		t.Fatalf("missing total_parking_cost in OCPI CDR wire JSON: %+v", c)
+	}
+	if got := parseE4(t, c["total_parking_cost"], "total_parking_cost"); got != 7000 {
+		t.Fatalf("total_parking_cost before_taxes e4 = %d, want 7000 (420s stepped parking)", got)
+	}
+	if got := parseE4(t, c["total_cost"], "total_cost"); got != 50000 {
+		t.Fatalf("total_cost before_taxes e4 = %d, want 50000", got)
+	}
+	if tax := parseTaxE4(t, c["total_cost"], "total_cost"); tax != 9500 {
+		t.Fatalf("total_cost VAT e4 = %d, want 9500", tax)
+	}
+	// Contract leaves step treatment for volume open. Accept raw or rounded.
+	for _, v := range []any{c["total_parking_time"], parkingVolume(c)} {
+		n, ok := v.(float64)
+		if !ok || (math.Abs(n-370.0/3600) > 0.00011 && math.Abs(n-420.0/3600) > 0.00011) {
+			t.Errorf("incorrect parking hours %v", v)
+		}
+	}
+	if c["total_parking_time"] == nil {
+		t.Fatalf("missing total_parking_time in OCPI CDR")
+	}
+
+	// Verify PARKING_TIME dimension appears in CDR charging_periods
+	periods, _ := c["charging_periods"].([]any)
+	foundParkingDim := false
+	for _, p := range periods {
+		pm := p.(map[string]any)
+		dims, _ := pm["dimensions"].([]any)
+		for _, d := range dims {
+			dm := d.(map[string]any)
+			if dm["type"] == "PARKING_TIME" {
+				foundParkingDim = true
+			}
+		}
+	}
+	if !foundParkingDim {
+		t.Fatalf("expected PARKING_TIME dimension in CDR charging_periods, got %+v", periods)
+	}
+}
+
+func TestL1_WithinGraceNoParkingCharge(t *testing.T) {
+	r := newRig(t, `
+  tariff:
+    id: T-GRACE
+    energy_price: "0.30"
+    time_price: "1.20"
+    parking_price: "12.00"
+    parking_step_size: 60
+    parking_grace_period: 5m
+`, "")
+
+	t0 := r.now
+	txID := r.startTx(1, "TAGG1", 0, t0)
+	r.now = t0.Add(15 * time.Minute)
+	r.sendMeterWh(1, txID, 4000, r.now)
+	r.sendStatus(1, "SuspendedEV", r.now)
+	// Stop after 4m50s of idle (< 5m grace) -> 0 billable parking!
+	r.now = t0.Add(19*time.Minute + 50*time.Second)
+	r.stopTx(txID, 4000, r.now)
+
+	cdrsOut := r.fetchOCPIList("cdrs")
+	if len(cdrsOut) != 1 {
+		t.Fatalf("expected 1 CDR, got %d", len(cdrsOut))
+	}
+	c := cdrsOut[0]
+	// 4 kWh * 0.30 = 1.2000 (12000) + 15m * 1.20/h = 0.3000 (3000) = 1.5000 (15000)
+	if got := parseE4(t, c["total_cost"], "total_cost"); got != 15000 {
+		t.Fatalf("within-grace total_cost e4 = %d, want 15000", got)
+	}
+	if c["total_parking_time"] != float64(0) || parkingVolume(c) != 0 {
+		t.Error("grace time must not be billed")
+	}
+	if c["total_parking_cost"] != nil {
+		if got := parseE4(t, c["total_parking_cost"], "total_parking_cost"); got != 0 {
+			t.Fatalf("within-grace total_parking_cost = %d, want 0", got)
+		}
+	}
+}
+
+func TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit(t *testing.T) {
+	r := newRig(t, `
+  tariff:
+    id: T-OLD
+    energy_price: "0.20"
+    parking_price: "3.00"
+    parking_step_size: 60
+    parking_grace_period: 2m
+    vat: "19"
+`, "")
+
+	t0 := r.now
+	// EVSE-1 starts BEFORE tariff update -> must lock T-OLD (0.20/kWh, 3.00/h parking, 2m grace)
+	tx1 := r.startTx(1, "TAG-OLD", 0, t0)
+	r.now = t0.Add(5 * time.Minute)
+	r.sendMeterWh(1, tx1, 5000, r.now)
+
+	// Invalid hot update via Unix socket -> must be rejected without corrupting active tariff
+	okBad, _, _ := r.socketRaw(map[string]any{
+		"op": "tariff_set",
+		"tariff": map[string]any{
+			"id":            "T-BAD",
+			"parking_price": "-5.00",
+		},
+	})
+	if okBad {
+		t.Fatalf("expected socket tariff_set with negative parking_price to fail")
+	}
+
+	// Valid hot update via Unix socket -> T-NEW (0.50/kWh, 12.00/h parking, 1m grace, 19% VAT)
+	okNew, _, errMsg := r.socketRaw(map[string]any{
+		"op": "tariff_set",
+		"tariff": map[string]any{
+			"id":                   "T-NEW",
+			"energy_price":         "0.50",
+			"parking_price":        "12.00",
+			"parking_step_size":    60,
+			"parking_grace_period": "1m",
+			"vat":                  "19",
+		},
+	})
+	if !okNew {
+		t.Fatalf("socket tariff_set T-NEW failed: %s", errMsg)
+	}
+
+	// EVSE-2 starts AFTER tariff update -> must use T-NEW
+	r.now = t0.Add(6 * time.Minute)
+	tx2 := r.startTx(2, "TAG-NEW", 0, r.now)
+
+	// Both connectors finish charging and enter SuspendedEV AFTER the tariff update
+	r.now = t0.Add(10 * time.Minute)
+	r.sendMeterWh(1, tx1, 10000, r.now) // tx1 total 10 kWh
+	r.sendStatus(1, "SuspendedEV", r.now)
+
+	r.sendMeterWh(2, tx2, 10000, r.now) // tx2 total 10 kWh
+	r.sendStatus(2, "SuspendedEV", r.now)
+
+	// Both stay idle for 6 minutes (10m..16m), then stop
+	r.now = t0.Add(16 * time.Minute)
+	r.stopTx(tx1, 10000, r.now)
+	r.stopTx(tx2, 10000, r.now)
+
+	cdrsOut := r.fetchOCPIList("cdrs")
+	if len(cdrsOut) != 2 {
+		t.Fatalf("expected 2 CDRs, got %d", len(cdrsOut))
+	}
+	byRef := map[string]map[string]any{}
+	for _, c := range cdrsOut {
+		ref, _ := c["authorization_reference"].(string)
+		byRef[ref] = c
+	}
+
+	// tx1 (T-OLD): 10 kWh * 0.20 = 2.0000 + (6m - 2m grace = 4m) * 3.00/h = 0.2000 -> total before_taxes = 2.2000 (22000)
+	cOld := byRef["ref-TAG-OLD"]
+	if cOld == nil {
+		t.Fatalf("missing CDR for TAG-OLD")
+	}
+	if got := parseE4(t, cOld["total_cost"], "old total_cost"); got != 22000 {
+		t.Fatalf("in-flight session billed e4 = %d, want 22000 (must isolate T-OLD)", got)
+	}
+
+	// tx2 (T-NEW): 10 kWh * 0.50 = 5.0000 + (6m - 1m grace = 5m) * 12.00/h = 1.0000 -> total before_taxes = 6.0000 (60000)
+	cNew := byRef["ref-TAG-NEW"]
+	if cNew == nil {
+		t.Fatalf("missing CDR for TAG-NEW")
+	}
+	if got := parseE4(t, cNew["total_cost"], "new total_cost"); got != 60000 {
+		t.Fatalf("new session billed e4 = %d, want 60000 (must apply T-NEW)", got)
+	}
+
+	requireTariff(t, cOld, "T-OLD", 3)
+	requireTariff(t, cNew, "T-NEW", 12)
+	// Mark T-NEW CDR accepted by partner, then issue cdr_credit over Unix socket
+	newID := cNew["id"].(string)
+	r.svc.UpdateCDRSend(newID, func(sd *core.CDRSend) { sd.State = core.CDRAccepted })
+	okCred, _, credErr := r.socketRaw(map[string]any{
+		"op":     "cdr_credit",
+		"cdr_id": newID,
+	})
+	if !okCred {
+		t.Fatalf("socket cdr_credit failed: %s", credErr)
+	}
+	afterCredit := r.fetchOCPIList("cdrs")
+	if len(afterCredit) != 3 {
+		t.Fatalf("expected 3 CDRs after credit, got %d", len(afterCredit))
+	}
+	var creditCDR map[string]any
+	for _, c := range afterCredit {
+		if c["credit"] == true {
+			creditCDR = c
+		}
+	}
+	if creditCDR == nil || creditCDR["credit_reference_id"] != newID {
+		t.Fatalf("missing valid credit CDR referencing %s: %+v", newID, creditCDR)
+	}
+	requireTariff(t, creditCDR, "T-NEW", 12)
+	for _, field := range []string{"total_cost", "total_parking_cost", "total_energy_cost"} {
+		if parseE4(t, cNew[field], field) != -parseE4(t, creditCDR[field], field) || parseTaxE4(t, cNew[field], field) != -parseTaxE4(t, creditCDR[field], field) {
+			t.Errorf("incomplete credit of %s", field)
+		}
+	}
+	if ok, _, _ := r.socketRaw(map[string]any{"op": "tariff_set", "tariff": nil}); !ok {
+		t.Error("null tariff rejected")
+	}
+	crMap := creditCDR["total_cost"].(map[string]any)
+	crVal, _ := strconv.ParseFloat(asNumStr(crMap["before_taxes"]), 64)
+	if int64(crVal*10000-0.5) != -60000 {
+		t.Fatalf("credit CDR before_taxes = %v, want -6.0000", crMap["before_taxes"])
+	}
+}
+
+func TestL2_CrashRestartAndLegacyStateBackwardCompat(t *testing.T) {
+	r := newRig(t, `
+  tariff:
+    id: T-BOOT
+    energy_price: "0.25"
+    parking_price: "6.00"
+    parking_step_size: 60
+    parking_grace_period: 3m
+`, "")
+
+	t0 := r.now
+	tx1 := r.startTx(1, "TAG-CRASH1", 0, t0)
+	r.now = t0.Add(4 * time.Minute)
+	r.sendMeterWh(1, tx1, 4000, r.now)
+	r.sendStatus(1, "SuspendedEV", r.now) // enters idle at t0+4m under T-BOOT
+
+	// Hot-update tariff to T-AFTER-BOOT before crash
+	okSet, _, errSet := r.socketRaw(map[string]any{
+		"op": "tariff_set",
+		"tariff": map[string]any{
+			"id":                   "T-AFTER-BOOT",
+			"energy_price":         "0.80",
+			"parking_price":        "18.00",
+			"parking_step_size":    60,
+			"parking_grace_period": "1m",
+		},
+	})
+	if !okSet {
+		t.Fatalf("tariff_set failed: %s", errSet)
+	}
+
+	// Simulate process restart while tx1 is mid-idle!
+	r.now = t0.Add(6 * time.Minute)
+	r.restart()
+
+	// After restart: start tx2 (must use persisted T-AFTER-BOOT = 0.80/kWh), and stop tx1 at t0+10m (6m idle - 3m grace = 3m @ 6.00/h = 0.30)
+	tx2 := r.startTx(2, "TAG-CRASH2", 0, r.now)
+	r.now = t0.Add(10 * time.Minute)
+	r.stopTx(tx1, 4000, r.now)
+	r.stopTx(tx2, 2000, r.now)
+
+	cdrsOut := r.fetchOCPIList("cdrs")
+	if len(cdrsOut) != 2 {
+		t.Fatalf("expected 2 CDRs after restart, got %d", len(cdrsOut))
+	}
+	byRef := map[string]map[string]any{}
+	for _, c := range cdrsOut {
+		byRef[c["authorization_reference"].(string)] = c
+	}
+	// tx1: 4 kWh * 0.25 (1.00) + 3m * 6.00/h (0.30) = 1.3000 (13000)
+	if got := parseE4(t, byRef["ref-TAG-CRASH1"]["total_cost"], "tx1 post-restart"); got != 13000 {
+		t.Fatalf("tx1 post-restart total_cost e4 = %d, want 13000", got)
+	}
+	// tx2: 2 kWh * 0.80 = 1.6000 (16000) — proves dynamic tariff survived restart!
+	if got := parseE4(t, byRef["ref-TAG-CRASH2"]["total_cost"], "tx2 post-restart"); got != 16000 {
+		t.Fatalf("tx2 post-restart total_cost e4 = %d, want 16000", got)
+	}
+
+	// Also verify loading a pre-upgrade legacy state.json (with no new fields) succeeds cleanly
+	legacyPath := filepath.Join(t.TempDir(), "legacy_state.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"version":1,"next_reservation_id":1,"next_transaction_id":5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rLegacy := newRig(t, `
+  tariff:
+    id: T-LEG
+    energy_price: "0.30"
+    parking_price: "6.00"
+    parking_grace_period: 2m
+`, legacyPath)
+	_ = rLegacy
+}
+
+func TestL2_OfflineBackfillHistoricalTimestamps(t *testing.T) {
+	r := newRig(t, `
+  tariff:
+    id: T-OFFLINE
+    energy_price: "0.30"
+    parking_price: "6.00"
+    parking_step_size: 60
+    parking_grace_period: 5m
+`, "")
+
+	tHist := time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC)
+	// Server wall-clock is 2 hours later (10:00), station replays offline historical timestamps from 08:00..08:25!
+	r.now = tHist.Add(2 * time.Hour)
+
+	txID := r.startTx(1, "TAG-OFF", 0, tHist)
+	r.sendMeterWh(1, txID, 5000, tHist.Add(10*time.Minute))
+	r.sendStatus(1, "Finishing", tHist.Add(10*time.Minute))
+	// 15m in Finishing (08:10..08:25) -> 15m - 5m grace = 10m billable parking @ 6.00/h = 1.0000 EUR
+	r.stopTx(txID, 5000, tHist.Add(25*time.Minute))
+
+	cdrsOut := r.fetchOCPIList("cdrs")
+	if len(cdrsOut) != 1 {
+		t.Fatalf("expected 1 CDR, got %d", len(cdrsOut))
+	}
+	// 5 kWh * 0.30 (1.50) + 10m * 6.00/h (1.00) = 2.5000 (25000)
+	if got := parseE4(t, cdrsOut[0]["total_cost"], "offline backfill total_cost"); got != 25000 {
+		t.Fatalf("offline backfill total_cost e4 = %d, want 25000 (must use historical OCPP timestamps, not server receive clock)", got)
+	}
+}

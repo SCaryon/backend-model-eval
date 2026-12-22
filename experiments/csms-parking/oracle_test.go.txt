@@ -4,14 +4,20 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,8 +45,6 @@ const baseYAML = `
 chargers:
   - id: ALP-HYC-001
     heartbeat_interval: 60s
-server:
-  listen: 127.0.0.1:0
 auth:
   default_id_tag: 04A1B2C3D4
 location:
@@ -50,6 +54,7 @@ location:
   city: Berlin
   postal_code: "10115"
   country: DEU
+  time_zone: Europe/Berlin
   coordinates:
     latitude: "52.520000"
     longitude: "13.405000"
@@ -62,6 +67,8 @@ location:
           standard: IEC_62196_T2
           format: CABLE
           power_type: AC_3_PHASE
+          max_voltage: 400
+          max_amperage: 32
     - uid: EVSE-2
       evse_id: DE*EXA*E002
       ocpp_connector_id: 2
@@ -70,25 +77,30 @@ location:
           standard: IEC_62196_T2
           format: CABLE
           power_type: AC_3_PHASE
+          max_voltage: 400
+          max_amperage: 32
 ocpi:
   country_code: DE
   party_id: EXA
   currency: EUR
+  public_base_url: https://cpms.test
+  token_a: "fixture-token-a"
 `
 
 type rig struct {
-	t        *testing.T
-	dir      string
-	stateF   string
-	sockPath string
-	now      time.Time
-	cfg      *config.Config
-	store    *state.Store
-	svc      *core.Service
-	ocppH    *v16.Handler
-	ctl      *control.Service
-	sockSrv  *socket.Server
-	cancel   context.CancelFunc
+	originalYAML string
+	t            *testing.T
+	dir          string
+	stateF       string
+	sockPath     string
+	now          time.Time
+	cfg          *config.Config
+	store        *state.Store
+	svc          *core.Service
+	ocppH        *v16.Handler
+	ctl          *control.Service
+	sockSrv      *socket.Server
+	cancel       context.CancelFunc
 }
 
 func loadYAMLConfig(t *testing.T, yamlBody string) (*config.Config, error) {
@@ -123,13 +135,14 @@ func newRig(t *testing.T, tariffYAML string, existingStateFile string) *rig {
 	}
 
 	r := &rig{
-		t:        t,
-		dir:      shortDir,
-		stateF:   stateFile,
-		sockPath: filepath.Join(shortDir, "ctl.sock"),
-		now:      time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC),
-		cfg:      cfg,
-		store:    st,
+		originalYAML: baseYAML + tariffYAML,
+		t:            t,
+		dir:          shortDir,
+		stateF:       stateFile,
+		sockPath:     filepath.Join(shortDir, "ctl.sock"),
+		now:          time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC),
+		cfg:          cfg,
+		store:        st,
 	}
 	r.boot()
 	t.Cleanup(func() { r.shutdown() })
@@ -175,6 +188,11 @@ func (r *rig) shutdown() {
 
 func (r *rig) restart() {
 	r.shutdown()
+	fresh, err := loadYAMLConfig(r.t, r.originalYAML)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.cfg = fresh
 	st, err := state.Open(r.stateF)
 	if err != nil {
 		r.t.Fatalf("reopen state: %v", err)
@@ -237,6 +255,9 @@ func (r *rig) socketRaw(req map[string]any) (bool, json.RawMessage, string) {
 func (r *rig) fetchOCPIList(kind string) []map[string]any {
 	r.t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "https://cpms.test/ocpi/2.3.0/cpo/"+kind, nil)
+	if kind == "sessions" {
+		req.URL.RawQuery = "date_from=2020-01-01T00:00:00Z"
+	}
 	w := httptest.NewRecorder()
 	if kind == "cdrs" {
 		p, err := cdrs.NewProvider(cdrs.ProviderOptions{History: r.svc, URL: "https://cpms.test/ocpi/2.3.0/cpo/cdrs"})
@@ -348,7 +369,7 @@ func parseE4(t *testing.T, priceObj any, field string) int64 {
 	if err != nil {
 		t.Fatalf("parse %s before_taxes %q: %v", field, raw, err)
 	}
-	return int64(f*10000 + 0.5)
+	return int64(math.Round(f * 10000))
 }
 
 func parseTaxE4(t *testing.T, priceObj any, field string) int64 {
@@ -363,7 +384,45 @@ func parseTaxE4(t *testing.T, priceObj any, field string) int64 {
 	if err != nil {
 		t.Fatalf("parse %s tax: %v", field, err)
 	}
-	return int64(f*10000 + 0.5)
+	return int64(math.Round(f * 10000))
+}
+
+func parkingVolume(obj map[string]any) float64 {
+	total := 0.0
+	periods, _ := obj["charging_periods"].([]any)
+	for _, p := range periods {
+		dims, _ := p.(map[string]any)["dimensions"].([]any)
+		for _, d := range dims {
+			dim := d.(map[string]any)
+			if dim["type"] == "PARKING_TIME" {
+				v, _ := dim["volume"].(float64)
+				total += v
+			}
+		}
+	}
+	return total
+}
+
+func validateParkingTariff(c map[string]any, id string, price, step float64) error {
+	ts, _ := c["tariffs"].([]any)
+	for _, v := range ts {
+		tariff, _ := v.(map[string]any)
+		if tariff["id"] != id {
+			continue
+		}
+		es, _ := tariff["elements"].([]any)
+		for _, e := range es {
+			element, _ := e.(map[string]any)
+			ps, _ := element["price_components"].([]any)
+			for _, v := range ps {
+				pc, _ := v.(map[string]any)
+				if pc["type"] == "PARKING_TIME" && pc["price"] == price && pc["step_size"] == step {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("missing locked parking tariff %s at %.2f with step_size %.0f", id, price, step)
 }
 
 func TestL1_YAMLConfigValidation(t *testing.T) {
@@ -430,6 +489,14 @@ func TestL1_GracePeriodMultiPauseAndExactVAT(t *testing.T) {
 
 	// 23..31m10s: SuspendedEV for 8m10s -> cumulative idle = 3m + 8m10s = 11m10s.
 	// Subtracting 5m grace -> billable raw parking = 6m10s = 370s -> step 60s ceil -> 420s (7 minutes = 0.70 EUR)!
+	// A live session must already reflect chargeable idle time before stopping.
+	r.now = t0.Add(31 * time.Minute)
+	r.sendStatus(1, "Charging", r.now)
+	active := r.fetchOCPIList("sessions")
+	if len(active) != 1 || math.Abs(parkingVolume(active[0])-6.0/60) > 0.00011 {
+		t.Error("live Session must expose six minutes of billable parking")
+	}
+	r.sendStatus(1, "SuspendedEV", r.now)
 	r.now = t0.Add(31*time.Minute + 10*time.Second)
 	r.stopTx(txID, 20000, r.now)
 
@@ -461,6 +528,13 @@ func TestL1_GracePeriodMultiPauseAndExactVAT(t *testing.T) {
 	}
 	if tax := parseTaxE4(t, c["total_cost"], "total_cost"); tax != 9500 {
 		t.Fatalf("total_cost VAT e4 = %d, want 9500", tax)
+	}
+	// Contract leaves step treatment for volume open. Accept raw or rounded.
+	for _, v := range []any{c["total_parking_time"], parkingVolume(c)} {
+		n, ok := v.(float64)
+		if !ok || (math.Abs(n-370.0/3600) > 0.00011 && math.Abs(n-420.0/3600) > 0.00011) {
+			t.Errorf("incorrect parking hours %v", v)
+		}
 	}
 	if c["total_parking_time"] == nil {
 		t.Fatalf("missing total_parking_time in OCPI CDR")
@@ -513,6 +587,9 @@ func TestL1_WithinGraceNoParkingCharge(t *testing.T) {
 	if got := parseE4(t, c["total_cost"], "total_cost"); got != 15000 {
 		t.Fatalf("within-grace total_cost e4 = %d, want 15000", got)
 	}
+	if c["total_parking_time"] != float64(0) || parkingVolume(c) != 0 {
+		t.Error("grace time must not be billed")
+	}
 	if c["total_parking_cost"] != nil {
 		if got := parseE4(t, c["total_parking_cost"], "total_parking_cost"); got != 0 {
 			t.Fatalf("within-grace total_parking_cost = %d, want 0", got)
@@ -520,11 +597,152 @@ func TestL1_WithinGraceNoParkingCharge(t *testing.T) {
 	}
 }
 
+// Both fixtures have one 19% VAT line. Check the positive bill independently
+// so omitting or corrupting the same data on both CDRs cannot cancel out.
+type priceExample struct {
+	field    string
+	net, vat float64
+}
+
+type billExample struct {
+	minutes float64
+	prices  []priceExample
+}
+
+var (
+	oldBill = billExample{4, []priceExample{
+		{"total_cost", 3.10, 0.589},
+		{"total_energy_cost", 2.00, 0.38},
+		{"total_parking_cost", 0.20, 0.038},
+		{"total_time_cost", 0.40, 0.076},
+		{"total_fixed_cost", 0.50, 0.095},
+	}}
+	newBill = billExample{5, []priceExample{
+		{"total_cost", 6.00, 1.14},
+		{"total_energy_cost", 5.00, 0.95},
+		{"total_parking_cost", 1.00, 0.19},
+	}}
+)
+
+func validateBill(c map[string]any, want billExample) error {
+	hours, ok := c["total_parking_time"].(float64)
+	volume := parkingVolume(c)
+	if !ok || math.Abs(hours-want.minutes/60) > 0.00005 || math.Abs(volume-want.minutes/60) > 0.00011 {
+		return fmt.Errorf("original CDR: want %.0f minutes of parking, got hours %v, PARKING_TIME %v", want.minutes, c["total_parking_time"], volume)
+	}
+	for _, item := range want.prices {
+		price, _ := c[item.field].(map[string]any)
+		taxes, _ := price["taxes"].([]any)
+		if price["before_taxes"] != item.net || len(taxes) != 1 {
+			return fmt.Errorf("original %s: want %.4f with one VAT line, got %v", item.field, item.net, price)
+		}
+		vat, _ := taxes[0].(map[string]any)
+		if vat["name"] != "VAT" || vat["percentage"] != float64(19) || vat["amount"] != item.vat {
+			return fmt.Errorf("original %s: want 19%% VAT of %.4f, got %v", item.field, item.vat, vat)
+		}
+	}
+	return nil
+}
+
+// OCPI 2.3.0, Credit CDRs. Derive the expected wire data independently of
+// core.Price.Negated. Clone only the JSON nodes that are allowed to change.
+func validateCredit(original, credit map[string]any) error {
+	id, _ := original["id"].(string)
+	newID, _ := credit["id"].(string)
+	if id == "" || strings.TrimSpace(newID) == "" || strings.EqualFold(newID, id) ||
+		credit["credit"] != true || credit["credit_reference_id"] != id {
+		return fmt.Errorf("expected a new credit CDR referencing %q", id)
+	}
+	oldTime, _ := original["last_updated"].(string)
+	newTime, _ := credit["last_updated"].(string)
+	prev, err1 := time.Parse(time.RFC3339Nano, oldTime)
+	next, err2 := time.Parse(time.RFC3339Nano, newTime)
+	if err1 != nil || err2 != nil || !next.After(prev) {
+		return fmt.Errorf("credit last_updated %q must follow %q", newTime, oldTime)
+	}
+
+	total, _ := original["total_cost"].(map[string]any)
+	net, ok := total["before_taxes"].(float64)
+	taxes, valid := total["taxes"].([]any)
+	if !ok || (!valid && total["taxes"] != nil) {
+		return fmt.Errorf("invalid original total_cost")
+	}
+	reversed := maps.Clone(total)
+	reversed["before_taxes"] = -net
+	taxLines := make([]any, len(taxes))
+	for i, entry := range taxes {
+		tax, _ := entry.(map[string]any)
+		amount, ok := tax["amount"].(float64)
+		if !ok {
+			return fmt.Errorf("invalid original total_cost.taxes[%d].amount", i)
+		}
+		line := maps.Clone(tax)
+		line["amount"] = -amount
+		taxLines[i] = line
+	}
+	if valid {
+		reversed["taxes"] = taxLines
+	}
+
+	want := maps.Clone(original)
+	want["id"], want["last_updated"] = newID, newTime
+	want["credit"], want["credit_reference_id"] = true, id
+	want["total_cost"] = reversed
+	for _, k := range slices.Sorted(maps.Keys(want)) {
+		expected := want[k]
+		if got, present := credit[k]; !present || !reflect.DeepEqual(got, expected) {
+			return fmt.Errorf("credit CDR mismatch in %s: got %v, want %v", k, got, expected)
+		}
+	}
+	if len(credit) != len(want) {
+		return fmt.Errorf("unexpected extra fields in credit CDR")
+	}
+	return nil
+}
+
+// CDR list order is unspecified. Compare issued snapshots by ID.
+func addedCDRs(before, after []map[string]any) (map[string]map[string]any, error) {
+	remaining := make(map[string]map[string]any)
+	for _, c := range after {
+		id, _ := c["id"].(string)
+		key := strings.ToUpper(id)
+		if strings.TrimSpace(id) == "" || remaining[key] != nil {
+			return nil, fmt.Errorf("missing or duplicate CDR id %q", id)
+		}
+		remaining[key] = c
+	}
+	for _, c := range before {
+		id, _ := c["id"].(string)
+		key := strings.ToUpper(id)
+		if !reflect.DeepEqual(remaining[key], c) {
+			return nil, fmt.Errorf("existing CDR %q changed or disappeared during credit", id)
+		}
+		delete(remaining, key)
+	}
+	return remaining, nil
+}
+
+func validateCreditHistory(before, after []map[string]any, original map[string]any) error {
+	remaining, err := addedCDRs(before, after)
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 1 {
+		return fmt.Errorf("expected one additional CDR, got %d", len(remaining))
+	}
+	for _, c := range remaining {
+		return validateCredit(original, c)
+	}
+	return fmt.Errorf("missing credit CDR")
+}
+
 func TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit(t *testing.T) {
 	r := newRig(t, `
   tariff:
     id: T-OLD
     energy_price: "0.20"
+    time_price: "2.40"
+    flat_fee: "0.50"
     parking_price: "3.00"
     parking_step_size: 60
     parking_grace_period: 2m
@@ -592,13 +810,13 @@ func TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit(t *testing.T) {
 		byRef[ref] = c
 	}
 
-	// tx1 (T-OLD): 10 kWh * 0.20 = 2.0000 + (6m - 2m grace = 4m) * 3.00/h = 0.2000 -> total before_taxes = 2.2000 (22000)
+	// T-OLD: 2 energy + 0.40 charging (10 min) + 0.50 fixed + 0.20 parking (4 min).
 	cOld := byRef["ref-TAG-OLD"]
 	if cOld == nil {
 		t.Fatalf("missing CDR for TAG-OLD")
 	}
-	if got := parseE4(t, cOld["total_cost"], "old total_cost"); got != 22000 {
-		t.Fatalf("in-flight session billed e4 = %d, want 22000 (must isolate T-OLD)", got)
+	if err := validateBill(cOld, oldBill); err != nil {
+		t.Fatalf("T-OLD: %v", err)
 	}
 
 	// tx2 (T-NEW): 10 kWh * 0.50 = 5.0000 + (6m - 1m grace = 5m) * 12.00/h = 1.0000 -> total before_taxes = 6.0000 (60000)
@@ -606,37 +824,43 @@ func TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit(t *testing.T) {
 	if cNew == nil {
 		t.Fatalf("missing CDR for TAG-NEW")
 	}
-	if got := parseE4(t, cNew["total_cost"], "new total_cost"); got != 60000 {
-		t.Fatalf("new session billed e4 = %d, want 60000 (must apply T-NEW)", got)
+	if err := validateBill(cNew, newBill); err != nil {
+		t.Fatalf("T-NEW: %v", err)
 	}
-
-	// Mark T-NEW CDR accepted by partner, then issue cdr_credit over Unix socket
-	newID := cNew["id"].(string)
-	r.svc.UpdateCDRSend(newID, func(sd *core.CDRSend) { sd.State = core.CDRAccepted })
-	okCred, _, credErr := r.socketRaw(map[string]any{
-		"op":     "cdr_credit",
-		"cdr_id": newID,
-	})
-	if !okCred {
-		t.Fatalf("socket cdr_credit failed: %s", credErr)
+	if err := validateParkingTariff(cOld, "T-OLD", 3, 60); err != nil {
+		t.Fatal(err)
 	}
-	afterCredit := r.fetchOCPIList("cdrs")
-	if len(afterCredit) != 3 {
-		t.Fatalf("expected 3 CDRs after credit, got %d", len(afterCredit))
+	if err := validateParkingTariff(cNew, "T-NEW", 12, 60); err != nil {
+		t.Fatal(err)
 	}
-	var creditCDR map[string]any
-	for _, c := range afterCredit {
-		if c["credit"] == true {
-			creditCDR = c
+	// Change the current rate again. Neither credit can use the live tariff.
+	if ok, _, _ := r.socketRaw(map[string]any{"op": "tariff_set", "tariff": nil}); !ok {
+		t.Fatal("null tariff rejected")
+	}
+	for _, original := range []map[string]any{cNew, cOld} {
+		r.now = r.now.Add(time.Minute)
+		id, _ := original["id"].(string)
+		if id == "" {
+			t.Fatal("missing original CDR id")
 		}
+		if _, ok := r.svc.UpdateCDRSend(id, func(sd *core.CDRSend) { sd.State = core.CDRAccepted }); !ok {
+			t.Fatalf("could not mark CDR %s as accepted", id)
+		}
+		ok, _, msg := r.socketRaw(map[string]any{"op": "cdr_credit", "cdr_id": id})
+		if !ok {
+			t.Fatalf("socket cdr_credit %s failed: %s", id, msg)
+		}
+		after := r.fetchOCPIList("cdrs")
+		if err := validateCreditHistory(cdrsOut, after, original); err != nil {
+			t.Fatalf("cdr_credit %s: %v", id, err)
+		}
+		cdrsOut = after
 	}
-	if creditCDR == nil || creditCDR["credit_reference_id"] != newID {
-		t.Fatalf("missing valid credit CDR referencing %s: %+v", newID, creditCDR)
-	}
-	crMap := creditCDR["total_cost"].(map[string]any)
-	crVal, _ := strconv.ParseFloat(asNumStr(crMap["before_taxes"]), 64)
-	if int64(crVal*10000-0.5) != -60000 {
-		t.Fatalf("credit CDR before_taxes = %v, want -6.0000", crMap["before_taxes"])
+	r.restart()
+	if extra, err := addedCDRs(cdrsOut, r.fetchOCPIList("cdrs")); err != nil {
+		t.Fatalf("CDR history after restart: %v", err)
+	} else if len(extra) > 0 {
+		t.Fatalf("restart added %d unexpected CDRs", len(extra))
 	}
 }
 

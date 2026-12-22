@@ -1,5 +1,9 @@
 # 后端模型评测
 
+**[充电平台 · 8 个模型 Medium 复测](output/充电平台复测-Medium/README.md)** · [离线榜单](output/充电平台复测-Medium/index.html) · [双题实测与历史更正](output/双题实测-Medium/README.md)
+
+[红冲规则已修订](output/双题实测-Medium/audit/credit/README.md)。本轮 7 份有代码改动的交付均通过红冲检查，含 Helium 补测。GPT-5.6 Luna 的争议涉及同一时间戳下两条相反状态的处理，详见[时间戳对照](output/充电平台复测-Medium/README.md#有争议的时间戳用例)。
+
 [外卖交易与履约实验 · Gemini Medium 与 High 对照](experiments/takeout-v2/high/REPORT.md) · [Medium 试测](experiments/takeout-v2/medium/REPORT.md) · [离线校准](experiments/takeout-v2/REPORT.md)
 
 **[最新总览与可执行题库（CURRENT.md）](CURRENT.md)**

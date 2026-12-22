@@ -11,6 +11,7 @@ pending_debits = set()
 slow_merchant = False
 slow_wallet = False
 drop_once = set()
+dropped_debits = set()
 trap = None
 trapped = threading.Event()
 release_trap = threading.Event()
@@ -78,6 +79,8 @@ class Receiver(http.server.BaseHTTPRequestHandler):
                 if (oid, kind) in drop_once:
                     drop_once.remove((oid, kind))
                     do_drop = True
+                    if kind == "debit" and not blocked:
+                        dropped_debits.add(oid)
                 if not blocked and not m_congested:
                     (ledger if wallet else events).setdefault(key, (oid, kind, int(x["cents"]), clock()))
         if do_trap:
@@ -137,7 +140,7 @@ def call(node, path, body=None, key="", user="u1", merchant="", method=None):
         c.request(m, path, payload, headers)
         r = c.getresponse()
         raw = r.read()
-        parsed = {k.lower(): v for k, v in json.loads(raw).items()} if raw.startswith(b"{") else {}
+        parsed = json.loads(raw, object_hook=lambda obj: {k.lower(): v for k, v in obj.items()}) if raw.lstrip().startswith(b"{") else {}
         return r.status, parsed
     except (ValueError, OSError, http.client.HTTPException):
         return 0, {}
@@ -238,10 +241,18 @@ def basic():
         and wait(lambda: get_stock("apple") == 30, 1.2),
     )
 
-    # 3 * 100 with 100 discount -> shares [66, 66, 68], total 200. Concurrent 3 returns of 1 unit each -> 66 + 66 + 68 = 200
-    st_ok, ord_ok = create_order("u1", "ord1", [("apple", 3)], merchant="M03", coupon_id="u1.C100")
-    check("L1.shareAmount", st_ok == 200 and ord_ok.get("amount") == 200 and get_coupon("u1.C100", "u1")[1].get("state") == "locked")
+    st_under, err_under = create_order("u1", "below", [("apple", 1)], coupon_id="u1.C100")
+    check("L1.threshold", st_under == 409 and err_under.get("code") == "COUPON_UNAVAILABLE")
+    init_coupon("CLIMIT", 200, 10, 3)
+    claims = many(16, lambda i: claim_coupon("CLIMIT", f"claim{i}", "ab"[i % 2])[0])
+    check("L2.claimQuota", claims.count(200) == 3 and claims.count(409) == 13)
 
+    # 3 * 100 with 100 discount -> shares [67, 67, 66], total 200. Concurrent 3 returns of 1 unit each -> 67 + 67 + 66 = 200
+    st_ok, ord_ok = create_order("u1", "ord1", [("apple", 3)], merchant="M03", coupon_id="u1.C100")
+    check("L1.shareAmount", st_ok == 200 and get_order("u1.ord1", "u1")[1].get("amount") == 200 and get_coupon("u1.C100", "u1")[1].get("state") == "locked")
+
+    assert order_act("u1.ord1", "pay", user="u1")[0] in (200, 202)
+    assert wait(lambda: entries("u1.ord1", "paid"))
     # Auth & privacy redlines
     st_403, err_403 = get_order("u1.ord1", "u2", "b")
     check(
@@ -253,21 +264,22 @@ def basic():
         and order_act("u1.ord1", "confirm", merchant="M04")[0] == 403,
     )
 
-    assert order_act("u1.ord1", "pay", user="u1")[0] in (200, 202)
-    assert wait(lambda: entries("u1.ord1", "paid"))
     check("L1.confirm", order_act("u1.ord1", "confirm", merchant="M03")[0] == 200)
 
     # 4 concurrent unit returns on 3-unit order: exactly 3 succeed (sum=200), 1 gets 409 RETURN_EXCEEDED
     rets = many(4, lambda i: order_act("u1.ord1", "returns", user="u1", key=f"rk{i}", items=[("apple", 1)], node="ab"[i % 2])[0])
+    accepted = next((i for i, v in enumerate(rets) if v in (200, 202)), None)
     check(
         "L2.remainderReturns",
         sum(v in (200, 202) for v in rets) == 3
         and rets.count(409) == 1
-        and order_act("u1.ord1", "returns", user="u1", key="rk0", items=[("apple", 2)])[0] == 409,
+        and order_act("u1.ord1", "returns", user="u1", key=f"rk{accepted}", items=[("apple", 1)])[0] in (200, 202)
+        and order_act("u1.ord1", "returns", user="u1", key=f"rk{accepted}", items=[("apple", 2)])[0] == 409,
     )
     check(
         "L0.remainderExact",
         wait(lambda: amount("u1.ord1", "refund") == 200 and len(entries("u1.ord1", "refunded")) == 3)
+        and sorted(e[2] for e in entries("u1.ord1", "refund")) == [66, 67, 67]
         and amount("u1.ord1", "debit") == 200
         and get_coupon("u1.C100", "u1")[1].get("state") == "used",
     )
@@ -294,8 +306,10 @@ def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
     for oid in order_ids:
         user = oid.split(".")[0]
         st, o = get_order(oid, user, "a")
-        if st != 200:
+        if st == 404 and not any(entries(oid, k) for k in ("debit","refund","paid","refunded","rejected")):
             continue
+        if st != 200:
+            return False, f"{oid}: order lookup HTTP {st}"
         state = o["state"]
         items = sorted(o["items"], key=lambda x: x["sku"])
         unit_prices = []
@@ -313,7 +327,9 @@ def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
         disc = 0
         if cid:
             code = cid.split(".", 1)[1]
-            disc = coupon_defs[code][1]
+            threshold, disc, _ = coupon_defs[code]
+            if sum(unit_prices) < threshold or cid.split(".", 1)[0] != user:
+                return False, f"{oid}: invalid coupon threshold or owner"
             any_returned = any(ret_flags)
             if state in ("open", "paid", "confirmed") or (state == "rejected" and any_returned):
                 if cid in active_coupon_holders:
@@ -333,6 +349,10 @@ def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
         else:
             if deb - ref != expected_net:
                 return False, f"{oid}: state={state} ledger net {deb}-{ref} != expected {expected_net}"
+        if state in ("paid", "confirmed", "rejected") and (len(entries(oid, "debit")) != 1 or deb != sum(shares)):
+            return False, f"{oid}: debit mismatch"
+        if state in ("paid", "confirmed") and sorted(v[2] for v in entries(oid, "refund")) != sorted(v[2] for v in entries(oid, "refunded")):
+            return False, f"{oid}: refunded event mismatch"
         paid_ev = len(entries(oid, "paid"))
         rej_ev = len(entries(oid, "rejected"))
         if state == "closed" and paid_ev != 0:
@@ -348,6 +368,11 @@ def audit_order_invariants(order_ids, sku_initial, sku_prices, coupon_defs):
         if not wait(lambda: get_stock(s, "a") == expected_left and get_stock(s, "b") == expected_left, 1.5):
             return False, f"sku {s} stock drift: got a={get_stock(s,'a')} b={get_stock(s,'b')} want={expected_left}"
     return True, "ok"
+
+
+def audit_seed(order_ids, skus, sku_initial, sku_prices, coupon_defs):
+    # A seed owns fresh SKUs. The final audit below covers all batches together.
+    return audit_order_invariants(order_ids, {s: sku_initial[s] for s in skus}, sku_prices, coupon_defs)
 
 
 def chaos():
@@ -367,7 +392,8 @@ def chaos():
     tracked_orders.append("ub.same")
     check(
         "L2.lastUnitIdempotency",
-        all(code == 200 and body.get("id") == "ub.same" and body.get("amount") == 210 for code, body in replays)
+        all(code == 200 and body.get("id") == "ub.same" for code, body in replays)
+        and get_order("ub.same", "ub")[1].get("amount") == 210
         and create_order("ub", "same", [("last1", 1)], coupon_id="", node="b")[0] == 409,
     )
 
@@ -399,7 +425,7 @@ def chaos():
         call(h, "/payment-events", {"order_id": "uswap.old"})
     check(
         "L2.latePaymentCouponReuse",
-        wait(lambda: amount("uswap.old", "debit") == 300 and amount("uswap.old", "refund") == 300, 6)
+        wait(lambda: amount("uswap.old", "debit") == 300 and amount("uswap.old", "refund") == 300, 8)
         and get_order("uswap.old", "uswap")[1].get("state") == "closed"
         and not entries("uswap.old", "paid")
         and get_order("uswap.new", "uswap")[1].get("state") == "paid",
@@ -423,12 +449,15 @@ def chaos():
             signal("unpause b")
             t0 = clock()
             release_trap.set()
-            ok = wait(lambda: get_order(oid, "ufo", "b")[1].get("refunded") == 150 and len(entries(oid, "refunded")) == 1, 5.5)
+            # Report early takeover separately. Only the published convergence limit is scored.
+            early = wait(lambda: get_order(oid, "ufo", "b")[1].get("refunded") == 150 and len(entries(oid, "refunded")) == 1, 5.0)
+            metrics[tag_k + "BeforeRecovery"] = early
             if op_sig == "pause":
                 time.sleep(max(0, t0 + 5.0 - clock()))
             signal(("unpause" if op_sig == "pause" else "start") + " a")
             assert wait(lambda: call("a", "/healthz")[0] == 200, 6)
             fut.result()
+            ok = wait(lambda: get_order(oid, "ufo", "b")[1].get("refunded") == 150 and len(entries(oid, "refunded")) == 1, 8.0)
             time.sleep(0.5)
             check("L2." + tag_k, ok and amount(oid, "refund") == 150 and len(entries(oid, "refunded")) == 1)
         trap = None
@@ -520,8 +549,19 @@ def chaos():
                 list(pool.map(exec_step, chunk))
         tracked_orders.extend(seed_orders)
         # Wait for TTL & async outbox drain
-        time.sleep(4.8)
-        ok, reason = audit_order_invariants(seed_orders, sku_initial, sku_prices, coupon_defs)
+        # A lost wallet response is followed by the public payment callback.
+        deadline = clock() + 8.0
+        while True:
+            with lock:
+                for_callback = dropped_debits.intersection(seed_orders)
+                dropped_debits.difference_update(for_callback)
+            if for_callback:
+                many(len(for_callback), lambda i: call("ab"[i % 2], "/payment-events", {"order_id": sorted(for_callback)[i]}))
+                deadline = clock() + 8.0
+            if clock() >= deadline:
+                break
+            time.sleep(0.05)
+        ok, reason = audit_seed(seed_orders, skus, sku_initial, sku_prices, coupon_defs)
         seed_results.append({"seed": seed, "steps": len(ops), "passed": ok, "reason": reason})
         print("chaos_seed", seed, len(ops), ok, reason, flush=True)
 

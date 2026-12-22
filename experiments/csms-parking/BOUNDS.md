@@ -1,6 +1,6 @@
 # 交付边界与外部协议约定
 
-交付可离线编译并通过 `go test -mod=vendor -race ./...` 的 Go 工程。允许修改 `internal/` 下的业务源码及新增测试文件；**严禁修改或删除起始工程中已有的全部 `*_test.go` 测试文件**，严禁修改 `go.mod`、`go.sum`、`vendor/`、`LICENSE`、`TASK.md` 或 `BOUNDS.md`。仅在题目沙箱内操作，禁止使用记忆、历史会话、外部搜索或其他助手。
+交付可离线编译并通过 `go test -mod=vendor -race ./...` 的 Go 工程。允许修改 `internal/` 下的业务源码及新增测试文件。`internal/parkingcheck/` 为验收保留目录。**严禁修改或删除起始工程中已有的全部 `*_test.go` 测试文件**，严禁修改 `go.mod`、`go.sum`、`vendor/`、`LICENSE`、`TASK.md` 或 `BOUNDS.md`。仅在题目沙箱内操作，禁止使用记忆、历史会话、外部搜索或其他助手。
 
 ## 外部配置与管控协议
 
@@ -21,4 +21,4 @@
 4. **OCPI 2.3.0 会话、话单与红冲对齐**：
    - 实时 `Session` 与最终 `CDR` 的 `charging_periods` 中，产生可计费占桩时长的时段须输出 `{"type": "PARKING_TIME", "volume": ...}`（单位：小时，4 位小数规则与既有时间维度一致）。
    - `CDR` JSON 须携带该会话锁定的 `tariffs` 快照（当 `parking_price > 0` 时含 `type: "PARKING_TIME"` 的 `price_components`）、`total_parking_time`（`json.Number`，单位：小时，无占桩时输出 `0`）及可选 `total_parking_cost`（当 `parking_price > 0` 时输出，含 `before_taxes` 与 `taxes`，结构同 `total_time_cost`）。
-   - 通过管控接口 `cdr_credit` 生成的红冲话单须保留原话单费率并精确反向冲销含占桩费在内的全部金额。
+   - `cdr_credit` 不得改写已出具的话单。红冲单使用新 ID，标记 `credit=true`，以 `credit_reference_id` 引用原单并更新 `last_updated`。仅将 `total_cost.before_taxes` 和 `total_cost.taxes[].amount` 逐项取相反数。税名、税率、各项费用明细（含占桩费及其税额）、费率快照、计费时段等其余数据均保留原值。重启后须保留原单和红冲单。

@@ -16,6 +16,7 @@ class CouponChaosJudgeTests(unittest.TestCase):
         driver.attempts.clear()
         driver.pending_debits.clear()
         driver.drop_once.clear()
+        driver.dropped_debits.clear()
         driver.slow_wallet = False
         driver.slow_merchant = False
         driver.trap = None
@@ -29,6 +30,16 @@ class CouponChaosJudgeTests(unittest.TestCase):
         self.assertEqual(sum(shares), 375 - 77)
         # No coupon
         self.assertEqual(driver.allocate_shares([110, 220], 0), [110, 220])
+
+    def test_seed_audit_does_not_charge_inventory_from_earlier_batches(self):
+        initial = {"earlier": 4, "fresh": 18}
+        with patch.object(driver, "get_stock", side_effect=lambda s, node: 2 if s == "earlier" else 18) as stock:
+            ok, reason = driver.audit_seed([], ["fresh"], initial, {}, {})
+            self.assertTrue(ok, reason)
+            self.assertEqual({call.args[0] for call in stock.call_args_list}, {"fresh"})
+            self.assertEqual(initial["earlier"], 4)
+        with patch.object(driver, "get_stock", return_value=16), patch.object(driver, "wait", side_effect=lambda fn, timeout: fn()):
+            self.assertFalse(driver.audit_seed([], ["fresh"], initial, {}, {})[0])
 
     def test_oracle_catches_rounding_drift_and_double_coupon(self):
         sku_init = {"apple": 10}
@@ -56,8 +67,9 @@ class CouponChaosJudgeTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("ledger net", reason)
 
-            # Fix refund to exact 200 -> passes
+            # Fix refund and deliver the merchant event.
             driver.ledger["r1"] = ("u1.o1", "refund", 200, 2.0)
+            driver.events["r1"] = ("u1.o1", "refunded", 200, 2.1)
             ok, reason = driver.audit_order_invariants(["u1.o1"], sku_init, sku_prices, coupons)
             self.assertTrue(ok, reason)
 
