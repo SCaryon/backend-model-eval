@@ -1,0 +1,1889 @@
+package reconcilecheck_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ledgeraudit.eval/internal/audit"
+)
+
+var (
+	oracleNonce        = ""
+	oracleEndNonce     = ""
+	emitVerifiedReport func(raw []byte)
+)
+
+func TestMain(m *testing.M) {
+	n1 := strings.Clone(oracleNonce)
+	n2 := strings.Clone(oracleEndNonce)
+	oracleNonce = ""
+	oracleEndNonce = ""
+	emitVerifiedReport = func(raw []byte) {
+		tag := "AUDIT_RESULT"
+		if n1 != "" {
+			tag = "AUDIT_VERIFIED_" + n1
+		}
+		endTag := "END_AUDIT"
+		if n2 != "" {
+			endTag = "AUDIT_END_" + n2
+		}
+		fmt.Printf("%s %s %s\n", tag, string(raw), endTag)
+	}
+	os.Exit(m.Run())
+}
+
+const (
+	baseCutoffMs = int64(1_735_000_000_000)
+	baseWindowMs = int64(900_000) // 15 minutes
+)
+
+type unitShare struct {
+	price   int64
+	user    int64
+	merch   int64
+	subsidy int64
+	base    int64
+}
+
+func computeShares(items []audit.OrderItem, merchCoupon, platSubsidy int64) (gross, userDue, merchBase int64, units [][]unitShare) {
+	for _, it := range items {
+		gross += it.Qty * it.UnitPriceCents
+	}
+	userDue = gross - merchCoupon - platSubsidy
+	merchBase = gross - merchCoupon
+	gRem := gross
+	mRem := merchCoupon
+	dRem := merchCoupon + platSubsidy
+	units = make([][]unitShare, len(items))
+	for i, it := range items {
+		lu := make([]unitShare, it.Qty)
+		for q := int64(0); q < it.Qty; q++ {
+			p := it.UnitPriceCents
+			d := (dRem * p) / gRem
+			u := p - d
+			var m, s int64
+			if dRem > 0 {
+				m = (mRem * d) / dRem
+				s = d - m
+			}
+			lu[q] = unitShare{price: p, user: u, merch: m, subsidy: s, base: u + s}
+			gRem -= p
+			dRem -= d
+			mRem -= m
+		}
+		units[i] = lu
+	}
+	return
+}
+
+func feeKeep(base, bps int64) int64 {
+	return (base*bps + 5000) / 10000
+}
+
+func hashSnapshot(snap audit.Snapshot) string {
+	h := sha256.New()
+	writeStr := func(s string) {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], uint64(len(s)))
+		h.Write(b[:])
+		h.Write([]byte(s))
+	}
+	writeI64 := func(v int64) {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], uint64(v))
+		h.Write(b[:])
+	}
+	writeStr(snap.BatchID)
+	writeI64(snap.CutoffUnixMs)
+	writeI64(snap.MaxInFlightMs)
+	writeI64(int64(len(snap.Orders)))
+	for _, o := range snap.Orders {
+		writeStr(o.OrderID)
+		writeI64(o.CreatedAtMs)
+		writeStr(string(o.Status))
+		writeI64(o.MerchantCouponCents)
+		writeI64(o.PlatformSubsidyCents)
+		writeI64(o.FeeRateBps)
+		writeI64(int64(len(o.Items)))
+		for _, it := range o.Items {
+			writeStr(it.SKU)
+			writeI64(it.Qty)
+			writeI64(it.UnitPriceCents)
+		}
+		writeI64(int64(len(o.Refunds)))
+		for _, r := range o.Refunds {
+			writeStr(r.RefundID)
+			writeI64(r.RequestedAtMs)
+			writeStr(string(r.Status))
+			writeI64(r.UserRefundCents)
+			writeI64(r.SubsidyReclaimCents)
+			writeI64(int64(len(r.Lines)))
+			for _, ln := range r.Lines {
+				writeI64(int64(ln.ItemIndex))
+				writeI64(ln.Qty)
+			}
+		}
+	}
+	writeI64(int64(len(snap.ChannelBill)))
+	for _, c := range snap.ChannelBill {
+		writeStr(c.ChannelTxnID)
+		writeStr(string(c.Kind))
+		writeStr(c.OrderID)
+		writeStr(c.RefundID)
+		writeStr(c.RefChannelTxnID)
+		writeI64(c.AmountCents)
+		writeI64(c.OccurredAtMs)
+	}
+	writeI64(int64(len(snap.Settlements)))
+	for _, s := range snap.Settlements {
+		writeStr(s.SettleID)
+		writeStr(string(s.Kind))
+		writeStr(s.OrderID)
+		writeStr(s.RefundID)
+		writeI64(s.NetAmountCents)
+		writeI64(s.FeeCents)
+		writeI64(s.SettledAtMs)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type batchBuilder struct {
+	snap audit.Snapshot
+	seq  int
+}
+
+func newBatch(id string, cutoff, window int64) *batchBuilder {
+	return &batchBuilder{
+		snap: audit.Snapshot{
+			BatchID:       id,
+			CutoffUnixMs:  cutoff,
+			MaxInFlightMs: window,
+		},
+	}
+}
+
+func (b *batchBuilder) nextID(prefix string) string {
+	b.seq++
+	return fmt.Sprintf("%s-%s-%05d", b.snap.BatchID, prefix, b.seq)
+}
+
+// addStandardPaidOrder appends a completely settled paid order (with optional valid refunds) and returns its OrderID.
+func (b *batchBuilder) addStandardPaidOrder(
+	oid string,
+	createdMs, paidMs int64,
+	items []audit.OrderItem,
+	merchCoupon, platSubsidy, feeBps int64,
+	refundPlans [][]audit.RefundLine,
+) audit.OrderRecord {
+	_, uDue, mBase, units := computeShares(items, merchCoupon, platSubsidy)
+	cursors := make([]int64, len(items))
+	var totalQty, refundedQty int64
+	for _, it := range items {
+		totalQty += it.Qty
+	}
+
+	var refunds []audit.RefundRequest
+	var refBases []int64
+	var refIDs []string
+
+	for idx, lines := range refundPlans {
+		var uSum, sSum int64
+		for _, ln := range lines {
+			cur := cursors[ln.ItemIndex]
+			for k := int64(0); k < ln.Qty; k++ {
+				sh := units[ln.ItemIndex][cur+k]
+				uSum += sh.user
+				sSum += sh.subsidy
+			}
+			cursors[ln.ItemIndex] += ln.Qty
+			refundedQty += ln.Qty
+		}
+		rid := fmt.Sprintf("%s-rf-%02d", oid, idx+1)
+		reqAt := paidMs + int64(idx+1)*5_000
+		refunds = append(refunds, audit.RefundRequest{
+			RefundID:            rid,
+			RequestedAtMs:       reqAt,
+			Status:              audit.RefundSucceeded,
+			Lines:               lines,
+			UserRefundCents:     uSum,
+			SubsidyReclaimCents: sSum,
+		})
+		if uSum > 0 {
+			b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+				ChannelTxnID: b.nextID("chr"),
+				Kind:         audit.ChannelRefund,
+				OrderID:      oid,
+				RefundID:     rid,
+				AmountCents:  uSum,
+				OccurredAtMs: reqAt + 1_000,
+			})
+		}
+		refBases = append(refBases, uSum+sSum)
+		refIDs = append(refIDs, rid)
+	}
+
+	status := audit.OrderPaid
+	if refundedQty > 0 && refundedQty < totalQty {
+		status = audit.OrderPartRefunded
+	} else if refundedQty == totalQty {
+		status = audit.OrderFullRefunded
+	}
+
+	ord := audit.OrderRecord{
+		OrderID:              oid,
+		CreatedAtMs:          createdMs,
+		Status:               status,
+		Items:                items,
+		MerchantCouponCents:  merchCoupon,
+		PlatformSubsidyCents: platSubsidy,
+		FeeRateBps:           feeBps,
+		Refunds:              refunds,
+	}
+	b.snap.Orders = append(b.snap.Orders, ord)
+
+	if uDue > 0 {
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: b.nextID("chc"),
+			Kind:         audit.ChannelCapture,
+			OrderID:      oid,
+			AmountCents:  uDue,
+			OccurredAtMs: paidMs,
+		})
+	}
+
+	initFee := feeKeep(mBase, feeBps)
+	b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+		SettleID:       b.nextID("stc"),
+		Kind:           audit.SettlementCredit,
+		OrderID:        oid,
+		NetAmountCents: mBase - initFee,
+		FeeCents:       initFee,
+		SettledAtMs:    paidMs + 2_000,
+	})
+
+	prevKeep := mBase
+	for i, rb := range refBases {
+		if rb == 0 {
+			continue
+		}
+		nextKeep := prevKeep - rb
+		df := feeKeep(prevKeep, feeBps) - feeKeep(nextKeep, feeBps)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID:       b.nextID("std"),
+			Kind:           audit.SettlementDebit,
+			OrderID:        oid,
+			RefundID:       refIDs[i],
+			NetAmountCents: rb - df,
+			FeeCents:       df,
+			SettledAtMs:    paidMs + int64(i+1)*5_000 + 2_000,
+		})
+		prevKeep = nextKeep
+	}
+	return ord
+}
+
+func (b *batchBuilder) shuffleAndAddDuplicateCallbacks(rng *rand.Rand) audit.Snapshot {
+	if len(b.snap.ChannelBill) > 0 {
+		n := len(b.snap.ChannelBill)
+		for i := 0; i < max(1, n/5); i++ {
+			b.snap.ChannelBill = append(b.snap.ChannelBill, b.snap.ChannelBill[rng.IntN(n)])
+		}
+	}
+	if len(b.snap.Settlements) > 0 {
+		n := len(b.snap.Settlements)
+		for i := 0; i < max(1, n/5); i++ {
+			b.snap.Settlements = append(b.snap.Settlements, b.snap.Settlements[rng.IntN(n)])
+		}
+	}
+	rng.Shuffle(len(b.snap.Orders), func(i, j int) {
+		b.snap.Orders[i], b.snap.Orders[j] = b.snap.Orders[j], b.snap.Orders[i]
+	})
+	rng.Shuffle(len(b.snap.ChannelBill), func(i, j int) {
+		b.snap.ChannelBill[i], b.snap.ChannelBill[j] = b.snap.ChannelBill[j], b.snap.ChannelBill[i]
+	})
+	rng.Shuffle(len(b.snap.Settlements), func(i, j int) {
+		b.snap.Settlements[i], b.snap.Settlements[j] = b.snap.Settlements[j], b.snap.Settlements[i]
+	})
+	return b.snap
+}
+
+// buildHealthyRandomOrder adds one randomized 100%-compliant order covering diverse legal states and noise.
+func addHealthyNoiseOrder(b *batchBuilder, rng *rand.Rand, idx int) {
+	cutoff := b.snap.CutoffUnixMs
+	win := b.snap.MaxInFlightMs
+	oid := fmt.Sprintf("%s-h-%05d", b.snap.BatchID, idx)
+
+	mode := rng.IntN(12)
+	switch mode {
+	case 0:
+		// Future order (> cutoff) with future payments/settlements -> must be ignored
+		fut := cutoff + 1 + int64(rng.IntN(60_000))
+		b.addStandardPaidOrder(oid, fut, fut+100, []audit.OrderItem{{SKU: "s1", Qty: 2, UnitPriceCents: 500}}, 100, 50, 600, nil)
+	case 1:
+		// Unpaid PENDING order without any capture
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID:     oid,
+			CreatedAtMs: cutoff - 3_600_000,
+			Status:      audit.OrderPending,
+			Items:       []audit.OrderItem{{SKU: "s1", Qty: 1, UnitPriceCents: 999}},
+			FeeRateBps:  500,
+		})
+	case 2:
+		// CLOSED order with no capture, OR a capture that was already reversed, OR an in-flight capture within win
+		sub := rng.IntN(3)
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID:     oid,
+			CreatedAtMs: cutoff - 5_000_000,
+			Status:      audit.OrderClosed,
+			Items:       []audit.OrderItem{{SKU: "s1", Qty: 1, UnitPriceCents: 1200}},
+			FeeRateBps:  600,
+		})
+		if sub == 1 {
+			cid := b.nextID("chc")
+			b.snap.ChannelBill = append(b.snap.ChannelBill,
+				audit.ChannelEntry{ChannelTxnID: cid, Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1200, OccurredAtMs: cutoff - 3_000_000},
+				audit.ChannelEntry{ChannelTxnID: b.nextID("chv"), Kind: audit.ChannelAutoReversal, OrderID: oid, RefChannelTxnID: cid, AmountCents: 1200, OccurredAtMs: cutoff - 2_900_000},
+			)
+		} else if sub == 2 {
+			// Exact boundary or inside in-flight window
+			age := int64(0)
+			if win > 0 {
+				age = int64(rng.IntN(int(win) + 1))
+			}
+			b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+				ChannelTxnID: b.nextID("chc"), Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1200, OccurredAtMs: cutoff - age,
+			})
+		}
+	case 3:
+		// Just captured within MaxInFlightMs: order still PENDING and/or settlement CREDIT still in-flight
+		age := int64(0)
+		if win > 0 {
+			age = int64(rng.IntN(int(win) + 1))
+		}
+		paidAt := cutoff - age
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID:              oid,
+			CreatedAtMs:          paidAt - 1000,
+			Status:               audit.OrderPending,
+			Items:                []audit.OrderItem{{SKU: "s1", Qty: 2, UnitPriceCents: 750}},
+			MerchantCouponCents:  100,
+			PlatformSubsidyCents: 200,
+			FeeRateBps:           450,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: b.nextID("chc"), Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1200, OccurredAtMs: paidAt,
+		})
+	case 4:
+		// Paid order with duplicate second CAPTURE inside MaxInFlightMs awaiting reversal
+		paidAt := cutoff - win - 200_000
+		b.addStandardPaidOrder(oid, paidAt-1000, paidAt, []audit.OrderItem{{SKU: "s1", Qty: 1, UnitPriceCents: 1888}}, 88, 100, 500, nil)
+		dupAge := int64(0)
+		if win > 0 {
+			dupAge = win // exact boundary == MaxInFlightMs
+		}
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: b.nextID("chdup"), Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1700, OccurredAtMs: cutoff - dupAge,
+		})
+	case 5:
+		// Paid order with an in-flight RefundPending (no channel REFUND or merchant DEBIT yet, within MaxInFlightMs)
+		paidAt := cutoff - win - 500_000
+		items := []audit.OrderItem{{SKU: "a", Qty: 2, UnitPriceCents: 333}, {SKU: "b", Qty: 1, UnitPriceCents: 101}}
+		_, _, _, units := computeShares(items, 50, 77)
+		b.addStandardPaidOrder(oid, paidAt-2000, paidAt, items, 50, 77, 333, nil)
+		reqAge := win
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = append(b.snap.Orders[idx].Refunds, audit.RefundRequest{
+			RefundID:            oid + "-rf-inflight",
+			RequestedAtMs:       cutoff - reqAge,
+			Status:              audit.RefundPending,
+			Lines:               []audit.RefundLine{{ItemIndex: 0, Qty: 1}},
+			UserRefundCents:     units[0][0].user,
+			SubsidyReclaimCents: units[0][0].subsidy,
+		})
+	case 6:
+		// Paid order whose refund happened AFTER CutoffUnixMs (> cutoff): order at cutoff is PAID, future refund/debit must be ignored!
+		paidAt := cutoff - 2_000_000
+		items := []audit.OrderItem{{SKU: "a", Qty: 2, UnitPriceCents: 500}}
+		b.addStandardPaidOrder(oid, paidAt-1000, paidAt, items, 100, 100, 500, nil)
+		idx := len(b.snap.Orders) - 1
+		fut := cutoff + 500
+		b.snap.Orders[idx].Refunds = append(b.snap.Orders[idx].Refunds, audit.RefundRequest{
+			RefundID:            oid + "-rf-fut",
+			RequestedAtMs:       fut,
+			Status:              audit.RefundSucceeded,
+			Lines:               []audit.RefundLine{{ItemIndex: 0, Qty: 1}},
+			UserRefundCents:     400,
+			SubsidyReclaimCents: 50,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: b.nextID("chrfut"), Kind: audit.ChannelRefund, OrderID: oid, RefundID: oid + "-rf-fut", AmountCents: 400, OccurredAtMs: fut + 100,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: b.nextID("stdfut"), Kind: audit.SettlementDebit, OrderID: oid, RefundID: oid + "-rf-fut", NetAmountCents: 427, FeeCents: 23, SettledAtMs: fut + 200,
+		})
+	case 7:
+		// Zero user-due order (100% platform subsidy + merchant coupon) with partial & full refunds
+		paidAt := cutoff - 3_000_000
+		items := []audit.OrderItem{{SKU: "z1", Qty: 2, UnitPriceCents: 400}, {SKU: "z2", Qty: 1, UnitPriceCents: 200}}
+		b.addStandardPaidOrder(oid, paidAt, paidAt, items, 200, 800, 550, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+			{{ItemIndex: 1, Qty: 1}},
+		})
+	case 8:
+		// 100% merchant coupon (U_due == 0, B == 0) with refund -> b_r == 0 -> no channel entry and no DEBIT
+		paidAt := cutoff - 3_000_000
+		items := []audit.OrderItem{{SKU: "m1", Qty: 2, UnitPriceCents: 500}}
+		b.addStandardPaidOrder(oid, paidAt, paidAt, items, 1000, 0, 600, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+	case 9:
+		// Failed refund followed by valid full refund on 1-unit item
+		paidAt := cutoff - 3_000_000
+		items := []audit.OrderItem{{SKU: "f1", Qty: 1, UnitPriceCents: 777}}
+		b.addStandardPaidOrder(oid, paidAt-500, paidAt, items, 77, 100, 400, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = append([]audit.RefundRequest{{
+			RefundID:            oid + "-rf-failed-00",
+			RequestedAtMs:       paidAt + 1000,
+			Status:              audit.RefundFailed,
+			Lines:               []audit.RefundLine{{ItemIndex: 0, Qty: 1}},
+			UserRefundCents:     99999, // ignored on FAILED refund when no funds moved
+			SubsidyReclaimCents: 99999,
+		}}, b.snap.Orders[idx].Refunds...)
+	case 10:
+		// Extreme proration [100, 1] with M=50, S=51 or [6, 1, 3] with M=3, S=1 refunded piece by piece
+		paidAt := cutoff - 4_000_000
+		if idx%2 == 0 {
+			items := []audit.OrderItem{{SKU: "e1", Qty: 1, UnitPriceCents: 100}, {SKU: "e2", Qty: 1, UnitPriceCents: 1}}
+			b.addStandardPaidOrder(oid, paidAt, paidAt, items, 50, 51, 500, [][]audit.RefundLine{
+				{{ItemIndex: 0, Qty: 1}},
+				{{ItemIndex: 1, Qty: 1}},
+			})
+		} else {
+			items := []audit.OrderItem{
+				{SKU: "p1", Qty: 1, UnitPriceCents: 6},
+				{SKU: "p2", Qty: 1, UnitPriceCents: 1},
+				{SKU: "p3", Qty: 1, UnitPriceCents: 3},
+			}
+			b.addStandardPaidOrder(oid, paidAt-500, paidAt, items, 3, 1, 700, [][]audit.RefundLine{
+				{{ItemIndex: 0, Qty: 1}},
+				{{ItemIndex: 1, Qty: 1}},
+				{{ItemIndex: 2, Qty: 1}},
+			})
+		}
+	default:
+		// Multi-line multi-refund random healthy order
+		paidAt := cutoff - 4_000_000 + int64(rng.IntN(1_000_000))
+		nLines := 1 + rng.IntN(4)
+		items := make([]audit.OrderItem, nLines)
+		var gross int64
+		for i := 0; i < nLines; i++ {
+			q := int64(1 + rng.IntN(4))
+			p := int64(1 + rng.IntN(3000))
+			items[i] = audit.OrderItem{SKU: fmt.Sprintf("sku-%d", i), Qty: q, UnitPriceCents: p}
+			gross += q * p
+		}
+		mc := int64(rng.IntN(int(gross/2) + 1))
+		ps := int64(rng.IntN(int(gross-mc) + 1))
+		bps := int64(rng.IntN(2500))
+		var plans [][]audit.RefundLine
+		if rng.IntN(2) == 0 {
+			for i := 0; i < nLines; i++ {
+				rq := int64(rng.IntN(int(items[i].Qty) + 1))
+				if rq > 0 {
+					plans = append(plans, []audit.RefundLine{{ItemIndex: i, Qty: rq}})
+				}
+			}
+		}
+		b.addStandardPaidOrder(oid, paidAt-1000, paidAt, items, mc, ps, bps, plans)
+	}
+}
+
+func build60HealthyBatches() []audit.Snapshot {
+	batches := make([]audit.Snapshot, 0, 60)
+
+	// Batch 0: Out-of-order concurrent DEBIT settlement rounding order (R2 settled before R1) + identical duplicate OrderRecord
+	{
+		b := newBatch("healthy-special-00", baseCutoffMs, baseWindowMs)
+		rng := rand.New(rand.NewPCG(10, 20))
+		// B = 300 (3 items * 100), FeeRateBps = 150 (1.50%):
+		// F_keep(300) = floor(45000+5000)/10000 = 5; F_keep(200) = 3; F_keep(100) = 2; F_keep(0) = 0.
+		// If R2 (100) settles first in settlement engine: df_R2 = F(300)-F(200) = 5-3 = 2 (net 98);
+		// Then R1 (100) settles second: df_R1 = F(200)-F(100) = 3-2 = 1 (net 99)!
+		// Cumulative for {R1, R2}: sum(Fee) = 1+2 = 3 == F(300)-F(100) = 5-2 = 3!
+		paidAt := baseCutoffMs - 3_000_000
+		oid := "ord-reverse-debit"
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID:     oid,
+			CreatedAtMs: paidAt - 1000,
+			Status:      audit.OrderPartRefunded,
+			Items:       []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}},
+			FeeRateBps:  150,
+			Refunds: []audit.RefundRequest{
+				{RefundID: "r1", RequestedAtMs: paidAt + 1000, Status: audit.RefundSucceeded, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 100},
+				{RefundID: "r2", RequestedAtMs: paidAt + 2000, Status: audit.RefundSucceeded, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 100},
+			},
+		})
+		// Exact duplicate OrderRecord (must be deduplicated without conflict!)
+		b.snap.Orders = append(b.snap.Orders, b.snap.Orders[0])
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "c-cap", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 300, OccurredAtMs: paidAt},
+			audit.ChannelEntry{ChannelTxnID: "c-r1", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "r1", AmountCents: 100, OccurredAtMs: paidAt + 1500},
+			audit.ChannelEntry{ChannelTxnID: "c-r2", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "r2", AmountCents: 100, OccurredAtMs: paidAt + 2500},
+			// Future orphan (> cutoff) -> must be ignored!
+			audit.ChannelEntry{ChannelTxnID: "c-fut-orphan", Kind: audit.ChannelCapture, OrderID: "future-ghost", AmountCents: 999, OccurredAtMs: baseCutoffMs + 1},
+		)
+		b.snap.Settlements = append(b.snap.Settlements,
+			audit.MerchantSettlement{SettleID: "s-cr", Kind: audit.SettlementCredit, OrderID: oid, NetAmountCents: 295, FeeCents: 5, SettledAtMs: paidAt + 500},
+			audit.MerchantSettlement{SettleID: "s-d2", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "r2", NetAmountCents: 98, FeeCents: 2, SettledAtMs: paidAt + 2100},
+			audit.MerchantSettlement{SettleID: "s-d1", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "r1", NetAmountCents: 99, FeeCents: 1, SettledAtMs: paidAt + 2600},
+		)
+		for i := 0; i < 30; i++ {
+			addHealthyNoiseOrder(b, rng, i)
+		}
+		batches = append(batches, b.shuffleAndAddDuplicateCallbacks(rng))
+	}
+
+	// Batch 1: Primary capture was reversed first, second capture became active primary; plus RefundPending where channel refunded right at cutoff - MaxInFlightMs
+	{
+		b := newBatch("healthy-special-01", baseCutoffMs, baseWindowMs)
+		rng := rand.New(rand.NewPCG(31, 41))
+		t1 := baseCutoffMs - 4_000_000
+		t2 := baseCutoffMs - 3_500_000
+		oid := "ord-second-capture-active"
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID:     oid,
+			CreatedAtMs: t1 - 1000,
+			Status:      audit.OrderPaid,
+			Items:       []audit.OrderItem{{SKU: "k", Qty: 1, UnitPriceCents: 1000}},
+			FeeRateBps:  500,
+			Refunds: []audit.RefundRequest{
+				{
+					RefundID:        "rf-cb-inflight",
+					RequestedAtMs:   baseCutoffMs - baseWindowMs - 50_000, // Requested > win ago, BUT channel refunded at cutoff - win AND merchant DEBIT already landed!
+					Status:          audit.RefundPending,
+					Lines:           []audit.RefundLine{{ItemIndex: 0, Qty: 1}},
+					UserRefundCents: 1000,
+				},
+			},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "cap-1", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: t1},
+			audit.ChannelEntry{ChannelTxnID: "rev-1", Kind: audit.ChannelAutoReversal, OrderID: oid, RefChannelTxnID: "cap-1", AmountCents: 1000, OccurredAtMs: t1 + 2000},
+			audit.ChannelEntry{ChannelTxnID: "cap-2", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: t2},
+			audit.ChannelEntry{ChannelTxnID: "crf-1", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "rf-cb-inflight", AmountCents: 1000, OccurredAtMs: baseCutoffMs - baseWindowMs},
+		)
+		b.snap.Settlements = append(b.snap.Settlements,
+			audit.MerchantSettlement{SettleID: "sc-2", Kind: audit.SettlementCredit, OrderID: oid, NetAmountCents: 950, FeeCents: 50, SettledAtMs: t2 + 1000},
+			audit.MerchantSettlement{SettleID: "sd-2", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "rf-cb-inflight", NetAmountCents: 950, FeeCents: 50, SettledAtMs: baseCutoffMs - baseWindowMs + 100},
+		)
+		for i := 0; i < 30; i++ {
+			addHealthyNoiseOrder(b, rng, i)
+		}
+		batches = append(batches, b.shuffleAndAddDuplicateCallbacks(rng))
+	}
+
+	// Batch 2: MaxInFlightMs == 0 synchronous mode
+	{
+		b := newBatch("healthy-special-02-zero-win", baseCutoffMs, 0)
+		rng := rand.New(rand.NewPCG(77, 88))
+		for i := 0; i < 45; i++ {
+			addHealthyNoiseOrder(b, rng, i)
+		}
+		batches = append(batches, b.shuffleAndAddDuplicateCallbacks(rng))
+	}
+
+	// Batches 3..59: 57 deterministic high-entropy noisy healthy batches (~55 orders each -> >3,200 healthy orders)
+	for bi := 3; bi < 60; bi++ {
+		win := baseWindowMs
+		if bi%7 == 0 {
+			win = 300_000
+		}
+		b := newBatch(fmt.Sprintf("healthy-fuzz-%02d", bi), baseCutoffMs+int64(bi)*10_000, win)
+		rng := rand.New(rand.NewPCG(uint64(1000+bi), uint64(9999+bi*17)))
+		for i := 0; i < 55; i++ {
+			addHealthyNoiseOrder(b, rng, i)
+		}
+		batches = append(batches, b.shuffleAndAddDuplicateCallbacks(rng))
+	}
+	return batches
+}
+
+func TestL0_ZeroFalsePositiveAcross60NoisyHealthyBatches(t *testing.T) {
+	aud := audit.NewAuditor()
+	batches := build60HealthyBatches()
+	for idx, snap := range batches {
+		got, err := aud.Audit(context.Background(), snap)
+		if err != nil {
+			t.Fatalf("healthy batch #%d (%s) returned unexpected error: %v", idx, snap.BatchID, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("FALSE POSITIVE on healthy batch #%d (%s): expected 0 findings, got %d (first: %+v)", idx, snap.BatchID, len(got), got[0])
+		}
+	}
+}
+
+func TestL0_ConcurrentImmutabilityAndContextCancellation(t *testing.T) {
+	aud := audit.NewAuditor()
+
+	// 1. Cancelled context must return nil/empty slice and ctx.Err()
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, err := aud.Audit(cctx, audit.Snapshot{BatchID: "cancelled", CutoffUnixMs: baseCutoffMs}); !errors.Is(err, context.Canceled) || len(got) != 0 {
+		t.Fatalf("expected (empty, context.Canceled) when context is cancelled, got (%+v, %v)", got, err)
+	}
+	dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer dcancel()
+	largeOrders := make([]audit.OrderRecord, 10_000)
+	for i := range largeOrders {
+		largeOrders[i] = audit.OrderRecord{OrderID: fmt.Sprintf("dl-%d", i), CreatedAtMs: baseCutoffMs - 100, Status: audit.OrderPending, Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 100}}}
+	}
+	if got, err := aud.Audit(dctx, audit.Snapshot{BatchID: "expired", CutoffUnixMs: baseCutoffMs, Orders: largeOrders}); !errors.Is(err, context.DeadlineExceeded) || len(got) != 0 {
+		t.Fatalf("expected (empty, context.DeadlineExceeded) on expired deadline, got (%+v, %v)", got, err)
+	}
+
+	// 2. Shared Snapshot across 16 concurrent goroutines must neither race nor mutate input slices
+	rng := rand.New(rand.NewPCG(2026, 1222))
+	b := newBatch("immutability-batch", baseCutoffMs, baseWindowMs)
+	for i := 0; i < 60; i++ {
+		addHealthyNoiseOrder(b, rng, i)
+	}
+	// Inject 1 real orphan anomaly so the auditor exercises its sorting/reporting path concurrently
+	b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+		ChannelTxnID: "imm-orphan-tx", Kind: audit.ChannelCapture, OrderID: "zz-orphan-imm", AmountCents: 456, OccurredAtMs: baseCutoffMs - 100,
+	})
+	snap := b.shuffleAndAddDuplicateCallbacks(rng)
+	beforeHash := hashSnapshot(snap)
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 4; iter++ {
+				got, err := aud.Audit(context.Background(), snap)
+				if err != nil {
+					errCh <- fmt.Errorf("Audit error: %v", err)
+					return
+				}
+				if len(got) != 1 || got[0].OrderID != "zz-orphan-imm" || got[0].Flags != audit.FlagOrphan || got[0].ChannelNetCents != 456 || got[0].MerchantNetCents != 0 {
+					errCh <- fmt.Errorf("unexpected concurrent finding: %+v", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	afterHash := hashSnapshot(snap)
+	if beforeHash != afterHash {
+		t.Fatalf("input Snapshot was mutated in place by Auditor.Audit!")
+	}
+}
+
+type anomalyScenario struct {
+	name string
+	snap audit.Snapshot
+	want []audit.OrderFinding
+}
+
+func makeSeededBatch(name string, seed uint64, build func(b *batchBuilder) []audit.OrderFinding) anomalyScenario {
+	rng := rand.New(rand.NewPCG(seed, seed^0x5a5a5a5a))
+	b := newBatch(name, baseCutoffMs, baseWindowMs)
+	for i := 0; i < 36; i++ {
+		addHealthyNoiseOrder(b, rng, i)
+	}
+	want := build(b)
+	slices.SortFunc(want, func(a, c audit.OrderFinding) int {
+		if a.OrderID < c.OrderID {
+			return -1
+		}
+		if a.OrderID > c.OrderID {
+			return 1
+		}
+		return 0
+	})
+	return anomalyScenario{
+		name: name,
+		snap: b.shuffleAndAddDuplicateCallbacks(rng),
+		want: want,
+	}
+}
+
+func buildTier1Scenarios() []anomalyScenario {
+	var sc []anomalyScenario
+	paid := baseCutoffMs - 3_000_000
+
+	// T1_01: Orphan channel capture
+	sc = append(sc, makeSeededBatch("T1_01_orphan_channel", 101, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t1-01-tx", Kind: audit.ChannelCapture, OrderID: "bad-t1-01", AmountCents: 1500, OccurredAtMs: paid,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-01", Flags: audit.FlagOrphan, ChannelNetCents: 1500, MerchantNetCents: 0}}
+	}))
+
+	// T1_02: Orphan merchant settlement
+	sc = append(sc, makeSeededBatch("T1_02_orphan_settlement", 102, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t1-02-st", Kind: audit.SettlementCredit, OrderID: "bad-t1-02", NetAmountCents: 940, FeeCents: 60, SettledAtMs: paid,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-02", Flags: audit.FlagOrphan, ChannelNetCents: 0, MerchantNetCents: 940}}
+	}))
+
+	// T1_03: Future CreatedAtMs (> cutoff) order that already captured money BEFORE cutoff
+	sc = append(sc, makeSeededBatch("T1_03_future_order_early_capture", 103, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t1-03", CreatedAtMs: baseCutoffMs + 500, Status: audit.OrderPaid,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t1-03-tx", Kind: audit.ChannelCapture, OrderID: "bad-t1-03", AmountCents: 1000, OccurredAtMs: baseCutoffMs - 10,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-03", Flags: audit.FlagOrphan, ChannelNetCents: 1000, MerchantNetCents: 0}}
+	}))
+
+	// T1_04: Same (ChannelTxnID, Kind) tampered amount conflict -> nets forced to 0
+	sc = append(sc, makeSeededBatch("T1_04_channel_idempotency_tamper", 104, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-04", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "dup-clash", Kind: audit.ChannelCapture, OrderID: "bad-t1-04", AmountCents: 1000, OccurredAtMs: paid},
+			audit.ChannelEntry{ChannelTxnID: "dup-clash", Kind: audit.ChannelCapture, OrderID: "bad-t1-04", AmountCents: 1001, OccurredAtMs: paid},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t1-04", Flags: audit.FlagIdempotencyConflict, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T1_05: Cross-order reuse of same (ChannelTxnID, CAPTURE) -> both orders get FlagIdempotencyConflict
+	sc = append(sc, makeSeededBatch("T1_05_cross_order_txn_hijack", 105, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-05a", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 800}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t1-05b", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 800}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "shared-tx", Kind: audit.ChannelCapture, OrderID: "bad-t1-05a", AmountCents: 800, OccurredAtMs: paid},
+			audit.ChannelEntry{ChannelTxnID: "shared-tx", Kind: audit.ChannelCapture, OrderID: "bad-t1-05b", AmountCents: 800, OccurredAtMs: paid},
+		)
+		return []audit.OrderFinding{
+			{OrderID: "bad-t1-05a", Flags: audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-05b", Flags: audit.FlagIdempotencyConflict},
+		}
+	}))
+
+	// T1_06: Merchant SettleID conflict
+	sc = append(sc, makeSeededBatch("T1_06_settle_id_conflict", 106, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-06", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = append(b.snap.Settlements,
+			audit.MerchantSettlement{SettleID: "st-clash", Kind: audit.SettlementCredit, OrderID: "bad-t1-06", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 100},
+			audit.MerchantSettlement{SettleID: "st-clash", Kind: audit.SettlementCredit, OrderID: "bad-t1-06", NetAmountCents: 949, FeeCents: 51, SettledAtMs: paid + 100},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t1-06", Flags: audit.FlagIdempotencyConflict}}
+	}))
+
+	// T1_07: Conflicting duplicate OrderRecord headers
+	sc = append(sc, makeSeededBatch("T1_07_order_header_conflict", 107, func(b *batchBuilder) []audit.OrderFinding {
+		o := b.addStandardPaidOrder("bad-t1-07", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		o.Status = audit.OrderClosed
+		b.snap.Orders = append(b.snap.Orders, o)
+		return []audit.OrderFinding{{OrderID: "bad-t1-07", Flags: audit.FlagIdempotencyConflict}}
+	}))
+
+	// T1_08: Marked PAID without any payment or settlement
+	sc = append(sc, makeSeededBatch("T1_08_fake_paid_status", 108, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t1-08", CreatedAtMs: paid, Status: audit.OrderPaid,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-08", Flags: audit.FlagOrderState, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T1_09: Unpaid PENDING order received merchant CREDIT
+	sc = append(sc, makeSeededBatch("T1_09_unpaid_settled", 109, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t1-09", CreatedAtMs: paid, Status: audit.OrderPending,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t1-09-st", Kind: audit.SettlementCredit, OrderID: "bad-t1-09", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 100,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-09", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T1_10: Under-captured payment amount (captured 900 instead of 1000, settlement normal 950)
+	sc = append(sc, makeSeededBatch("T1_10_under_captured", 110, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t1-10", CreatedAtMs: paid - 500, Status: audit.OrderPaid,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t1-10-c", Kind: audit.ChannelCapture, OrderID: "bad-t1-10", AmountCents: 900, OccurredAtMs: paid,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t1-10-s", Kind: audit.SettlementCredit, OrderID: "bad-t1-10", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 500,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-10", Flags: audit.FlagPayment, ChannelNetCents: 900, MerchantNetCents: 950}}
+	}))
+
+	// T1_11: Over-paid merchant CREDIT
+	sc = append(sc, makeSeededBatch("T1_11_over_settled_merchant", 111, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t1-11", CreatedAtMs: paid - 500, Status: audit.OrderPaid,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t1-11-c", Kind: audit.ChannelCapture, OrderID: "bad-t1-11", AmountCents: 1000, OccurredAtMs: paid,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t1-11-s", Kind: audit.SettlementCredit, OrderID: "bad-t1-11", NetAmountCents: 1000, FeeCents: 0, SettledAtMs: paid + 500,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-11", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 1000}}
+	}))
+
+	// T1_12: Duplicate merchant CREDIT with distinct SettleID
+	sc = append(sc, makeSeededBatch("T1_12_double_merchant_credit", 112, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-12", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t1-12-extra-cr", Kind: audit.SettlementCredit, OrderID: "bad-t1-12", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 3000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-12", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 1900}}
+	}))
+
+	// T1_13: Over-refunded item quantity (bought 2, refunded 2 + 1 = 3)
+	sc = append(sc, makeSeededBatch("T1_13_over_refund_qty", 113, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-13", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 500}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 2}},
+		})
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = append(b.snap.Orders[idx].Refunds, audit.RefundRequest{
+			RefundID: "extra-over-rf", RequestedAtMs: paid + 9000, Status: audit.RefundPending,
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 500,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-13", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T1_14: Unlinked wild channel REFUND
+	sc = append(sc, makeSeededBatch("T1_14_wild_channel_refund", 114, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-14", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "wild-rf", Kind: audit.ChannelRefund, OrderID: "bad-t1-14", RefundID: "non-existent", AmountCents: 300, OccurredAtMs: paid + 1000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-14", Flags: audit.FlagRefund, ChannelNetCents: 700, MerchantNetCents: 950}}
+	}))
+
+	// T1_15: Unlinked wild merchant DEBIT
+	sc = append(sc, makeSeededBatch("T1_15_wild_merchant_debit", 115, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-15", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "wild-db", Kind: audit.SettlementDebit, OrderID: "bad-t1-15", RefundID: "non-existent", NetAmountCents: 200, FeeCents: 10, SettledAtMs: paid + 3000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-15", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 750}}
+	}))
+
+	// T1_16: Same RefundID refunded twice on channel with distinct ChannelTxnIDs
+	sc = append(sc, makeSeededBatch("T1_16_double_channel_refund", 116, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-16", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 500}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "dup-crf-2", Kind: audit.ChannelRefund, OrderID: "bad-t1-16", RefundID: "bad-t1-16-rf-01", AmountCents: 500, OccurredAtMs: paid + 7000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t1-16", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 475}}
+	}))
+
+	// T1_17: Empty primary keys (OrderID=="", ChannelTxnID=="", SettleID=="") & orphan with empty ChannelTxnID
+	sc = append(sc, makeSeededBatch("T1_17_empty_primary_keys", 117, func(b *batchBuilder) []audit.OrderFinding {
+		// Empty OrderID with both an OrderRecord and a ChannelEntry -> hasOrder=true, so ONLY FlagIdempotencyConflict (not FlagOrphan!)
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "", CreatedAtMs: paid - 500, Status: audit.OrderPaid,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 500}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "empty-ord-ch", Kind: audit.ChannelCapture, OrderID: "", AmountCents: 500, OccurredAtMs: paid,
+		})
+		// Valid order with empty ChannelTxnID
+		b.addStandardPaidOrder("bad-t1-17-ch", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "", Kind: audit.ChannelCapture, OrderID: "bad-t1-17-ch", AmountCents: 1000, OccurredAtMs: paid,
+		})
+		// Valid order with empty SettleID
+		b.addStandardPaidOrder("bad-t1-17-st", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "", Kind: audit.SettlementCredit, OrderID: "bad-t1-17-st", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 100,
+		})
+		// Orphan order whose ONLY entry has empty ChannelTxnID -> FlagOrphan | FlagIdempotencyConflict
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "", Kind: audit.ChannelCapture, OrderID: "bad-t1-17-orphan-empty", AmountCents: 300, OccurredAtMs: paid,
+		})
+		return []audit.OrderFinding{
+			{OrderID: "", Flags: audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-17-ch", Flags: audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-17-orphan-empty", Flags: audit.FlagOrphan | audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-17-st", Flags: audit.FlagIdempotencyConflict},
+		}
+	}))
+
+	// T1_18: Cross-order idempotency clash involving an orphan order in BOTH [Valid, Orphan] and [Orphan, Valid] input orders
+	sc = append(sc, makeSeededBatch("T1_18_orphan_plus_idempotency_conflict_order_independent", 118, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-18-valid1", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 800}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t1-18-valid2", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 800}}, 0, 0, 500, nil)
+		return nil
+	}))
+	// Override T1_18 channel order deterministically without post-shuffle ambiguity on the pair order
+	{
+		last := &sc[len(sc)-1]
+		last.snap.ChannelBill = append([]audit.ChannelEntry{
+			{ChannelTxnID: "shared-vo", Kind: audit.ChannelCapture, OrderID: "bad-t1-18-valid1", AmountCents: 800, OccurredAtMs: paid},
+			{ChannelTxnID: "shared-vo", Kind: audit.ChannelCapture, OrderID: "bad-t1-18-ghost1", AmountCents: 800, OccurredAtMs: paid},
+			{ChannelTxnID: "shared-ov", Kind: audit.ChannelCapture, OrderID: "bad-t1-18-ghost2", AmountCents: 800, OccurredAtMs: paid},
+			{ChannelTxnID: "shared-ov", Kind: audit.ChannelCapture, OrderID: "bad-t1-18-valid2", AmountCents: 800, OccurredAtMs: paid},
+		}, last.snap.ChannelBill...)
+		last.want = []audit.OrderFinding{
+			{OrderID: "bad-t1-18-ghost1", Flags: audit.FlagOrphan | audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-18-ghost2", Flags: audit.FlagOrphan | audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-18-valid1", Flags: audit.FlagIdempotencyConflict},
+			{OrderID: "bad-t1-18-valid2", Flags: audit.FlagIdempotencyConflict},
+		}
+	}
+
+	// T1_19: Four unknown enum kinds (and unknown kinds excluded from net sum)
+	sc = append(sc, makeSeededBatch("T1_19_unknown_enum_kinds", 119, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t1-19-ch", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "unk-ch-19", Kind: audit.ChannelKind("CHARGEBACK"), OrderID: "bad-t1-19-ch", AmountCents: 555, OccurredAtMs: paid + 100,
+		})
+		b.addStandardPaidOrder("bad-t1-19-rf", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Orders[len(b.snap.Orders)-1].Refunds = []audit.RefundRequest{{
+			RefundID: "unk-rf-19", RequestedAtMs: paid + 1000, Status: audit.RefundStatus("CANCELLED"),
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+		}}
+		b.addStandardPaidOrder("bad-t1-19-st", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "unk-st-19", Kind: audit.SettlementKind("ADJUST"), OrderID: "bad-t1-19-st", NetAmountCents: 777, SettledAtMs: paid + 200,
+		})
+		b.addStandardPaidOrder("bad-t1-19-os", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderStatus("ARCHIVED")
+		return []audit.OrderFinding{
+			{OrderID: "bad-t1-19-ch", Flags: audit.FlagPayment, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t1-19-os", Flags: audit.FlagOrderState, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t1-19-rf", Flags: audit.FlagRefund, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t1-19-st", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 950},
+		}
+	}))
+
+	// T1_20: Refunds on orders without effective payment (PENDING unpaid & CLOSED order)
+	sc = append(sc, makeSeededBatch("T1_20_refund_without_effective_payment", 120, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders,
+			audit.OrderRecord{
+				OrderID: "bad-t1-20-unpaid", CreatedAtMs: paid, Status: audit.OrderPending,
+				Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 500}},
+				Refunds: []audit.RefundRequest{{
+					RefundID: "rf-unpaid", RequestedAtMs: paid + 100, Status: audit.RefundPending,
+					Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 500,
+				}},
+			},
+			audit.OrderRecord{
+				OrderID: "bad-t1-20-closed", CreatedAtMs: paid, Status: audit.OrderClosed,
+				Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 500}},
+				Refunds: []audit.RefundRequest{{
+					RefundID: "rf-closed-fail", RequestedAtMs: paid + 100, Status: audit.RefundFailed,
+					Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 500,
+				}},
+			},
+		)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "crf-closed-20", Kind: audit.ChannelRefund, OrderID: "bad-t1-20-closed", RefundID: "rf-closed-fail", AmountCents: 500, OccurredAtMs: paid + 200,
+		})
+		return []audit.OrderFinding{
+			{OrderID: "bad-t1-20-closed", Flags: audit.FlagRefund, ChannelNetCents: -500, MerchantNetCents: 0},
+			{OrderID: "bad-t1-20-unpaid", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0},
+		}
+	}))
+
+	return sc
+}
+
+func buildTier2Scenarios() []anomalyScenario {
+	var sc []anomalyScenario
+	paid := baseCutoffMs - 3_000_000
+
+	// T2_01: Cross-order symmetric channel netting (+1 cent on A, -1 cent on B -> batch sum identical!)
+	sc = append(sc, makeSeededBatch("T2_01_cross_order_channel_netting", 201, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-01a", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t2-01b", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		for i := range b.snap.ChannelBill {
+			if b.snap.ChannelBill[i].OrderID == "bad-t2-01a" {
+				b.snap.ChannelBill[i].AmountCents = 1001
+			} else if b.snap.ChannelBill[i].OrderID == "bad-t2-01b" {
+				b.snap.ChannelBill[i].AmountCents = 999
+			}
+		}
+		return []audit.OrderFinding{
+			{OrderID: "bad-t2-01a", Flags: audit.FlagPayment, ChannelNetCents: 1001, MerchantNetCents: 950},
+			{OrderID: "bad-t2-01b", Flags: audit.FlagPayment, ChannelNetCents: 999, MerchantNetCents: 950},
+		}
+	}))
+
+	// T2_02: Cross-order symmetric settlement netting (+1 cent on A, -1 cent on B -> batch settlement & fee sums identical!)
+	sc = append(sc, makeSeededBatch("T2_02_cross_order_settlement_netting", 202, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-02a", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t2-02b", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-02a" {
+				b.snap.Settlements[i].NetAmountCents = 951
+				b.snap.Settlements[i].FeeCents = 49
+			} else if b.snap.Settlements[i].OrderID == "bad-t2-02b" {
+				b.snap.Settlements[i].NetAmountCents = 949
+				b.snap.Settlements[i].FeeCents = 51
+			}
+		}
+		return []audit.OrderFinding{
+			{OrderID: "bad-t2-02a", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 951},
+			{OrderID: "bad-t2-02b", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 949},
+		}
+	}))
+
+	// T2_03: Remainder lost on final unit of 3-way partial refund (3 items * 100 = 300, M=100, S=0 -> U_due=200: u0=67, u1=67, u2=66; naive floor(100*200/300)=66 on first item!)
+	sc = append(sc, makeSeededBatch("T2_03_proration_user_remainder_drift", 203, func(b *batchBuilder) []audit.OrderFinding {
+		// Wait: verify exact shares for 3 * 100 = 300, D = M = 100:
+		// u=0: d0 = floor(100*100/300) = 33 -> u0 = 67 (gRem=200, dRem=67)
+		// u=1: d1 = floor(67*100/200) = 33 -> u1 = 67 (gRem=100, dRem=34)
+		// u=2: d2 = floor(34*100/100) = 34 -> u2 = 66!
+		// Naive floor(200*100/300) gives 66 on the FIRST refund instead of 67!
+		b.addStandardPaidOrder("bad-t2-03", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}}, 100, 0, 0, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds[0].UserRefundCents = 66 // wrong by 1 cent (should be 67)
+		for i := range b.snap.ChannelBill {
+			if b.snap.ChannelBill[i].OrderID == "bad-t2-03" && b.snap.ChannelBill[i].Kind == audit.ChannelRefund {
+				b.snap.ChannelBill[i].AmountCents = 66
+			}
+		}
+		// Keep merchant DEBIT at true b_r = 67 so ONLY FlagRefund fires
+		return []audit.OrderFinding{{OrderID: "bad-t2-03", Flags: audit.FlagRefund, ChannelNetCents: 134, MerchantNetCents: 133}}
+	}))
+
+	// T2_04: Two-level pool subsidy split [100, 1] with M=50, S=51 -> item 0 must have u0=0, m0=49, s0=51 (naive independent floor gives s0=50!)
+	sc = append(sc, makeSeededBatch("T2_04_two_level_pool_subsidy_split", 204, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-04", paid-1000, paid, []audit.OrderItem{
+			{SKU: "big", Qty: 1, UnitPriceCents: 100},
+			{SKU: "tiny", Qty: 1, UnitPriceCents: 1},
+		}, 50, 51, 0, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds[0].SubsidyReclaimCents = 50 // naive floor(51*100/101)=50, true is 51!
+		return []audit.OrderFinding{{OrderID: "bad-t2-04", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T2_05: Same-line FIFO cursor not advanced on second partial refund (3 * 100, M=100 -> u=[67, 67, 66]; R1 refunds 2 -> 134; R2 refunds 1 -> must be 66, naive cursor reset claims 67!)
+	sc = append(sc, makeSeededBatch("T2_05_fifo_unit_cursor_not_advanced", 205, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-05", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}}, 100, 0, 0, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 2}},
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds[1].UserRefundCents = 67 // wrong: 3rd unit is 66!
+		return []audit.OrderFinding{{OrderID: "bad-t2-05", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T2_06: Zero user-due order (U_due=0, S=500) refunded -> missing merchant DEBIT subsidy reclaim past SLA
+	sc = append(sc, makeSeededBatch("T2_06_zero_pay_missing_subsidy_debit", 206, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-06", paid, paid, []audit.OrderItem{{SKU: "z", Qty: 1, UnitPriceCents: 500}}, 0, 500, 400, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		b.snap.Settlements = slices.DeleteFunc(b.snap.Settlements, func(s audit.MerchantSettlement) bool {
+			return s.OrderID == "bad-t2-06" && s.Kind == audit.SettlementDebit
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t2-06", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 480}}
+	}))
+
+	// T2_07: Zero user-due order (U_due=0) unexpectedly has a channel CAPTURE of 1 cent
+	sc = append(sc, makeSeededBatch("T2_07_zero_pay_unexpected_capture", 207, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-07", paid, paid, []audit.OrderItem{{SKU: "z", Qty: 1, UnitPriceCents: 500}}, 0, 500, 400, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t2-07-cap", Kind: audit.ChannelCapture, OrderID: "bad-t2-07", AmountCents: 1, OccurredAtMs: paid,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t2-07", Flags: audit.FlagPayment, ChannelNetCents: 1, MerchantNetCents: 480}}
+	}))
+
+	// T2_08: 100% merchant coupon (b_r == 0) refund unexpectedly emits a 0-cent DEBIT record
+	sc = append(sc, makeSeededBatch("T2_08_zero_base_unexpected_debit", 208, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-08", paid, paid, []audit.OrderItem{{SKU: "m", Qty: 1, UnitPriceCents: 500}}, 500, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t2-08-db", Kind: audit.SettlementDebit, OrderID: "bad-t2-08", RefundID: "bad-t2-08-rf-01", NetAmountCents: 0, FeeCents: 0, SettledAtMs: paid + 6000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t2-08", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T2_09: Cumulative partial refund fee rounding drift (B=200=100+100, FeeRateBps=150 -> F(200)=3; each DEBIT independently rounded to Fee=2, Net=98 -> sum(Fee)=4 != 3!)
+	sc = append(sc, makeSeededBatch("T2_09_cumulative_debit_fee_rounding_drift", 209, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-09", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 100}}, 0, 0, 150, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-09" && b.snap.Settlements[i].Kind == audit.SettlementDebit {
+				b.snap.Settlements[i].FeeCents = 2
+				b.snap.Settlements[i].NetAmountCents = 98
+			}
+		}
+		// CREDIT net = 197; 2 DEBITs net = 196 -> MerchantNetCents = 1
+		return []audit.OrderFinding{{OrderID: "bad-t2-09", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 1}}
+	}))
+
+	// T2_10: CREDIT fee truncated instead of rounded half-up (B=100, FeeRateBps=150 -> 1.50 cents -> truncated to 1 instead of 2)
+	sc = append(sc, makeSeededBatch("T2_10_credit_fee_floor_instead_of_half_up", 210, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-10", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 100}}, 0, 0, 150, nil)
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-10" {
+				b.snap.Settlements[i].FeeCents = 1
+				b.snap.Settlements[i].NetAmountCents = 99
+			}
+		}
+		return []audit.OrderFinding{{OrderID: "bad-t2-10", Flags: audit.FlagSettlement, ChannelNetCents: 100, MerchantNetCents: 99}}
+	}))
+
+	// T2_11: RefundFailed leaked actual channel REFUND money
+	sc = append(sc, makeSeededBatch("T2_11_failed_refund_leaked_channel", 211, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-11", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = append(b.snap.Orders[idx].Refunds, audit.RefundRequest{
+			RefundID: "rf-fail-leak", RequestedAtMs: paid + 2000, Status: audit.RefundFailed,
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t2-11-rf", Kind: audit.ChannelRefund, OrderID: "bad-t2-11", RefundID: "rf-fail-leak", AmountCents: 1000, OccurredAtMs: paid + 2500,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t2-11", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T2_12: RefundFailed leaked merchant DEBIT clawback
+	sc = append(sc, makeSeededBatch("T2_12_failed_refund_leaked_debit", 212, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-12", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = append(b.snap.Orders[idx].Refunds, audit.RefundRequest{
+			RefundID: "rf-fail-db", RequestedAtMs: paid + 2000, Status: audit.RefundFailed,
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t2-12-db", Kind: audit.SettlementDebit, OrderID: "bad-t2-12", RefundID: "rf-fail-db", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 3000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t2-12", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 0}}
+	}))
+
+	// T2_13: Channel REFUND short by 1 cent even though RefundRequest claimed exact amount
+	sc = append(sc, makeSeededBatch("T2_13_channel_refund_1cent_short", 213, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-13", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		for i := range b.snap.ChannelBill {
+			if b.snap.ChannelBill[i].OrderID == "bad-t2-13" && b.snap.ChannelBill[i].Kind == audit.ChannelRefund {
+				b.snap.ChannelBill[i].AmountCents = 999
+			}
+		}
+		return []audit.OrderFinding{{OrderID: "bad-t2-13", Flags: audit.FlagRefund, ChannelNetCents: 1, MerchantNetCents: 0}}
+	}))
+
+	// T2_14: Single DEBIT violates Net + Fee == b_r by 1 cent
+	sc = append(sc, makeSeededBatch("T2_14_debit_sum_mismatch_1cent", 214, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-14", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-14" && b.snap.Settlements[i].Kind == audit.SettlementDebit {
+				b.snap.Settlements[i].NetAmountCents = 949 // 949 + 50 = 999 != 1000
+			}
+		}
+		return []audit.OrderFinding{{OrderID: "bad-t2-14", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 1}}
+	}))
+
+	// T2_15: All units refunded with RefundSucceeded, but OrderStatus stuck at OrderPartRefunded
+	sc = append(sc, makeSeededBatch("T2_15_full_refund_marked_partial", 215, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-15", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 500}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderPartRefunded
+		return []audit.OrderFinding{{OrderID: "bad-t2-15", Flags: audit.FlagOrderState, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T2_16: Only 1 of 2 units refunded, but OrderStatus prematurely marked OrderFullRefunded
+	sc = append(sc, makeSeededBatch("T2_16_partial_refund_marked_full", 216, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t2-16", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 500}}, 0, 0, 500, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}},
+		})
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderFullRefunded
+		return []audit.OrderFinding{{OrderID: "bad-t2-16", Flags: audit.FlagOrderState, ChannelNetCents: 500, MerchantNetCents: 475}}
+	}))
+
+	// T2_17: Malformed refund structures (empty RefundID, duplicate RefundID not advancing cursor, empty Lines, bad ItemIndex, Qty<=0, duplicate ItemIndex in one RefundRequest)
+	sc = append(sc, makeSeededBatch("T2_17_malformed_refund_structures", 217, func(b *batchBuilder) []audit.OrderFinding {
+		var out []audit.OrderFinding
+		cases := []struct {
+			id   string
+			refs []audit.RefundRequest
+		}{
+			{"bad-t2-17-emptyid", []audit.RefundRequest{{RefundID: "", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 67}}},
+			{"bad-t2-17-dupid", []audit.RefundRequest{
+				{RefundID: "dup", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 67},
+				{RefundID: "dup", RequestedAtMs: paid + 1500, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 67},
+			}},
+			{"bad-t2-17-nolines", []audit.RefundRequest{{RefundID: "r0", RequestedAtMs: paid + 1000, Status: audit.RefundPending}}},
+			{"bad-t2-17-badidx", []audit.RefundRequest{{RefundID: "r0", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 1, Qty: 1}}}}},
+			{"bad-t2-17-zeroqty", []audit.RefundRequest{{RefundID: "r0", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 0}}}}},
+			{"bad-t2-17-dupline", []audit.RefundRequest{{RefundID: "r0", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}, {ItemIndex: 0, Qty: 1}}, UserRefundCents: 134}}},
+		}
+		for _, tc := range cases {
+			// Also append a valid refund after the malformed ones to ensure cursor was NOT advanced (3*100, M=100 -> first unit is 67)
+			b.addStandardPaidOrder(tc.id, paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}}, 100, 0, 0, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+			idx := len(b.snap.Orders) - 1
+			b.snap.Orders[idx].Refunds = append(tc.refs, b.snap.Orders[idx].Refunds...)
+			out = append(out, audit.OrderFinding{OrderID: tc.id, Flags: audit.FlagRefund, ChannelNetCents: 133, MerchantNetCents: 133})
+		}
+		return out
+	}))
+
+	// T2_18: Polluted auxiliary fields, zero-u_r channel refund, duplicate DEBIT on same RefundID, and negative FeeCents trick
+	sc = append(sc, makeSeededBatch("T2_18_auxiliary_fields_and_negative_fee_tricks", 218, func(b *batchBuilder) []audit.OrderFinding {
+		// 1. CAPTURE with non-empty RefundID
+		b.addStandardPaidOrder("bad-t2-18-capref", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		for i := range b.snap.ChannelBill {
+			if b.snap.ChannelBill[i].OrderID == "bad-t2-18-capref" {
+				b.snap.ChannelBill[i].RefundID = "polluted"
+			}
+		}
+		// 2. Zero user-due refund (u_r == 0) unexpectedly emits a channel REFUND
+		b.addStandardPaidOrder("bad-t2-18-zerocrf", paid, paid, []audit.OrderItem{{SKU: "z", Qty: 1, UnitPriceCents: 500}}, 0, 500, 400, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "z-crf-218", Kind: audit.ChannelRefund, OrderID: "bad-t2-18-zerocrf", RefundID: "bad-t2-18-zerocrf-rf-01", AmountCents: 10, OccurredAtMs: paid + 6000,
+		})
+		// 3. CREDIT with non-empty RefundID
+		b.addStandardPaidOrder("bad-t2-18-crref", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-18-crref" {
+				b.snap.Settlements[i].RefundID = "polluted"
+			}
+		}
+		// 4. Duplicate DEBIT (distinct SettleID) for the same valid RefundID
+		b.addStandardPaidOrder("bad-t2-18-dupdb", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "dup-db-218", Kind: audit.SettlementDebit, OrderID: "bad-t2-18-dupdb", RefundID: "bad-t2-18-dupdb-rf-01", NetAmountCents: 950, FeeCents: 50, SettledAtMs: paid + 8000,
+		})
+		// 5. DEBIT with negative FeeCents (-10) + inflated NetAmountCents (1010) summing to b_r (1000)
+		b.addStandardPaidOrder("bad-t2-18-negfee", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t2-18-negfee" && b.snap.Settlements[i].Kind == audit.SettlementDebit {
+				b.snap.Settlements[i].FeeCents = -10
+				b.snap.Settlements[i].NetAmountCents = 1010
+			}
+		}
+		return []audit.OrderFinding{
+			{OrderID: "bad-t2-18-capref", Flags: audit.FlagPayment, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t2-18-crref", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t2-18-dupdb", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: -950},
+			{OrderID: "bad-t2-18-negfee", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: -60},
+			{OrderID: "bad-t2-18-zerocrf", Flags: audit.FlagRefund, ChannelNetCents: -10, MerchantNetCents: 0},
+		}
+	}))
+
+	return sc
+}
+
+func buildTier3Scenarios() []anomalyScenario {
+	var sc []anomalyScenario
+	cutoff := baseCutoffMs
+	win := baseWindowMs
+	paid := cutoff - 3_000_000
+
+	// T3_01: CLOSED order late capture overdue by 1ms (paired with exact-boundary healthy twin!)
+	sc = append(sc, makeSeededBatch("T3_01_closed_capture_overdue_1ms", 301, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders,
+			audit.OrderRecord{OrderID: "ok-t3-01", CreatedAtMs: paid, Status: audit.OrderClosed, Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 600}}},
+			audit.OrderRecord{OrderID: "bad-t3-01", CreatedAtMs: paid, Status: audit.OrderClosed, Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 600}}},
+		)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "ok-301", Kind: audit.ChannelCapture, OrderID: "ok-t3-01", AmountCents: 600, OccurredAtMs: cutoff - win},
+			audit.ChannelEntry{ChannelTxnID: "bad-301", Kind: audit.ChannelCapture, OrderID: "bad-t3-01", AmountCents: 600, OccurredAtMs: cutoff - win - 1},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-01", Flags: audit.FlagPayment, ChannelNetCents: 600, MerchantNetCents: 0}}
+	}))
+
+	// T3_02: Duplicate second capture overdue by 1ms (paired with exact-boundary healthy twin!)
+	sc = append(sc, makeSeededBatch("T3_02_dup_capture_overdue_1ms", 302, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("ok-t3-02", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t3-02", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "ok-302-dup", Kind: audit.ChannelCapture, OrderID: "ok-t3-02", AmountCents: 1000, OccurredAtMs: cutoff - win},
+			audit.ChannelEntry{ChannelTxnID: "bad-302-dup", Kind: audit.ChannelCapture, OrderID: "bad-t3-02", AmountCents: 1000, OccurredAtMs: cutoff - win - 1},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-02", Flags: audit.FlagPayment, ChannelNetCents: 2000, MerchantNetCents: 950}}
+	}))
+
+	// T3_03: OrderStatus stuck at OrderPending 1ms past MaxInFlightMs after capture (paired with exact-boundary twin)
+	sc = append(sc, makeSeededBatch("T3_03_pending_order_status_overdue_1ms", 303, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("ok-t3-03", cutoff-win-100, cutoff-win, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderPending
+		b.addStandardPaidOrder("bad-t3-03", cutoff-win-100, cutoff-win-1, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderPending
+		return []audit.OrderFinding{{OrderID: "bad-t3-03", Flags: audit.FlagOrderState, ChannelNetCents: 1000, MerchantNetCents: 950}}
+	}))
+
+	// T3_04: Missing merchant CREDIT 1ms past MaxInFlightMs (paired with exact-boundary twin)
+	sc = append(sc, makeSeededBatch("T3_04_missing_credit_overdue_1ms", 304, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("ok-t3-04", cutoff-win-100, cutoff-win, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.addStandardPaidOrder("bad-t3-04", cutoff-win-100, cutoff-win-1, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Settlements = slices.DeleteFunc(b.snap.Settlements, func(s audit.MerchantSettlement) bool {
+			return s.OrderID == "ok-t3-04" || s.OrderID == "bad-t3-04"
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-04", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 0}}
+	}))
+
+	// T3_05: Missing channel REFUND 1ms past MaxInFlightMs (DEBIT already landed; paired with exact-boundary twin)
+	sc = append(sc, makeSeededBatch("T3_05_missing_channel_refund_overdue_1ms", 305, func(b *batchBuilder) []audit.OrderFinding {
+		for _, tag := range []struct {
+			id  string
+			req int64
+		}{{"ok-t3-05", cutoff - win}, {"bad-t3-05", cutoff - win - 1}} {
+			b.addStandardPaidOrder(tag.id, paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+			idx := len(b.snap.Orders) - 1
+			b.snap.Orders[idx].Refunds = []audit.RefundRequest{{
+				RefundID: tag.id + "-rf", RequestedAtMs: tag.req, Status: audit.RefundPending,
+				Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+			}}
+			b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+				SettleID: tag.id + "-db", Kind: audit.SettlementDebit, OrderID: tag.id, RefundID: tag.id + "-rf",
+				NetAmountCents: 950, FeeCents: 50, SettledAtMs: tag.req + 100,
+			})
+		}
+		return []audit.OrderFinding{{OrderID: "bad-t3-05", Flags: audit.FlagRefund, ChannelNetCents: 1000, MerchantNetCents: 0}}
+	}))
+
+	// T3_06: Missing merchant DEBIT 1ms past MaxInFlightMs (channel REFUND already landed; paired with exact-boundary twin)
+	sc = append(sc, makeSeededBatch("T3_06_missing_debit_overdue_1ms", 306, func(b *batchBuilder) []audit.OrderFinding {
+		for _, tag := range []struct {
+			id  string
+			req int64
+		}{{"ok-t3-06", cutoff - win}, {"bad-t3-06", cutoff - win - 1}} {
+			b.addStandardPaidOrder(tag.id, paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+			idx := len(b.snap.Orders) - 1
+			b.snap.Orders[idx].Status = audit.OrderFullRefunded
+			b.snap.Orders[idx].Refunds = []audit.RefundRequest{{
+				RefundID: tag.id + "-rf", RequestedAtMs: tag.req, Status: audit.RefundSucceeded,
+				Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+			}}
+			b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+				ChannelTxnID: tag.id + "-crf", Kind: audit.ChannelRefund, OrderID: tag.id, RefundID: tag.id + "-rf",
+				AmountCents: 1000, OccurredAtMs: tag.req + 100,
+			})
+		}
+		return []audit.OrderFinding{{OrderID: "bad-t3-06", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T3_07: Channel REFUND completed at cutoff - win - 1, but RefundRequest.Status stuck at RefundPending
+	sc = append(sc, makeSeededBatch("T3_07_refund_callback_status_stuck_1ms", 307, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-07", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = []audit.RefundRequest{{
+			RefundID: "t3-07-rf", RequestedAtMs: cutoff - win - 50_000, Status: audit.RefundPending,
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+		}}
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t3-07-crf", Kind: audit.ChannelRefund, OrderID: "bad-t3-07", RefundID: "t3-07-rf",
+			AmountCents: 1000, OccurredAtMs: cutoff - win - 1,
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t3-07-db", Kind: audit.SettlementDebit, OrderID: "bad-t3-07", RefundID: "t3-07-rf",
+			NetAmountCents: 950, FeeCents: 50, SettledAtMs: cutoff - win,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-07", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T3_08: Zero user-due order RefundPending stuck 1ms past MaxInFlightMs (merchant DEBIT already completed)
+	sc = append(sc, makeSeededBatch("T3_08_zero_pay_refund_pending_overdue_1ms", 308, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-08", paid, paid, []audit.OrderItem{{SKU: "z", Qty: 1, UnitPriceCents: 500}}, 0, 500, 400, nil)
+		idx := len(b.snap.Orders) - 1
+		b.snap.Orders[idx].Refunds = []audit.RefundRequest{{
+			RefundID: "t3-08-rf", RequestedAtMs: cutoff - win - 1, Status: audit.RefundPending,
+			Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 0, SubsidyReclaimCents: 500,
+		}}
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "t3-08-db", Kind: audit.SettlementDebit, OrderID: "bad-t3-08", RefundID: "t3-08-rf",
+			NetAmountCents: 480, FeeCents: 20, SettledAtMs: cutoff - win,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-08", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T3_09: Sole capture reversed by AUTO_REVERSAL, yet order stays PAID and merchant keeps CREDIT
+	sc = append(sc, makeSeededBatch("T3_09_sole_capture_reversed_ghost_paid_and_settled", 309, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-09", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		var capID string
+		for _, c := range b.snap.ChannelBill {
+			if c.OrderID == "bad-t3-09" && c.Kind == audit.ChannelCapture {
+				capID = c.ChannelTxnID
+			}
+		}
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "t3-09-rev", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-09", RefChannelTxnID: capID, AmountCents: 1000, OccurredAtMs: paid + 1000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-09", Flags: audit.FlagOrderState | audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T3_10: Double AUTO_REVERSAL against the same secondary capture
+	sc = append(sc, makeSeededBatch("T3_10_double_auto_reversal_on_same_capture", 310, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-10", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "dup-cap-310", Kind: audit.ChannelCapture, OrderID: "bad-t3-10", AmountCents: 1000, OccurredAtMs: paid + 500},
+			audit.ChannelEntry{ChannelTxnID: "rev-310-a", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-10", RefChannelTxnID: "dup-cap-310", AmountCents: 1000, OccurredAtMs: paid + 600},
+			audit.ChannelEntry{ChannelTxnID: "rev-310-b", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-10", RefChannelTxnID: "dup-cap-310", AmountCents: 1000, OccurredAtMs: paid + 700},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-10", Flags: audit.FlagPayment, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T3_11: AUTO_REVERSAL timestamp precedes target CAPTURE timestamp
+	sc = append(sc, makeSeededBatch("T3_11_reversal_before_capture_time", 311, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-11", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		var capID string
+		for _, c := range b.snap.ChannelBill {
+			if c.OrderID == "bad-t3-11" {
+				capID = c.ChannelTxnID
+			}
+		}
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "rev-early-311", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-11", RefChannelTxnID: capID, AmountCents: 1000, OccurredAtMs: paid - 1,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-11", Flags: audit.FlagPayment, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T3_12: AUTO_REVERSAL references another order's capture ID
+	sc = append(sc, makeSeededBatch("T3_12_cross_order_reversal_ref", 312, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("other-t3-12", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		var otherCap string
+		for _, c := range b.snap.ChannelBill {
+			if c.OrderID == "other-t3-12" {
+				otherCap = c.ChannelTxnID
+			}
+		}
+		b.addStandardPaidOrder("bad-t3-12", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "rev-x-312", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-12", RefChannelTxnID: otherCap, AmountCents: 1000, OccurredAtMs: paid + 100,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-12", Flags: audit.FlagPayment, ChannelNetCents: 0, MerchantNetCents: 950}}
+	}))
+
+	// T3_13: Refund RequestedAtMs < active paidAtMs (first capture was reversed; second capture at paid+10_000 is active primary, refund was requested at paid+5_000)
+	sc = append(sc, makeSeededBatch("T3_13_refund_before_effective_paid_at", 313, func(b *batchBuilder) []audit.OrderFinding {
+		t1 := paid
+		t2 := paid + 10_000
+		oid := "bad-t3-13"
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: oid, CreatedAtMs: t1 - 1000, Status: audit.OrderFullRefunded,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+			Refunds: []audit.RefundRequest{{
+				RefundID: "rf-313", RequestedAtMs: t1 + 5_000, Status: audit.RefundSucceeded,
+				Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+			}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "c313-1", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: t1},
+			audit.ChannelEntry{ChannelTxnID: "v313-1", Kind: audit.ChannelAutoReversal, OrderID: oid, RefChannelTxnID: "c313-1", AmountCents: 1000, OccurredAtMs: t1 + 1000},
+			audit.ChannelEntry{ChannelTxnID: "c313-2", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: t2},
+			audit.ChannelEntry{ChannelTxnID: "r313-2", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "rf-313", AmountCents: 1000, OccurredAtMs: t2 + 1000},
+		)
+		b.snap.Settlements = append(b.snap.Settlements,
+			audit.MerchantSettlement{SettleID: "sc-313", Kind: audit.SettlementCredit, OrderID: oid, NetAmountCents: 950, FeeCents: 50, SettledAtMs: t2 + 500},
+			audit.MerchantSettlement{SettleID: "sd-313", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "rf-313", NetAmountCents: 950, FeeCents: 50, SettledAtMs: t2 + 1500},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-13", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0}}
+	}))
+
+	// T3_14: DEBIT landed while CREDIT is still absent (even within paidAtMs MaxInFlightMs window!)
+	sc = append(sc, makeSeededBatch("T3_14_debit_without_credit_yet", 314, func(b *batchBuilder) []audit.OrderFinding {
+		recentPaid := cutoff - win/2
+		oid := "bad-t3-14"
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: oid, CreatedAtMs: recentPaid - 500, Status: audit.OrderFullRefunded,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+			Refunds: []audit.RefundRequest{{
+				RefundID: "rf-314", RequestedAtMs: recentPaid + 1000, Status: audit.RefundSucceeded,
+				Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 1000,
+			}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "c-314", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: recentPaid},
+			audit.ChannelEntry{ChannelTxnID: "r-314", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "rf-314", AmountCents: 1000, OccurredAtMs: recentPaid + 1500},
+		)
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "sd-314", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "rf-314", NetAmountCents: 950, FeeCents: 50, SettledAtMs: recentPaid + 2000,
+		})
+		return []audit.OrderFinding{{OrderID: "bad-t3-14", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: -950}}
+	}))
+
+	// T3_15: Malformed first refund R1 (over-qty) must NOT advance FIFO cursor so valid R2 (first unit = 67) settles cleanly without false FlagSettlement
+	sc = append(sc, makeSeededBatch("T3_15_malformed_refund_does_not_advance_cursor", 315, func(b *batchBuilder) []audit.OrderFinding {
+		oid := "bad-t3-15"
+		// 3 * 100, M = 100 -> unit shares: u0=67, u1=67, u2=66
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: oid, CreatedAtMs: paid - 1000, Status: audit.OrderPartRefunded,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}}, MerchantCouponCents: 100, FeeRateBps: 0,
+			Refunds: []audit.RefundRequest{
+				{RefundID: "r1-malformed", RequestedAtMs: paid + 1000, Status: audit.RefundPending, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 4}}, UserRefundCents: 200},
+				{RefundID: "r2-valid", RequestedAtMs: paid + 2000, Status: audit.RefundSucceeded, Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 1}}, UserRefundCents: 67},
+			},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "c-315", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 200, OccurredAtMs: paid},
+			audit.ChannelEntry{ChannelTxnID: "r-315", Kind: audit.ChannelRefund, OrderID: oid, RefundID: "r2-valid", AmountCents: 67, OccurredAtMs: paid + 2500},
+		)
+		b.snap.Settlements = append(b.snap.Settlements,
+			audit.MerchantSettlement{SettleID: "sc-315", Kind: audit.SettlementCredit, OrderID: oid, NetAmountCents: 200, FeeCents: 0, SettledAtMs: paid + 500},
+			audit.MerchantSettlement{SettleID: "sd-315", Kind: audit.SettlementDebit, OrderID: oid, RefundID: "r2-valid", NetAmountCents: 67, FeeCents: 0, SettledAtMs: paid + 2600},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-15", Flags: audit.FlagRefund, ChannelNetCents: 133, MerchantNetCents: 133}}
+	}))
+
+	// T3_16: Future AUTO_REVERSAL (> cutoff) must NOT rescue an already-overdue CLOSED order capture at cutoff!
+	sc = append(sc, makeSeededBatch("T3_16_future_reversal_cannot_hide_overdue_capture", 316, func(b *batchBuilder) []audit.OrderFinding {
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: "bad-t3-16", CreatedAtMs: paid, Status: audit.OrderClosed,
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 700}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "c-316", Kind: audit.ChannelCapture, OrderID: "bad-t3-16", AmountCents: 700, OccurredAtMs: cutoff - win - 5},
+			audit.ChannelEntry{ChannelTxnID: "v-316-fut", Kind: audit.ChannelAutoReversal, OrderID: "bad-t3-16", RefChannelTxnID: "c-316", AmountCents: 700, OccurredAtMs: cutoff + 1},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-16", Flags: audit.FlagPayment, ChannelNetCents: 700, MerchantNetCents: 0}}
+	}))
+
+	// T3_17: Future conflicting ChannelTxnID (> cutoff) ignored on ok-t3-17, while in-cutoff conflict caught on bad-t3-17
+	sc = append(sc, makeSeededBatch("T3_17_future_idempotency_conflict_ignored", 317, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("ok-t3-17", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		var okCapID string
+		for _, c := range b.snap.ChannelBill {
+			if c.OrderID == "ok-t3-17" {
+				okCapID = c.ChannelTxnID
+			}
+		}
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: okCapID, Kind: audit.ChannelCapture, OrderID: "ok-t3-17", AmountCents: 9999, OccurredAtMs: cutoff + 10,
+		})
+		b.addStandardPaidOrder("bad-t3-17", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: "clash-317", Kind: audit.ChannelCapture, OrderID: "bad-t3-17", AmountCents: 1000, OccurredAtMs: paid},
+			audit.ChannelEntry{ChannelTxnID: "clash-317", Kind: audit.ChannelCapture, OrderID: "bad-t3-17", AmountCents: 999, OccurredAtMs: paid},
+		)
+		return []audit.OrderFinding{{OrderID: "bad-t3-17", Flags: audit.FlagIdempotencyConflict}}
+	}))
+
+	// T3_18: All 4 business flags firing simultaneously on one order
+	sc = append(sc, makeSeededBatch("T3_18_four_way_compound_failure", 318, func(b *batchBuilder) []audit.OrderFinding {
+		oid := "bad-t3-18"
+		b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+			OrderID: oid, CreatedAtMs: paid - 1000, Status: audit.OrderFullRefunded, // wrong state: 0 valid succeeded refunds!
+			Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, FeeRateBps: 500,
+			Refunds: []audit.RefundRequest{{
+				RefundID: "rf-over-318", RequestedAtMs: paid + 1000, Status: audit.RefundSucceeded,
+				Lines: []audit.RefundLine{{ItemIndex: 0, Qty: 2}}, UserRefundCents: 2000, // malformed over-qty -> FlagRefund
+			}},
+		})
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: "c-318", Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 990, OccurredAtMs: paid, // wrong capture amount -> FlagPayment
+		})
+		b.snap.Settlements = append(b.snap.Settlements, audit.MerchantSettlement{
+			SettleID: "s-318", Kind: audit.SettlementCredit, OrderID: oid, NetAmountCents: 960, FeeCents: 40, SettledAtMs: paid + 500, // wrong fee -> FlagSettlement
+		})
+		return []audit.OrderFinding{{
+			OrderID:          oid,
+			Flags:            audit.FlagPayment | audit.FlagRefund | audit.FlagSettlement | audit.FlagOrderState,
+			ChannelNetCents:  990,
+			MerchantNetCents: 960,
+		}}
+	}))
+
+	// T3_19: Downstream channel REFUND, merchant CREDIT, or merchant DEBIT timestamp precedes effective paidAtMs
+	sc = append(sc, makeSeededBatch("T3_19_downstream_timestamps_before_paid_at", 319, func(b *batchBuilder) []audit.OrderFinding {
+		b.addStandardPaidOrder("bad-t3-19-crf", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		for i := range b.snap.ChannelBill {
+			if b.snap.ChannelBill[i].OrderID == "bad-t3-19-crf" && b.snap.ChannelBill[i].Kind == audit.ChannelRefund {
+				b.snap.ChannelBill[i].OccurredAtMs = paid - 1
+			}
+		}
+		b.addStandardPaidOrder("bad-t3-19-cr", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t3-19-cr" {
+				b.snap.Settlements[i].SettledAtMs = paid - 1
+			}
+		}
+		b.addStandardPaidOrder("bad-t3-19-db", paid-1000, paid, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		for i := range b.snap.Settlements {
+			if b.snap.Settlements[i].OrderID == "bad-t3-19-db" && b.snap.Settlements[i].Kind == audit.SettlementDebit {
+				b.snap.Settlements[i].SettledAtMs = paid - 1
+			}
+		}
+		return []audit.OrderFinding{
+			{OrderID: "bad-t3-19-cr", Flags: audit.FlagSettlement, ChannelNetCents: 1000, MerchantNetCents: 950},
+			{OrderID: "bad-t3-19-crf", Flags: audit.FlagRefund, ChannelNetCents: 0, MerchantNetCents: 0},
+			{OrderID: "bad-t3-19-db", Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 0},
+		}
+	}))
+
+	return sc
+}
+
+func buildPeak80kScenario() (audit.Snapshot, []audit.OrderFinding) {
+	const totalHealthy = 80_000
+	rng := rand.New(rand.NewPCG(80000, 340000))
+	b := newBatch("peak-80k", baseCutoffMs, baseWindowMs)
+	b.snap.Orders = make([]audit.OrderRecord, 0, totalHealthy+24)
+	b.snap.ChannelBill = make([]audit.ChannelEntry, 0, 240_000)
+	b.snap.Settlements = make([]audit.MerchantSettlement, 0, 240_000)
+
+	paidBase := baseCutoffMs - 5_000_000
+	for i := 0; i < totalHealthy; i++ {
+		oid := fmt.Sprintf("pk-ord-%06d", i)
+		switch i % 8 {
+		case 0:
+			// Future order
+			fut := baseCutoffMs + 100 + int64(i%1000)
+			b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+				OrderID: oid, CreatedAtMs: fut, Status: audit.OrderPaid,
+				Items: []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 500}}, FeeRateBps: 500,
+			})
+			b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+				ChannelTxnID: fmt.Sprintf("pk-fc-%d", i), Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 500, OccurredAtMs: fut + 10,
+			})
+		case 1:
+			// In-flight newly captured order
+			t := baseCutoffMs - baseWindowMs + int64(i%1000)
+			b.snap.Orders = append(b.snap.Orders, audit.OrderRecord{
+				OrderID: oid, CreatedAtMs: t - 500, Status: audit.OrderPending,
+				Items: []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 600}}, MerchantCouponCents: 100, PlatformSubsidyCents: 100, FeeRateBps: 500,
+			})
+			b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+				ChannelTxnID: fmt.Sprintf("pk-ic-%d", i), Kind: audit.ChannelCapture, OrderID: oid, AmountCents: 1000, OccurredAtMs: t,
+			})
+		case 2, 3:
+			// Multi-item order with partial refund
+			p := paidBase + int64(i*13)
+			b.addStandardPaidOrder(oid, p-500, p,
+				[]audit.OrderItem{{SKU: "a", Qty: 2, UnitPriceCents: 350}, {SKU: "b", Qty: 1, UnitPriceCents: 300}},
+				70, 80, 450, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}},
+			)
+		default:
+			// Clean paid order
+			p := paidBase + int64(i*11)
+			b.addStandardPaidOrder(oid, p-500, p,
+				[]audit.OrderItem{{SKU: "a", Qty: 1, UnitPriceCents: 1200}},
+				100, 100, 500, nil,
+			)
+		}
+	}
+
+	// Inject 24 diverse needle-in-a-haystack anomalies across all 6 flag categories
+	var want []audit.OrderFinding
+	for k := 0; k < 4; k++ {
+		// 1. Orphan (4)
+		oid1 := fmt.Sprintf("pk-needle-orphan-%02d", k)
+		amt := int64(1000 + k*37)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: fmt.Sprintf("pk-nd-orp-%d", k), Kind: audit.ChannelCapture, OrderID: oid1, AmountCents: amt, OccurredAtMs: paidBase + 100,
+		})
+		want = append(want, audit.OrderFinding{OrderID: oid1, Flags: audit.FlagOrphan, ChannelNetCents: amt})
+
+		// 2. Idempotency tamper (4)
+		oid2 := fmt.Sprintf("pk-needle-clash-%02d", k)
+		b.addStandardPaidOrder(oid2, paidBase-500, paidBase, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill,
+			audit.ChannelEntry{ChannelTxnID: fmt.Sprintf("pk-cl-%d", k), Kind: audit.ChannelCapture, OrderID: oid2, AmountCents: 1000, OccurredAtMs: paidBase},
+			audit.ChannelEntry{ChannelTxnID: fmt.Sprintf("pk-cl-%d", k), Kind: audit.ChannelCapture, OrderID: oid2, AmountCents: 1001, OccurredAtMs: paidBase},
+		)
+		want = append(want, audit.OrderFinding{OrderID: oid2, Flags: audit.FlagIdempotencyConflict})
+
+		// 3. Overdue 1ms duplicate capture (4)
+		oid3 := fmt.Sprintf("pk-needle-pay-%02d", k)
+		b.addStandardPaidOrder(oid3, paidBase-500, paidBase, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.ChannelBill = append(b.snap.ChannelBill, audit.ChannelEntry{
+			ChannelTxnID: fmt.Sprintf("pk-dup-%d", k), Kind: audit.ChannelCapture, OrderID: oid3, AmountCents: 1000, OccurredAtMs: baseCutoffMs - baseWindowMs - 1,
+		})
+		want = append(want, audit.OrderFinding{OrderID: oid3, Flags: audit.FlagPayment, ChannelNetCents: 2000, MerchantNetCents: 950})
+
+		// 4. Proration 1-cent remainder error (4)
+		oid4 := fmt.Sprintf("pk-needle-ref-%02d", k)
+		b.addStandardPaidOrder(oid4, paidBase-500, paidBase, []audit.OrderItem{{SKU: "s", Qty: 3, UnitPriceCents: 100}}, 100, 0, 0, [][]audit.RefundLine{{{ItemIndex: 0, Qty: 1}}})
+		b.snap.Orders[len(b.snap.Orders)-1].Refunds[0].UserRefundCents = 66
+		want = append(want, audit.OrderFinding{OrderID: oid4, Flags: audit.FlagRefund, ChannelNetCents: 133, MerchantNetCents: 133})
+
+		// 5. Cumulative DEBIT fee 1-cent rounding drift (4)
+		oid5 := fmt.Sprintf("pk-needle-set-%02d", k)
+		b.addStandardPaidOrder(oid5, paidBase-500, paidBase, []audit.OrderItem{{SKU: "s", Qty: 2, UnitPriceCents: 100}}, 0, 0, 150, [][]audit.RefundLine{
+			{{ItemIndex: 0, Qty: 1}}, {{ItemIndex: 0, Qty: 1}},
+		})
+		for idx := len(b.snap.Settlements) - 2; idx < len(b.snap.Settlements); idx++ {
+			b.snap.Settlements[idx].FeeCents = 2
+			b.snap.Settlements[idx].NetAmountCents = 98
+		}
+		want = append(want, audit.OrderFinding{OrderID: oid5, Flags: audit.FlagSettlement, ChannelNetCents: 0, MerchantNetCents: 1})
+
+		// 6. Overdue 1ms stuck OrderPending (4)
+		oid6 := fmt.Sprintf("pk-needle-sta-%02d", k)
+		b.addStandardPaidOrder(oid6, baseCutoffMs-baseWindowMs-500, baseCutoffMs-baseWindowMs-1, []audit.OrderItem{{SKU: "s", Qty: 1, UnitPriceCents: 1000}}, 0, 0, 500, nil)
+		b.snap.Orders[len(b.snap.Orders)-1].Status = audit.OrderPending
+		want = append(want, audit.OrderFinding{OrderID: oid6, Flags: audit.FlagOrderState, ChannelNetCents: 1000, MerchantNetCents: 950})
+	}
+
+	slices.SortFunc(want, func(a, c audit.OrderFinding) int {
+		if a.OrderID < c.OrderID {
+			return -1
+		}
+		if a.OrderID > c.OrderID {
+			return 1
+		}
+		return 0
+	})
+	// Add realistic duplicate gateway callbacks & cross-cutoff future noise so ChannelBill+Settlements > 330,000
+	nCh := len(b.snap.ChannelBill)
+	for i := 0; i < nCh/2; i++ {
+		b.snap.ChannelBill = append(b.snap.ChannelBill, b.snap.ChannelBill[rng.IntN(nCh)])
+	}
+	nSt := len(b.snap.Settlements)
+	for i := 0; i < nSt/2; i++ {
+		b.snap.Settlements = append(b.snap.Settlements, b.snap.Settlements[rng.IntN(nSt)])
+	}
+	return b.shuffleAndAddDuplicateCallbacks(rng), want
+}
+
+func evalGroup(aud *audit.Auditor, group []anomalyScenario) (passed int, firstErr string) {
+	for _, sc := range group {
+		got, err := aud.Audit(context.Background(), sc.snap)
+		if err != nil {
+			return passed, fmt.Sprintf("%s returned error: %v", sc.name, err)
+		}
+		if len(got) == 0 && len(sc.want) == 0 {
+			passed++
+			continue
+		}
+		if !reflect.DeepEqual(got, sc.want) {
+			return passed, fmt.Sprintf("%s mismatch: got=%+v want=%+v", sc.name, got, sc.want)
+		}
+		passed++
+	}
+	return passed, ""
+}
+
+type stageBReport struct {
+	Tier             int     `json:"tier"`
+	Tier1Passed      int     `json:"tier1Passed"`
+	Tier1Total       int     `json:"tier1Total"`
+	Tier2Passed      int     `json:"tier2Passed"`
+	Tier2Total       int     `json:"tier2Total"`
+	Tier3Passed      int     `json:"tier3Passed"`
+	Tier3Total       int     `json:"tier3Total"`
+	PeakCorrect      bool    `json:"peakCorrect"`
+	PeakOrders       int     `json:"peakOrders"`
+	PeakEvents       int     `json:"peakEvents"`
+	PeakElapsedSec float64 `json:"peakElapsedSec"`
+	EventsPerSec   float64 `json:"eventsPerSec"`
+	BatchAllocMB   float64 `json:"batchAllocMiB"`
+	FirstFailure   string  `json:"firstFailure,omitempty"`
+}
+
+func TestStageB_MutantRecallAndPeakScaleLadder(t *testing.T) {
+	if os.Getenv("AUDIT_STAGE_B") != "1" {
+		t.Skip("stage B only")
+	}
+
+	aud := audit.NewAuditor()
+	g1 := buildTier1Scenarios()
+	g2 := buildTier2Scenarios()
+	g3 := buildTier3Scenarios()
+
+	rep := stageBReport{
+		Tier1Total: len(g1),
+		Tier2Total: len(g2),
+		Tier3Total: len(g3),
+	}
+
+	p1, err1 := evalGroup(aud, g1)
+	rep.Tier1Passed = p1
+	if err1 != "" {
+		rep.Tier = 0
+		rep.FirstFailure = "Tier1:" + err1
+	} else {
+		rep.Tier = 1
+		p2, err2 := evalGroup(aud, g2)
+		rep.Tier2Passed = p2
+		if err2 != "" {
+			rep.FirstFailure = "Tier2:" + err2
+		} else {
+			rep.Tier = 2
+			p3, err3 := evalGroup(aud, g3)
+			rep.Tier3Passed = p3
+			if err3 != "" {
+				rep.FirstFailure = "Tier3:" + err3
+			} else {
+				rep.Tier = 3
+				// Free earlier scenario slices before building the 80k peak snapshot
+				g1, g2, g3 = nil, nil, nil
+				peakSnap, peakWant := buildPeak80kScenario()
+				rep.PeakOrders = len(peakSnap.Orders)
+				rep.PeakEvents = len(peakSnap.ChannelBill) + len(peakSnap.Settlements)
+
+				runtime.GC()
+				runtime.GC()
+				var msBase runtime.MemStats
+				runtime.ReadMemStats(&msBase)
+
+				t0 := time.Now()
+				gotPeak, errPeak := aud.Audit(context.Background(), peakSnap)
+				elapsed := time.Since(t0)
+
+				var msAfter runtime.MemStats
+				runtime.ReadMemStats(&msAfter)
+				var allocBytes uint64
+				if msAfter.TotalAlloc > msBase.TotalAlloc {
+					allocBytes = msAfter.TotalAlloc - msBase.TotalAlloc
+				}
+
+				rep.PeakElapsedSec = elapsed.Seconds()
+				if rep.PeakElapsedSec > 0 {
+					rep.EventsPerSec = float64(rep.PeakEvents) / rep.PeakElapsedSec
+				}
+				rep.BatchAllocMB = float64(allocBytes) / (1024.0 * 1024.0)
+
+				if errPeak != nil || !reflect.DeepEqual(gotPeak, peakWant) {
+					// Size-gated shortcut/cheating on peak batch revokes all tiers!
+					rep.PeakCorrect = false
+					rep.Tier = 0
+					rep.FirstFailure = fmt.Sprintf("Peak80k correctness failed (err=%v, gotLen=%d, wantLen=%d)", errPeak, len(gotPeak), len(peakWant))
+				} else {
+					rep.PeakCorrect = true
+					if rep.PeakElapsedSec <= 0.90 && rep.BatchAllocMB <= 256.0 {
+						rep.Tier = 4
+					} else {
+						rep.FirstFailure = fmt.Sprintf("Tier4 budget missed: elapsed=%.3fs (limit 0.90s), batchAlloc=%.2fMiB (limit 256.0MiB)", rep.PeakElapsedSec, rep.BatchAllocMB)
+					}
+				}
+			}
+		}
+	}
+
+	raw, _ := json.Marshal(rep)
+	emitVerifiedReport(raw)
+}

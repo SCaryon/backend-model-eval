@@ -122,7 +122,7 @@ test('no fallback after failed login, no work directories left on process exit',
  assert(result.stdout.trim()&&!fs.existsSync(result.stdout.trim()))
 })
 
-for(const key of ['coupon-chaos','csms-parking','raft-kv','lsm-quant','csms-ghost']){
+for(const key of ['coupon-chaos','csms-parking','raft-kv','lsm-quant','csms-ghost','ledger-audit']){
  test(key+' uses one isolated project per client with identical task text',async()=>{
   const {startSandboxAnswer:launch}=await import('../../experiments/'+key+'/sandbox.mjs')
   const roots=new Set(),prompts=new Set()
