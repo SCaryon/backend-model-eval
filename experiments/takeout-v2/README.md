@@ -2,7 +2,7 @@
 
 [外卖交易与履约实验 · Gemini Medium 与 High 对照](high/REPORT.md) · [Medium 试测](medium/REPORT.md) · [离线校准](REPORT.md)
 
-[查看校准结果、复核与限制](REPORT.md)
+[Neon Medium 三次独立开发](../../output/Neon-Medium-三次独立开发.md) · [Neon High 三次独立开发](../../output/Neon-High-三次独立开发.md) · [重复下单排查](../../output/Neon-重复下单排查.md)
 
 这是 [Issue #5](https://github.com/SCaryon/backend-model-eval/issues/5) 的试验目录。尚未纳入正式排名。所有订单都是合成输入，钱包和商家都是本地模拟服务。没有真实交易。
 

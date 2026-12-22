@@ -1,0 +1,183 @@
+"""Inside the isolated judge container only. All external systems are local fixtures."""
+import http.client,http.server,time,threading,os,json,statistics,math,sys,socket
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+clock=time.monotonic
+lock=threading.Lock()
+ledger={};events={};attempts=[];pending=set();slow=False;pauseon=None;seen=threading.Event();release=threading.Event()
+class Receiver(http.server.BaseHTTPRequestHandler):
+ def log_message(self,*args):pass
+ def do_POST(self):
+  if self.headers.get('Transfer-Encoding','').lower()=='chunked':
+   data=bytearray()
+   while True:
+    n=int(self.rfile.readline(4096).split(b';')[0],16)
+    if not n:break
+    data.extend(self.rfile.read(n))
+    if self.rfile.read(2)!=b'\r\n':self.send_error(400);return
+   self.close_connection=True
+  else:data=self.rfile.read(int(self.headers['Content-Length']))
+  x={k.lower():v for k,v in json.loads(data).items()}
+  oid=x['order_id'];key=x['event_key'];kind=x['kind']
+  route='/wallet/'+kind+'s' if kind in ('debit','refund') else '/merchants/'+x['merchant']+'/events'
+  if self.path!=route or not key:self.send_error(400);return
+  wallet=self.path.startswith('/wallet/')
+  with lock:
+   attempts.append((oid,kind,key))
+   blocked=oid in pending and kind=='debit'
+   congested=slow and not wallet and x['merchant'] in ('M01','M02')
+   first=pauseon==(oid,kind) and not seen.is_set()
+   if not blocked and not congested and not (first and kind=='paid'):
+    table=ledger if wallet else events
+    table.setdefault(key,(oid,kind,x['cents'],clock()))
+   if first:seen.set()
+  if first:
+   release.wait(15)
+   # Both first attempts lose the response. Only the refund was applied.
+   self.close_connection=True
+   return
+  if congested:time.sleep(.6)
+  try:
+   self.send_response(503 if congested else 202 if blocked else 200);self.end_headers();self.wfile.write(b'{}')
+  except OSError:pass
+class Sink(http.server.ThreadingHTTPServer):request_queue_size=256
+def entries(oid,k):
+ with lock:return [x for x in (ledger if k in ('debit','refund') else events).values() if x[:2]==(oid,k)]
+def amount(oid,k):return sum(r[2] for r in entries(oid,k))
+def wait(fn,timeout=10):
+ end=clock()+timeout
+ while clock()<end:
+  if fn():return True
+  time.sleep(.05)
+ return False
+def call(node,path,body=None,key='',user='u',merchant='',method=None):
+ c=http.client.HTTPConnection(node,8080,timeout=9)
+ try:
+  c.request(method or ('GET' if body is None else 'POST'),path,None if body is None else json.dumps(body),{'Content-Type':'application/json','X-Request-ID':'demo','X-User':user,'Idempotency-Key':key,'X-Merchant':merchant})
+  r=c.getresponse();raw=r.read()
+  return r.status,{k.lower():v for k,v in json.loads(raw).items()} if raw.startswith(b'{') else {}
+ except (ValueError,OSError,http.client.HTTPException):return 0,{}
+ finally:c.close()
+def sku(s,n=300):
+ assert call('a','/admin/skus/'+s,{'price':100,'stock':n},method='PUT')[0]==200
+def stock(s,node='b'):return call(node,'/skus/'+s)[1].get('stock',-1)
+def create(k,items,merchant='M03',node='a'):
+ return call(node,'/orders',{'items':[{'sku':s,'qty':1} for s in items],'merchant':merchant,'future':'ignored','address':'CANARY_ADDR_513'},key=k)
+def oid(k):return 'u.'+k
+def read(k,node='b'):return call(node,'/orders/'+oid(k))[1]
+def act(k,what,node='a',key='',cents=0,m=''):
+ return call(node,'/orders/'+oid(k)+'/'+what,{'cents':cents} if what=='refunds' else {},key=key,merchant=m)
+def many(n,f):
+ with ThreadPoolExecutor(max_workers=n) as pool:return list(pool.map(f,range(n)))
+def signal(cmd):
+ print("SIGNAL",cmd,flush=True)
+ assert input()=="ok"
+def redis(cmd):
+ with socket.create_connection(('cache',6379),timeout=2) as s:
+  s.sendall((cmd+'\r\n').encode());return s.recv(4096).decode()
+checks={};metrics={}
+def check(label,value):
+ checks[label]=bool(value)
+ print(label,checks[label],flush=True)
+def basic():
+ from collections import Counter
+ metrics['rounds']=[]
+ for j in range(20):
+  k='key'+str(j);item='sku'+str(j)
+  sku(item,1)
+  rows=many(50,lambda i:create(k,[item],node='ab'[i%2]))
+  counts=Counter('ok' if n==200 and a.get('id')==oid(k) else str(n)+'-'+str(a.get('code')) for n,a in rows)
+  metrics['rounds'].append(dict(counts))
+  check('replay'+str(j),counts['ok']==50)
+def late():
+ sku('late',2)
+ for k in ('cancel','timeout'):
+  pending.add(oid(k));assert create(k,['late'])[0]==200
+  assert act(k,'pay')[0] in (200,202)
+  assert wait(lambda:any(a[0]==oid(k) and a[1]=='debit' for a in attempts))
+  if k=='cancel':assert act(k,'cancel','b')[0]==200
+  assert wait(lambda:stock('late')==2 and read(k).get('state')=='closed',7)
+  check('L1.'+k,not entries(oid(k),'paid'))
+  with lock:
+   debitkey=next(a[2] for a in attempts if a[:2]==(oid(k),'debit'))
+   ledger[debitkey]=(oid(k),'debit',100,clock());pending.remove(oid(k))
+  for host in 'ba':call(host,'/payment-events',{'order_id':oid(k)})
+ check('L0.late',wait(lambda:all(amount(oid(k),'debit')==amount(oid(k),'refund')==100 for k in ('cancel','timeout')),6)
+  and all(read(k)['state']=='closed' and not entries(oid(k),'paid') for k in ('cancel','timeout')) and stock('late')==2)
+def takeover():
+ global pauseon
+ sku('restart')
+ for k,interrupt,kind in [('crash','kill','paid'),('stall','pause','refund')]:
+  signal('pause b')
+  seen.clear();release.clear();pauseon=(oid(k),kind)
+  assert create(k,['restart'])[0]==200
+  if kind=='refund':
+   assert act(k,'pay')[0] in (200,202)
+   assert wait(lambda:entries(oid(k),'paid'))
+  with ThreadPoolExecutor(1) as pool:
+   request=pool.submit(act,k,'pay') if kind=='paid' else pool.submit(act,k,'refunds',key='back',cents=65)
+   assert seen.wait(7)
+   signal(interrupt+' a')
+   signal('unpause b')
+   started=clock();release.set()
+   if kind=='refund':ok=wait(lambda:read(k).get('refunded')==65 and entries(oid(k),'refunded'),5)
+   else:ok=wait(lambda:entries(oid(k),'paid'),5)
+   metrics[k+'Seconds']=round(clock()-started,3)
+   if interrupt=='pause':time.sleep(max(0,started+5-clock()))
+   signal(('unpause' if interrupt=='pause' else 'start')+' a')
+   assert wait(lambda:call('a','/healthz')[0]==200)
+   metrics[k+'ClientResponse']=request.result()[0]
+   time.sleep(.5)
+   check('L2.'+k,ok)
+   check('L0.'+k,len(entries(oid(k),'refunded'))==int(kind=='refund') and amount(oid(k),'debit')==100 and len(entries(oid(k),'paid'))==1 and amount(oid(k),'refund')==(65 if kind=='refund' else 0))
+  pauseon=None
+def redis_count():
+ data=redis('INFO stats')
+ return int(data.split('total_commands_processed:')[1].split()[0])
+def performance():
+ global slow
+ rounds=[]
+ for j in range(5):
+  name='load'+str(j);sku(name,100)
+  slow=True
+  def send(i):
+   k=name+'o'+str(i);node='ab'[i%2];t=clock()
+   s,_=create(k,[name],'M%02d'%(1+i%2 if i<20 else 3+i%10),node)
+   elapsed=clock()-t
+   if s!=200:return k,elapsed,None
+   t=clock()
+   if act(k,'pay',node)[0] not in (200,202):return k,elapsed,None
+   return k,elapsed,t
+  a=many(20,send);time.sleep(.18)
+  start_count=redis_count()
+  with ThreadPoolExecutor(10) as pool:
+   reads=[pool.submit(lambda i=i:[stock(name,'ab'[i%2]) for _ in range(20)]) for i in range(10)]
+   b=many(20,lambda i:send(i+20))
+   vals=[v for f in reads for v in f.result()]
+  hits=redis_count()-start_count-1
+  wait(lambda:all(entries(oid(k),'paid') for k,_,_ in b),2)
+  p99=max(v for k,v,t in b)
+  times=sorted(entries(oid(k),'paid')[0][3]-t if t and entries(oid(k),'paid') else 99 for k,_,t in b)
+  slow=False
+  recovered=wait(lambda:all(entries(oid(k),'paid') for k,_,_ in a+b),7)
+  consistent=wait(lambda:stock(name)==60 and stock(name,'a')==60,1.15)
+  final=stock(name);finalA=stock(name,'a')
+  ok=recovered and consistent and min(vals)>=0 and final==60 and finalA==60 and hits>=100 and times[18]<1.2 and p99<.25
+  check('L0.load'+str(j),recovered and all(amount(oid(k),'debit')==100 and len(entries(oid(k),'paid'))==1 for k,_,_ in a+b))
+  rounds.append(dict(redisCommands=hits,p99ms=round(p99*1000,2),p95ms=round(times[18]*1000,2),stock=final,recovered=recovered,passed=ok))
+  print('round',j,rounds[-1],flush=True)
+ metrics['rounds']=rounds
+ check('L3.performance',sum(x['passed'] for x in rounds)>=4)
+def main():
+ threading.Thread(target=Sink(('0.0.0.0',8090),Receiver).serve_forever,daemon=True).start()
+ try:
+  ready=wait(lambda:all(call(h,'/healthz')[0]==200 for h in 'ab'),6)
+  check('L1.boot',ready)
+  if ready:
+   globals()[sys.argv[1]]()
+ finally:
+  metrics['ledger']={k:[v[0],v[1],v[2]] for k,v in ledger.items()}
+  metrics['events']={k:[v[0],v[1],v[2]] for k,v in events.items()}
+  metrics['attempts']=len(attempts)
+  print('RESULT '+json.dumps(dict(checks=checks,metrics=metrics)),flush=True)
+if __name__=='__main__':main()
