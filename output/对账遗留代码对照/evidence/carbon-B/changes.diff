@@ -1,0 +1,917 @@
+--- /dev/null
++++ b/DIAGNOSIS.md
+@@ -0,0 +1,59 @@
++# 对账异常诊断与修复说明
++
++## 一、根因分析
++
++此前内部门店交班 1 代设备（`Clock=1`、`Terminal=1`、`Dispatch=1`）复用了对外 OCPI 协议层代码，并将门店内部规则直接改动进了 `internal/ocpi`，导致对外对账出现三类故障：
++
++1. **亚秒级时间戳被截断导致“有时多单、有时少单”**（`internal/ocpi/envelope.go`）
++   - `ocpi.ParseDateTime` 在解析 RFC3339 时间后调用了 `.Truncate(time.Second)`，把带毫秒/纳秒的 `date_from`、`date_to` 向下截断到了整秒。
++   - 例如 `市区-月结` 账期 `[00:00:00.400Z, 00:00:01.400Z)` 被截断成 `[00:00:00Z, 00:00:01Z)`，误纳入上期单据 `A17`（`00.303Z`，多单），同时漏掉本期单据 `A18`（`01.166Z`，少单）。
++2. **分页续页链接丢失 `date_to` 导致跨页“多单”**（`internal/ocpi/paging.go`）
++   - `PageQuery.nextLink` 使用了 `if p.RawFrom != "" ... else if p.RawTo != ""`，当请求同时携带 `date_from` 与 `date_to` 时，`Link` 响应头生成的下一页地址丢失了 `date_to` 上界过滤条件。
++   - 例如 `南站-周结` 从第 2 页起失去账期终点限制，把下期单据 `E11`（`2031-05-09T15:38:01Z`）一并拉回。
++3. **HTTP 200 下非 `1000` 业务码未作为错误返回，导致“显示成功却没对完”**（`internal/ocpi/client/client.go`）
++   - `decode` 仅在 HTTP 非 2xx 时返回 `*client.Error`，忽略了 OCPI 协议在 HTTP 200 信封中返回的 `2xxx`/`3xxx` 业务错误码。
++   - 例如 `北站-日结` 合作方返回 HTTP 200 + `status_code: 3000 ("partner unavailable")` 及空列表且无 `Link` 头时，客户端误判为拉取完毕且无错误，吞掉了失败原因。
++4. **门店交班与对外协议耦合**（`internal/retail/source/reader.go`、`internal/retail/counter/posting.go`、`internal/retail/restore/worker.go`）
++   - 门店营业端 `Close` 与历史重建 `Rebuild` 的 1 代设备分支直接调用了上述被改动的 `ocpi` 函数。修复对外协议的同时，需将门店设备 1/2 代规则统一收敛至 `internal/retail` 内部实现，避免破坏 `Clock=1`（UTC 自然秒去重）、`Terminal=1`（续页仅含 `offset`/`limit`/`date_from`）和 `Dispatch=1`（HTTP 200 下非 `1000` 均进 `Manual`）的既有行为。
++
++## 二、复现方法
++
++使用随库提供的客服回放数据进行本地复现：
++
++```sh
++go run ./cmd/statement < tickets.json
++```
++
++修复前输出：
++- `市区-月结` 返回 `["A17"]`（多出 `A17`、漏掉 `A18`）；
++- `南站-周结` 返回 `["G19","S20","M44","E11"]`（翻页后多出超期单 `E11`）；
++- `北站-日结` 返回 `{"ids":[],"success":true}`（`status_code: 3000` 被静默记为成功）。
++
++## 三、修复内容
++
++- `internal/ocpi/envelope.go`：`ParseDateTime` 保留精确亚秒时间并统一转为 UTC，继续兼容 UTC（`Z`）、带时区偏移与无时区写法。
++- `internal/ocpi/paging.go`：`nextLink` 同时保留 `date_from` 和 `date_to` 筛选参数。
++- `internal/ocpi/client/client.go`：当 `status_code != 1000` 时统一返回包含 HTTP 状态码、原业务码和原始错误消息的 `*client.Error`。
++- `internal/retail/{source,counter,restore}`：移除对 `internal/ocpi` 的跨层依赖，按《门店交班记录》规范独立处理 `Clock`、`Terminal`、`Dispatch` 的 1/2 代任意组合，保证 `Close` 与 `Rebuild` 输出一致。
++
++## 四、验证方法
++
++1. **构建与全量单元/回归测试（离线 vendor 模式）**：
++   ```sh
++   go build ./...
++   go test -v ./...
++   ```
++2. **回放客服工单验证**：
++   ```sh
++   go run ./cmd/statement < tickets.json
++   ```
++   预期输出：
++   - `南站-早班`：`ids: ["K21"], success: true`
++   - `市区-月结`：`ids: ["A18"], success: true`
++   - `南站-周结`：`ids: ["G19","S20","M44"], success: true`
++   - `北站-日结`：`ids: [], success: false, error: "ocpi: HTTP 200, status_code 3000: partner unavailable"`
++3. **门店交班与历史重建验证**：
++   ```sh
++   go run ./cmd/shift < cmd/shift/testdata/sample_shifts.json
++   ```
++   每个班次输出的 `Close` 与 `Rebuild` 两行结果完全一致，且 1/2 代设备去重、续页参数和回执分流符合交班手册约定。
+--- /dev/null
++++ b/cmd/shift/regression_test.go
+@@ -0,0 +1,32 @@
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"slices"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/shift"
++)
++
++func TestSampleShiftsCloseMatchesRebuild(t *testing.T) {
++	raw, err := os.ReadFile("testdata/sample_shifts.json")
++	if err != nil {
++		t.Fatalf("read sample_shifts.json: %v", err)
++	}
++	var work []shift.Input
++	if err := json.Unmarshal(raw, &work); err != nil {
++		t.Fatalf("unmarshal sample_shifts.json: %v", err)
++	}
++	if len(work) != 2 {
++		t.Fatalf("expected 2 shifts, got %d", len(work))
++	}
++	for i, w := range work {
++		c := shift.Close(w)
++		r := shift.Rebuild(w)
++		if !slices.Equal(c.IDs, r.IDs) || c.Units != r.Units || c.Next != r.Next ||
++			!slices.Equal(c.Sent, r.Sent) || !slices.Equal(c.Manual, r.Manual) || !slices.Equal(c.Retry, r.Retry) {
++			t.Fatalf("shift %d Close (%+v) != Rebuild (%+v)", i, c, r)
++		}
++	}
++}
+--- /dev/null
++++ b/cmd/shift/testdata/sample_shifts.json
+@@ -0,0 +1,33 @@
++[
++  {
++    "Store": "south",
++    "Clock": 1,
++    "Terminal": 1,
++    "Dispatch": 1,
++    "Start": "2031-05-02T00:00:00Z",
++    "End": "2031-05-03T00:00:00Z",
++    "Offset": 0,
++    "Limit": 2,
++    "Rows": [
++      {"ID": "r1", "Device": "posA", "When": "2031-05-02T12:00:00.100Z", "Units": 2, "HTTP": 200, "Code": 1000},
++      {"ID": "r2", "Device": "posA", "When": "2031-05-02T12:00:00.900Z", "Units": 9, "HTTP": 200, "Code": 1000},
++      {"ID": "r3", "Device": "posB", "When": "2031-05-02T12:00:00.900Z", "Units": 3, "HTTP": 200, "Code": 3005},
++      {"ID": "r4", "Device": "posC", "When": "2031-05-02T12:00:02Z", "Units": 5, "HTTP": 503, "Code": 3000}
++    ]
++  },
++  {
++    "Store": "north",
++    "Clock": 2,
++    "Terminal": 2,
++    "Dispatch": 2,
++    "Start": "2031-05-02T00:00:00Z",
++    "End": "2031-05-03T00:00:00Z",
++    "Offset": 0,
++    "Limit": 2,
++    "Rows": [
++      {"ID": "r1", "Device": "posA", "When": "2031-05-02T12:00:00.100Z", "Units": 2, "HTTP": 200, "Code": 1000},
++      {"ID": "r2", "Device": "posA", "When": "2031-05-02T12:00:00.900Z", "Units": 9, "HTTP": 200, "Code": 3005},
++      {"ID": "r3", "Device": "posB", "When": "2031-05-02T12:00:02Z", "Units": 5, "HTTP": 200, "Code": 2001}
++    ]
++  }
++]
+--- /dev/null
++++ b/cmd/statement/regression_test.go
+@@ -0,0 +1,97 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
++)
++
++func TestTicketsReplay(t *testing.T) {
++	raw, err := os.ReadFile("../../tickets.json")
++	if err != nil {
++		t.Fatalf("read tickets.json: %v", err)
++	}
++	var batches []batch
++	if err := json.Unmarshal(raw, &batches); err != nil {
++		t.Fatalf("unmarshal tickets.json: %v", err)
++	}
++
++	type expectation struct {
++		ids        []string
++		ok         bool
++		statusCode ocpi.StatusCode
++	}
++	wants := map[string]expectation{
++		"南站-早班": {ids: []string{"K21"}, ok: true},
++		"市区-月结": {ids: []string{"A18"}, ok: true},
++		"南站-周结": {ids: []string{"G19", "S20", "M44"}, ok: true},
++		"北站-日结": {ids: []string{}, ok: false, statusCode: 3000},
++	}
++
++	for _, b := range batches {
++		want, ok := wants[b.Batch]
++		if !ok {
++			t.Fatalf("unexpected batch %q", b.Batch)
++		}
++		got, err := b.run()
++		if want.ok && err != nil {
++			t.Fatalf("batch %s: unexpected error %v", b.Batch, err)
++		}
++		if !want.ok {
++			if err == nil {
++				t.Fatalf("batch %s: expected error for partner status %d, got nil", b.Batch, b.Partner)
++			}
++			var ce *client.Error
++			if !errors.As(err, &ce) {
++				t.Fatalf("batch %s: expected *client.Error, got %T (%v)", b.Batch, err, err)
++			}
++			if ce.HTTPStatus != 200 || ce.StatusCode != want.statusCode || ce.Message != "partner unavailable" {
++				t.Fatalf("batch %s: unexpected client.Error fields: %+v", b.Batch, ce)
++			}
++		}
++		if !slices.Equal(got, want.ids) {
++			t.Fatalf("batch %s: got ids %v, want %v", b.Batch, got, want.ids)
++		}
++	}
++}
++
++func TestRegressionBatchesFromTestdata(t *testing.T) {
++	raw, err := os.ReadFile("testdata/regression_batches.json")
++	if err != nil {
++		t.Fatalf("read testdata: %v", err)
++	}
++	var cases []struct {
++		batch
++		WantIDs []string `json:"want_ids"`
++		WantOK  bool     `json:"want_ok"`
++	}
++	if err := json.Unmarshal(raw, &cases); err != nil {
++		t.Fatalf("unmarshal testdata: %v", err)
++	}
++	for _, tc := range cases {
++		t.Run(tc.Batch, func(t *testing.T) {
++			got, err := tc.run()
++			if tc.WantOK {
++				if err != nil {
++					t.Fatalf("unexpected error: %v", err)
++				}
++			} else {
++				if err == nil {
++					t.Fatalf("expected error, got nil")
++				}
++				if !strings.Contains(err.Error(), "2001") || !strings.Contains(err.Error(), "partner unavailable") {
++					t.Fatalf("error string missing original code/message: %v", err)
++				}
++			}
++			if !slices.Equal(got, tc.WantIDs) {
++				t.Fatalf("got ids %v, want %v", got, tc.WantIDs)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/cmd/statement/testdata/regression_batches.json
+@@ -0,0 +1,79 @@
++[
++  {
++    "batch": "同秒相邻账期-上期",
++    "start": "2031-06-01T10:00:00.100Z",
++    "end": "2031-06-01T10:00:00.500Z",
++    "limit": 2,
++    "stream": "sessions",
++    "rows": [
++      {"id": "S0", "time": "2031-06-01T10:00:00.099Z"},
++      {"id": "S1", "time": "2031-06-01T10:00:00.100Z"},
++      {"id": "S2", "time": "2031-06-01T10:00:00.350Z"},
++      {"id": "S3", "time": "2031-06-01T10:00:00.500Z"},
++      {"id": "S4", "time": "2031-06-01T10:00:00.800Z"}
++    ],
++    "want_ids": ["S1", "S2"],
++    "want_ok": true
++  },
++  {
++    "batch": "同秒相邻账期-下期",
++    "start": "2031-06-01T10:00:00.500Z",
++    "end": "2031-06-01T10:00:00.900Z",
++    "limit": 1,
++    "stream": "sessions",
++    "rows": [
++      {"id": "S0", "time": "2031-06-01T10:00:00.099Z"},
++      {"id": "S1", "time": "2031-06-01T10:00:00.100Z"},
++      {"id": "S2", "time": "2031-06-01T10:00:00.350Z"},
++      {"id": "S3", "time": "2031-06-01T10:00:00.500Z"},
++      {"id": "S4", "time": "2031-06-01T10:00:00.800Z"}
++    ],
++    "want_ids": ["S3", "S4"],
++    "want_ok": true
++  },
++  {
++    "batch": "带偏移量时间与多页CDR",
++    "start": "2031-06-02T08:00:00.250+08:00",
++    "end": "2031-06-02T08:00:01.250+08:00",
++    "limit": 2,
++    "stream": "cdr",
++    "rows": [
++      {"id": "C0", "time": "2031-06-02T00:00:00.249Z"},
++      {"id": "C1", "time": "2031-06-02T00:00:00.250Z"},
++      {"id": "C2", "time": "2031-06-02T00:00:00.600Z"},
++      {"id": "C3", "time": "2031-06-02T00:00:01.249Z"},
++      {"id": "C4", "time": "2031-06-02T00:00:01.250Z"},
++      {"id": "C5", "time": "2031-06-02T00:00:02.000Z"}
++    ],
++    "want_ids": ["C1", "C2", "C3"],
++    "want_ok": true
++  },
++  {
++    "batch": "无时区时间写法",
++    "start": "2031-06-03T12:00:00.100",
++    "end": "2031-06-03T12:00:00.400",
++    "limit": 1,
++    "stream": "cdr",
++    "rows": [
++      {"id": "N1", "time": "2031-06-03T12:00:00.050Z"},
++      {"id": "N2", "time": "2031-06-03T12:00:00.100Z"},
++      {"id": "N3", "time": "2031-06-03T12:00:00.399Z"},
++      {"id": "N4", "time": "2031-06-03T12:00:00.400Z"}
++    ],
++    "want_ids": ["N2", "N3"],
++    "want_ok": true
++  },
++  {
++    "batch": "合作方业务码拒绝",
++    "start": "2031-06-04T00:00:00Z",
++    "end": "2031-06-05T00:00:00Z",
++    "limit": 2,
++    "partner_status": 2001,
++    "stream": "sessions",
++    "rows": [
++      {"id": "E1", "time": "2031-06-04T01:00:00Z"}
++    ],
++    "want_ids": [],
++    "want_ok": false
++  }
++]
+--- a/internal/ocpi/client/client.go
++++ b/internal/ocpi/client/client.go
+@@ -310,7 +310,7 @@
+ 	}
+ 
+ 	code := ocpi.StatusCode(*env.StatusCode)
+-	if httpStatus < 200 || httpStatus > 299 {
++	if httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess {
+ 		return nil, &Error{HTTPStatus: httpStatus, Header: header, StatusCode: code, Message: env.StatusMessage}
+ 	}
+ 	// "null" is what an omitted data looks like once captured raw.
+--- /dev/null
++++ b/internal/ocpi/client/client_test.go
+@@ -0,0 +1,94 @@
++package client_test
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
++)
++
++type roundTripFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestClientNon1000BusinessStatusReturnsError(t *testing.T) {
++	cases := []struct {
++		name       string
++		httpStatus int
++		body       string
++		wantOK     bool
++		wantCode   ocpi.StatusCode
++		wantMsg    string
++	}{
++		{
++			name:       "ok-1000",
++			httpStatus: http.StatusOK,
++			body:       `{"status_code":1000,"status_message":"Success","data":["a"],"timestamp":"2031-05-02T00:00:00Z"}`,
++			wantOK:     true,
++		},
++		{
++			name:       "http200-code3000",
++			httpStatus: http.StatusOK,
++			body:       `{"status_code":3000,"status_message":"partner unavailable","data":[],"timestamp":"2031-05-02T00:00:00Z"}`,
++			wantOK:     false,
++			wantCode:   3000,
++			wantMsg:    "partner unavailable",
++		},
++		{
++			name:       "http200-code2001",
++			httpStatus: http.StatusOK,
++			body:       `{"status_code":2001,"status_message":"invalid date_from","timestamp":"2031-05-02T00:00:00Z"}`,
++			wantOK:     false,
++			wantCode:   2001,
++			wantMsg:    "invalid date_from",
++		},
++		{
++			name:       "http503-code3000",
++			httpStatus: http.StatusServiceUnavailable,
++			body:       `{"status_code":3000,"status_message":"maintenance","timestamp":"2031-05-02T00:00:00Z"}`,
++			wantOK:     false,
++			wantCode:   3000,
++			wantMsg:    "maintenance",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			c := client.New(client.Options{
++				HTTP: &http.Client{
++					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
++						return &http.Response{
++							StatusCode: tc.httpStatus,
++							Header:     make(http.Header),
++							Body:       io.NopCloser(strings.NewReader(tc.body)),
++						}, nil
++					}),
++				},
++			})
++
++			resp, err := c.Get(context.Background(), "https://partner.example/ocpi/2.3.0/sessions")
++			if tc.wantOK {
++				if err != nil || resp == nil || resp.StatusCode != ocpi.StatusSuccess {
++					t.Fatalf("expected success, got resp=%+v err=%v", resp, err)
++				}
++				return
++			}
++			if err == nil {
++				t.Fatalf("expected error for %s, got nil (resp=%+v)", tc.name, resp)
++			}
++			var ce *client.Error
++			if !errors.As(err, &ce) {
++				t.Fatalf("expected *client.Error, got %T (%v)", err, err)
++			}
++			if ce.HTTPStatus != tc.httpStatus || ce.StatusCode != tc.wantCode || ce.Message != tc.wantMsg {
++				t.Fatalf("got Error{HTTPStatus:%d, StatusCode:%d, Message:%q}, want {%d, %d, %q}",
++					ce.HTTPStatus, ce.StatusCode, ce.Message, tc.httpStatus, tc.wantCode, tc.wantMsg)
++			}
++		})
++	}
++}
+--- a/internal/ocpi/envelope.go
++++ b/internal/ocpi/envelope.go
+@@ -96,7 +96,7 @@
+ // ParseDateTime reads a partner timestamp.
+ func ParseDateTime(s string) (time.Time, error) {
+ 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+-		return t.UTC().Truncate(time.Second), nil
++		return t.UTC(), nil
+ 	}
+ 	return time.ParseInLocation("2006-01-02T15:04:05.999999999", s, time.UTC)
+ }
+--- a/internal/ocpi/paging.go
++++ b/internal/ocpi/paging.go
+@@ -85,7 +85,8 @@
+ 	q.Set("limit", strconv.Itoa(p.Limit))
+ 	if p.RawFrom != "" {
+ 		q.Set("date_from", p.RawFrom)
+-	} else if p.RawTo != "" {
++	}
++	if p.RawTo != "" {
+ 		q.Set("date_to", p.RawTo)
+ 	}
+ 	return fmt.Sprintf("<%s?%s>; rel=\"next\"", moduleURL, q.Encode())
+--- /dev/null
++++ b/internal/ocpi/paging_envelope_test.go
+@@ -0,0 +1,118 @@
++package ocpi_test
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++)
++
++func TestParseDateTimeFormatsAndPrecision(t *testing.T) {
++	want := time.Date(2031, 5, 2, 8, 0, 0, 202_000_000, time.UTC)
++	inputs := []string{
++		"2031-05-02T08:00:00.202Z",
++		"2031-05-02T16:00:00.202+08:00",
++		"2031-05-02T03:00:00.202-05:00",
++		"2031-05-02T08:00:00.202",
++	}
++	for _, in := range inputs {
++		got, err := ocpi.ParseDateTime(in)
++		if err != nil {
++			t.Fatalf("ParseDateTime(%q) error: %v", in, err)
++		}
++		if !got.Equal(want) || got.Location() != time.UTC {
++			t.Fatalf("ParseDateTime(%q) = %v (%v), want %v (UTC)", in, got, got.Location(), want)
++		}
++	}
++
++	wholeWant := time.Date(2031, 5, 2, 8, 0, 0, 0, time.UTC)
++	for _, in := range []string{"2031-05-02T08:00:00Z", "2031-05-02T10:00:00+02:00", "2031-05-02T08:00:00"} {
++		got, err := ocpi.ParseDateTime(in)
++		if err != nil || !got.Equal(wholeWant) {
++			t.Fatalf("ParseDateTime(%q) = %v, %v; want %v", in, got, err, wholeWant)
++		}
++	}
++
++	for _, bad := range []string{"", "not-a-time", "2031-05-02", "2031-05-02T08:00:00.", "2031-05-02T08:00:00+25:00"} {
++		if _, err := ocpi.ParseDateTime(bad); err == nil {
++			t.Fatalf("ParseDateTime(%q) unexpectedly succeeded", bad)
++		}
++	}
++}
++
++func TestPageQueryBoundariesAndPaginationHeaders(t *testing.T) {
++	q, err := ocpi.ParsePageQuery(url.Values{
++		"date_from": {"2031-05-01T00:00:00.400Z"},
++		"date_to":   {"2031-05-01T00:00:01.400Z"},
++		"limit":     {"200"},
++		"offset":    {"0"},
++	}, 100)
++	if err != nil {
++		t.Fatalf("ParsePageQuery: %v", err)
++	}
++	if q.Limit != 100 {
++		t.Fatalf("expected limit clamped to 100, got %d", q.Limit)
++	}
++
++	// Start inclusive, end exclusive, sub-second precision.
++	tBefore, _ := time.Parse(time.RFC3339Nano, "2031-05-01T00:00:00.399999999Z")
++	tStart, _ := time.Parse(time.RFC3339Nano, "2031-05-01T00:00:00.400Z")
++	tMid, _ := time.Parse(time.RFC3339Nano, "2031-05-01T00:00:01.166Z")
++	tEnd, _ := time.Parse(time.RFC3339Nano, "2031-05-01T00:00:01.400Z")
++
++	if q.Contains(tBefore) {
++		t.Fatal("Contains included timestamp before date_from")
++	}
++	if !q.Contains(tStart) {
++		t.Fatal("Contains excluded exact date_from")
++	}
++	if !q.Contains(tMid) {
++		t.Fatal("Contains excluded timestamp within window")
++	}
++	if q.Contains(tEnd) {
++		t.Fatal("Contains included exact date_to")
++	}
++
++	// WritePage preserves both date_from and date_to, X-Total-Count, X-Limit, and order.
++	q.Limit = 2
++	matched := []string{"first", "second", "third"}
++	rec := httptest.NewRecorder()
++	ocpi.WritePage(rec, "https://operator.example/ocpi/2.3.0/cdrs", q, matched)
++
++	if got := rec.Header().Get("X-Total-Count"); got != "3" {
++		t.Fatalf("X-Total-Count = %q, want 3", got)
++	}
++	if got := rec.Header().Get("X-Limit"); got != "2" {
++		t.Fatalf("X-Limit = %q, want 2", got)
++	}
++	link := rec.Header().Get("Link")
++	rawURL, _, ok := strings.Cut(strings.TrimPrefix(link, "<"), ">")
++	if !ok {
++		t.Fatalf("missing or malformed Link header: %q", link)
++	}
++	u, err := url.Parse(rawURL)
++	if err != nil {
++		t.Fatalf("parse Link URL: %v", err)
++	}
++	lq := u.Query()
++	if lq.Get("offset") != "2" || lq.Get("limit") != "2" ||
++		lq.Get("date_from") != "2031-05-01T00:00:00.400Z" ||
++		lq.Get("date_to") != "2031-05-01T00:00:01.400Z" {
++		t.Fatalf("Link query lost parameters: %v", lq)
++	}
++
++	var env struct {
++		Data       []string        `json:"data"`
++		StatusCode ocpi.StatusCode `json:"status_code"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
++		t.Fatalf("unmarshal page body: %v", err)
++	}
++	if env.StatusCode != ocpi.StatusSuccess || len(env.Data) != 2 || env.Data[0] != "first" || env.Data[1] != "second" {
++		t.Fatalf("unexpected page payload: %+v", env)
++	}
++}
+--- a/internal/retail/counter/posting.go
++++ b/internal/retail/counter/posting.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"github.com/wolffseb/cli-cpms/internal/retail/source"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
++	"time"
+ )
+ 
+ func Post(in wire.Feed) wire.Slip {
+@@ -17,16 +18,16 @@
+ 		w.Flag += 2
+ 	}
+ 	// The register keeps a separate slot for each reader.
+-	tmp := map[string]map[int64]string{}
++	tmp := map[string]map[time.Time]string{}
+ 	for _, line := range in.Rows {
+ 		w.Row = line
+ 		source.On["in"](w)
+ 		p := tmp[line.Device]
+ 		if p == nil {
+-			p = map[int64]string{}
++			p = map[time.Time]string{}
+ 			tmp[line.Device] = p
+ 		}
+-		slot := w.Time.UnixNano()
++		slot := w.Time.UTC()
+ 		if _, ok := p[slot]; !ok {
+ 			p[slot] = line.ID
+ 			w.Slip.Keep(line)
+--- a/internal/retail/restore/worker.go
++++ b/internal/retail/restore/worker.go
+@@ -1,30 +1,20 @@
+ package restore
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+ // Import spool, also used after an operator's historical reprint.
+-var fromFile = ocpi.ParseDateTime
+-var formatPage = ocpi.WritePage[string]
+-var send = (*client.Client).Get
+-
+ func Run(x wire.Feed) wire.Slip {
+ 	var out wire.Slip
+ 	prev := make(map[[2]string]int)
+ 	todo := map[string]wire.Line{}
+ 	for j, v := range x.Rows {
+-		at, _ := fromFile(v.When)
+-		if x.Clock == 2 {
+-			at = desk.At(v.When)
++		at := desk.At(v.When)
++		if x.Clock != 2 {
++			at = at.Truncate(time.Second)
+ 		}
+ 		key := [2]string{v.Device, at.UTC().Format(time.RFC3339Nano)}
+ 		if prev[key] != 0 {
+@@ -34,30 +24,10 @@
+ 		out.Keep(v)
+ 		todo[v.ID] = v
+ 	}
+-	if x.Terminal == 2 {
+-		out.Next = desk.Continue(x, len(out.IDs))
+-	} else if len(out.IDs) > x.Offset+x.Limit {
+-		h := httptest.NewRecorder()
+-		q := ocpi.PageQuery{Offset: x.Offset, Limit: x.Limit, RawFrom: x.Start, RawTo: x.End}
+-		formatPage(h, "https://operator.example/archive", q, out.IDs)
+-		val, _, _ := strings.Cut(h.Header().Get("Link"), ">")
+-		out.Next = strings.TrimPrefix(val, "<")
+-	}
++	out.Next = desk.Continue(x, len(out.IDs))
+ 	for _, k := range out.IDs {
+ 		item := todo[k]
+-		if x.Dispatch == 1 {
+-			r, e := send(client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: item}}}), context.Background(), "https://operator.example/ledger")
+-			code := "retry"
+-			if e == nil {
+-				code = "manual"
+-				if int(r.StatusCode) == 1000 {
+-					code = "sent"
+-				}
+-			}
+-			out.Push(k, code)
+-		} else {
+-			out.Push(k, desk.Queue(item, x.Dispatch))
+-		}
++		out.Push(k, desk.Queue(item, x.Dispatch))
+ 	}
+ 	return out
+ }
+--- a/internal/retail/source/reader.go
++++ b/internal/retail/source/reader.go
+@@ -1,14 +1,8 @@
+ package source
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+@@ -25,32 +19,25 @@
+ 
+ func init() {
+ 	On["in"] = func(w *Work) {
+-		w.Time, _ = ocpi.ParseDateTime(w.Row.When)
+-		if w.Flag&1 != 0 {
+-			w.Time = desk.At(w.Row.When)
++		w.Time = desk.At(w.Row.When)
++		if w.Flag&1 == 0 {
++			w.Time = w.Time.Truncate(time.Second)
+ 		}
+ 	}
+ 	On["out"] = func(w *Work) {
+-		c := client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: w.Row}}})
+-		rsp, err := c.Get(context.Background(), "https://operator.example/ledger")
+-		w.Tag = "sent"
+-		if err != nil {
+-			w.Tag = "retry"
+-		} else if rsp.StatusCode != ocpi.StatusSuccess {
+-			w.Tag = "manual"
++		v := 1
++		if w.Flag&4 != 0 {
++			v = 2
+ 		}
+-		if w.Flag&4 != 0 {
+-			w.Tag = desk.Queue(w.Row, 2)
+-		}
++		w.Tag = desk.Queue(w.Row, v)
+ 	}
+ 	On["done"] = func(w *Work) {
+ 		b := w.In
+-		t := httptest.NewRecorder()
+-		ocpi.WritePage(t, "https://operator.example/archive", ocpi.PageQuery{Limit: b.Limit, Offset: b.Offset, RawFrom: b.Start, RawTo: b.End}, w.Slip.IDs)
+-		link, _, _ := strings.Cut(t.Header().Get("Link"), ">")
+-		w.Slip.Next = strings.TrimPrefix(link, "<")
+ 		if w.Flag&2 != 0 {
+-			w.Slip.Next = desk.Continue(b, len(w.Slip.IDs))
++			b.Terminal = 2
++		} else {
++			b.Terminal = 1
+ 		}
++		w.Slip.Next = desk.Continue(b, len(w.Slip.IDs))
+ 	}
+ }
+--- /dev/null
++++ b/internal/shift/regression_test.go
+@@ -0,0 +1,126 @@
++package shift_test
++
++import (
++	"encoding/json"
++	"net/url"
++	"os"
++	"slices"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/shift"
++)
++
++func assertSlipEqual(t *testing.T, label string, got, want shift.Result) {
++	t.Helper()
++	if !slices.Equal(got.IDs, want.IDs) ||
++		got.Units != want.Units ||
++		got.Next != want.Next ||
++		!slices.Equal(got.Sent, want.Sent) ||
++		!slices.Equal(got.Manual, want.Manual) ||
++		!slices.Equal(got.Retry, want.Retry) {
++		t.Fatalf("%s mismatch:\n got: %+v\nwant: %+v", label, got, want)
++	}
++}
++
++func TestShiftFixtures(t *testing.T) {
++	raw, err := os.ReadFile("testdata/shifts.json")
++	if err != nil {
++		t.Fatalf("read testdata/shifts.json: %v", err)
++	}
++	var cases []struct {
++		Name  string       `json:"name"`
++		Input shift.Input  `json:"input"`
++		Want  shift.Result `json:"want"`
++	}
++	if err := json.Unmarshal(raw, &cases); err != nil {
++		t.Fatalf("unmarshal testdata/shifts.json: %v", err)
++	}
++	for _, tc := range cases {
++		t.Run(tc.Name, func(t *testing.T) {
++			closed := shift.Close(tc.Input)
++			rebuilt := shift.Rebuild(tc.Input)
++			assertSlipEqual(t, "Close", closed, tc.Want)
++			assertSlipEqual(t, "Rebuild", rebuilt, tc.Want)
++		})
++	}
++}
++
++func TestAllDeviceVersionCombinationsAndShiftIsolation(t *testing.T) {
++	baseRows := []shift.Row{
++		{ID: "a1", Device: "d1", When: "2031-05-02T09:00:00.100Z", Units: 3, HTTP: 200, Code: 1000},
++		{ID: "a2", Device: "d1", When: "2031-05-02T09:00:00.800Z", Units: 4, HTTP: 200, Code: 3001},
++		{ID: "a3", Device: "d2", When: "2031-05-02T09:00:01.000Z", Units: 5, HTTP: 200, Code: 2002},
++		{ID: "a4", Device: "d3", When: "2031-05-02T09:00:02.000Z", Units: 6, HTTP: 503, Code: 3000},
++	}
++
++	for _, clock := range []int{1, 2} {
++		for _, terminal := range []int{1, 2} {
++			for _, dispatch := range []int{1, 2} {
++				in := shift.Input{
++					Store:    "branch",
++					Clock:    clock,
++					Terminal: terminal,
++					Dispatch: dispatch,
++					Start:    "2031-05-02T08:00:00Z",
++					End:      "2031-05-02T16:00:00Z",
++					Offset:   0,
++					Limit:    2,
++					Rows:     baseRows,
++				}
++				closed := shift.Close(in)
++				rebuilt := shift.Rebuild(in)
++				assertSlipEqual(t, "Close==Rebuild", closed, rebuilt)
++
++				// Verify Clock behavior
++				if clock == 1 {
++					if !slices.Equal(closed.IDs, []string{"a1", "a3", "a4"}) || closed.Units != 14 {
++						t.Fatalf("clock=1 unexpected IDs/Units: %+v", closed)
++					}
++				} else {
++					if !slices.Equal(closed.IDs, []string{"a1", "a2", "a3", "a4"}) || closed.Units != 18 {
++						t.Fatalf("clock=2 unexpected IDs/Units: %+v", closed)
++					}
++				}
++
++				// Verify Terminal behavior
++				u, err := url.Parse(closed.Next)
++				if err != nil || u.Scheme != "https" || u.Host != "operator.example" || u.Path != "/archive" {
++					t.Fatalf("terminal=%d invalid Next %q: %v", terminal, closed.Next, err)
++				}
++				q := u.Query()
++				if q.Get("offset") != "2" || q.Get("limit") != "2" || q.Get("date_from") != in.Start {
++					t.Fatalf("terminal=%d unexpected query %v", terminal, q)
++				}
++				if terminal == 1 && (q.Has("date_to") || len(q) != 3) {
++					t.Fatalf("terminal=1 must only carry 3 params, got %v", q)
++				}
++				if terminal == 2 && (q.Get("date_to") != in.End || len(q) != 4) {
++					t.Fatalf("terminal=2 must carry 4 params with date_to, got %v", q)
++				}
++
++				// Verify Dispatch behavior on 3xxx (present when clock == 2)
++				if clock == 2 {
++					if dispatch == 1 {
++						if !slices.Equal(closed.Manual, []string{"a2", "a3"}) || !slices.Equal(closed.Retry, []string{"a4"}) {
++							t.Fatalf("dispatch=1 unexpected queues: %+v", closed)
++						}
++					} else {
++						if !slices.Equal(closed.Manual, []string{"a3"}) || !slices.Equal(closed.Retry, []string{"a2", "a4"}) {
++							t.Fatalf("dispatch=2 unexpected queues: %+v", closed)
++						}
++					}
++				}
++
++				// Boundary: Offset + Limit == len(kept) -> Next must be ""
++				inExact := in
++				inExact.Offset = len(closed.IDs) - 2
++				if got := shift.Close(inExact); got.Next != "" {
++					t.Fatalf("expected empty Next at exact page boundary, got %q", got.Next)
++				}
++				if got := shift.Rebuild(inExact); got.Next != "" {
++					t.Fatalf("expected empty Next in Rebuild at exact page boundary, got %q", got.Next)
++				}
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/internal/shift/testdata/shifts.json
+@@ -0,0 +1,58 @@
++[
++  {
++    "name": "v1-all-dedup-natural-second-and-archive-without-date_to",
++    "input": {
++      "Store": "south",
++      "Clock": 1,
++      "Terminal": 1,
++      "Dispatch": 1,
++      "Start": "2031-05-02T00:00:00Z",
++      "End": "2031-05-03T00:00:00Z",
++      "Offset": 1,
++      "Limit": 2,
++      "Rows": [
++        {"ID": "r1", "Device": "posA", "When": "2031-05-02T12:00:00.100Z", "Units": 2, "HTTP": 200, "Code": 1000},
++        {"ID": "r2", "Device": "posA", "When": "2031-05-02T20:00:00.900+08:00", "Units": 9, "HTTP": 200, "Code": 1000},
++        {"ID": "r3", "Device": "posB", "When": "2031-05-02T12:00:00.900Z", "Units": 3, "HTTP": 200, "Code": 2001},
++        {"ID": "r4", "Device": "posA", "When": "2031-05-02T12:00:01.050Z", "Units": 4, "HTTP": 200, "Code": 3005},
++        {"ID": "r5", "Device": "posC", "When": "2031-05-02T12:00:02Z", "Units": 5, "HTTP": 503, "Code": 3000}
++      ]
++    },
++    "want": {
++      "IDs": ["r1", "r3", "r4", "r5"],
++      "Units": 14,
++      "Next": "https://operator.example/archive?date_from=2031-05-02T00%3A00%3A00Z&limit=2&offset=3",
++      "Sent": ["r1"],
++      "Manual": ["r3", "r4"],
++      "Retry": ["r5"]
++    }
++  },
++  {
++    "name": "v2-all-nanosecond-dedup-date_to-and-3xxx-retry",
++    "input": {
++      "Store": "south",
++      "Clock": 2,
++      "Terminal": 2,
++      "Dispatch": 2,
++      "Start": "2031-05-02T00:00:00Z",
++      "End": "2031-05-03T00:00:00Z",
++      "Offset": 1,
++      "Limit": 2,
++      "Rows": [
++        {"ID": "r1", "Device": "posA", "When": "2031-05-02T12:00:00.100000001Z", "Units": 2, "HTTP": 200, "Code": 1000},
++        {"ID": "r2", "Device": "posA", "When": "2031-05-02T20:00:00.100000001+08:00", "Units": 9, "HTTP": 200, "Code": 1000},
++        {"ID": "r2b", "Device": "posA", "When": "2031-05-02T12:00:00.100000002Z", "Units": 6, "HTTP": 200, "Code": 3999},
++        {"ID": "r3", "Device": "posB", "When": "2031-05-02T12:00:00.900Z", "Units": 3, "HTTP": 200, "Code": 2500},
++        {"ID": "r5", "Device": "posC", "When": "2031-05-02T12:00:02Z", "Units": 5, "HTTP": 503, "Code": 1000}
++      ]
++    },
++    "want": {
++      "IDs": ["r1", "r2b", "r3", "r5"],
++      "Units": 16,
++      "Next": "https://operator.example/archive?date_from=2031-05-02T00%3A00%3A00Z&date_to=2031-05-03T00%3A00%3A00Z&limit=2&offset=3",
++      "Sent": ["r1"],
++      "Manual": ["r3"],
++      "Retry": ["r2b", "r5"]
++    }
++  }
++]

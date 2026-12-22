@@ -1,0 +1,1634 @@
+--- a/dispatch/internal/service/dispatch.go
++++ b/dispatch/internal/service/dispatch.go
+@@ -4,51 +4,182 @@
+ 
+ type Units map[string]int
+ type Response = map[string]any
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
++type TrackedEvent struct {
++	Event     Event `json:"event"`
++	AckOrders bool  `json:"ack_orders,omitempty"`
++	AckStock  bool  `json:"ack_stock,omitempty"`
++}
++
+ type Request struct {
+-	Op, ID string
+-	Items  Units
+-}
++	Op       string         `json:"op"`
++	ID       string         `json:"id"`
++	Items    Units          `json:"items"`
++	Versions map[string]int `json:"versions"`
++	Key      string         `json:"key"`
++	Target   string         `json:"target"`
++}
++
+ type Record struct {
+-	Lines  Units
+-	Status string
+-}
++	Lines    Units
++	Status   string
++	Split    bool
++	Held     Units
++	Shipped  Units
++	Released Units
++	Events   []TrackedEvent
++}
++
+ type State struct {
+ 	Tickets map[string]*Record
+ }
+ 
+ func New() State                { return State{Tickets: map[string]*Record{}} }
+ func fail(code string) Response { return Response{"code": code} }
++
++func cleanUnits(u Units) Units {
++	out := Units{}
++	for k, n := range u {
++		if n > 0 {
++			out[k] = n
++		}
++	}
++	return out
++}
++
++func validItems(u Units) bool {
++	if len(u) == 0 {
++		return false
++	}
++	for k, n := range u {
++		if k == "" || n < 1 {
++			return false
++		}
++	}
++	return true
++}
++
++func validVersions(v map[string]int) bool {
++	return len(v) == 3 && v["orders"] == 2 && v["stock"] == 2 && v["dispatch"] == 2
++}
++
++func canDeduct(from, delta Units) bool {
++	for k, n := range delta {
++		if n < 1 || n > from[k] {
++			return false
++		}
++	}
++	return true
++}
++
++func deductUnits(from, delta Units) Units {
++	out := cleanUnits(from)
++	for k, n := range delta {
++		out[k] -= n
++		if out[k] <= 0 {
++			delete(out, k)
++		}
++	}
++	return out
++}
++
++func addUnits(base, delta Units) Units {
++	out := cleanUnits(base)
++	for k, n := range delta {
++		if n > 0 {
++			out[k] += n
++		}
++	}
++	return out
++}
++
++func cloneEvent(ev Event) Event {
++	return Event{
++		Key:   ev.Key,
++		Kind:  ev.Kind,
++		Items: cleanUnits(ev.Items),
++	}
++}
++
+ func (r *Record) view() Response {
+-	a, b, c := Units{}, Units{}, Units{}
+-	switch r.Status {
+-	case "ready":
+-		a = maps.Clone(r.Lines)
+-	case "done":
+-		b = maps.Clone(r.Lines)
+-	case "closed":
+-		c = maps.Clone(r.Lines)
+-	}
+-	result := Response{"code": "ok", "held": a, "shipped": b, "released": c}
++	if !r.Split {
++		a, b, c := Units{}, Units{}, Units{}
++		switch r.Status {
++		case "ready":
++			a = cleanUnits(r.Lines)
++		case "done":
++			b = cleanUnits(r.Lines)
++		case "closed":
++			c = cleanUnits(r.Lines)
++		}
++		parcels := map[string]Units{}
++		if r.Status == "done" {
++			parcels["full"] = cleanUnits(r.Lines)
++		}
++		return Response{"code": "ok", "held": a, "shipped": b, "released": c, "parcels": parcels}
++	}
+ 	parcels := map[string]Units{}
+-	if r.Status == "done" {
+-		parcels["full"] = b
+-	}
+-	result["parcels"] = parcels
+-	return result
+-}
+-func (s State) Handle(q Request) Response {
++	for _, te := range r.Events {
++		if te.Event.Kind == "ship" {
++			parcels[te.Event.Key] = cleanUnits(te.Event.Items)
++		}
++	}
++	return Response{
++		"code":     "ok",
++		"held":     cleanUnits(r.Held),
++		"shipped":  cleanUnits(r.Shipped),
++		"released": cleanUnits(r.Released),
++		"parcels":  parcels,
++	}
++}
++
++func (s *State) Handle(q Request) Response {
++	if s.Tickets == nil {
++		s.Tickets = map[string]*Record{}
++	}
+ 	r := s.Tickets[q.ID]
+ 	switch q.Op {
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
+ 	case "open":
+ 		if r != nil {
+-			if maps.Equal(r.Lines, q.Items) {
++			if !r.Split && maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+ 			}
+ 			return fail("conflict")
+ 		}
+-		s.Tickets[q.ID] = &Record{Lines: maps.Clone(q.Items), Status: "ready"}
++		if !validItems(q.Items) {
++			return fail("conflict")
++		}
++		s.Tickets[q.ID] = &Record{Lines: cleanUnits(q.Items), Status: "ready"}
++		return fail("ok")
++	case "split":
++		if !validVersions(q.Versions) {
++			return fail("unsupported")
++		}
++		if r != nil {
++			if r.Split && maps.Equal(r.Lines, q.Items) {
++				return fail("ok")
++			}
++			return fail("conflict")
++		}
++		if !validItems(q.Items) {
++			return fail("conflict")
++		}
++		s.Tickets[q.ID] = &Record{
++			Lines:    cleanUnits(q.Items),
++			Split:    true,
++			Held:     cleanUnits(q.Items),
++			Shipped:  Units{},
++			Released: Units{},
++			Events:   []TrackedEvent{},
++		}
+ 		return fail("ok")
+ 	case "get":
+ 		if r == nil {
+@@ -58,6 +189,9 @@
+ 	case "finish", "void":
+ 		if r == nil {
+ 			return fail("missing")
++		}
++		if r.Split {
++			return fail("conflict")
+ 		}
+ 		goal := "done"
+ 		if q.Op == "void" {
+@@ -68,6 +202,85 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "ship":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || q.Key == "" {
++			return fail("conflict")
++		}
++		for _, te := range r.Events {
++			if te.Event.Key == q.Key {
++				if te.Event.Kind == "ship" && maps.Equal(te.Event.Items, q.Items) {
++					return Response{"code": "ok", "event": cloneEvent(te.Event)}
++				}
++				return fail("conflict")
++			}
++		}
++		if !validItems(q.Items) || !canDeduct(r.Held, q.Items) {
++			return fail("conflict")
++		}
++		r.Held = deductUnits(r.Held, q.Items)
++		r.Shipped = addUnits(r.Shipped, q.Items)
++		ev := Event{Key: q.Key, Kind: "ship", Items: cleanUnits(q.Items)}
++		r.Events = append(r.Events, TrackedEvent{Event: ev})
++		return Response{"code": "ok", "event": cloneEvent(ev)}
++	case "stop":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || q.Key == "" || len(q.Items) > 0 {
++			return fail("conflict")
++		}
++		for _, te := range r.Events {
++			if te.Event.Key == q.Key {
++				if te.Event.Kind == "stop" {
++					return Response{"code": "ok", "event": cloneEvent(te.Event)}
++				}
++				return fail("conflict")
++			}
++		}
++		rem := cleanUnits(r.Held)
++		if len(rem) == 0 {
++			return fail("conflict")
++		}
++		r.Held = Units{}
++		r.Released = addUnits(r.Released, rem)
++		ev := Event{Key: q.Key, Kind: "stop", Items: rem}
++		r.Events = append(r.Events, TrackedEvent{Event: ev})
++		return Response{"code": "ok", "event": cloneEvent(ev)}
++	case "pending":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || (q.Target != "orders" && q.Target != "stock") {
++			return fail("conflict")
++		}
++		events := make([]Event, 0)
++		for _, te := range r.Events {
++			if (q.Target == "orders" && !te.AckOrders) || (q.Target == "stock" && !te.AckStock) {
++				events = append(events, cloneEvent(te.Event))
++			}
++		}
++		return Response{"code": "ok", "events": events}
++	case "ack":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || (q.Target != "orders" && q.Target != "stock") {
++			return fail("conflict")
++		}
++		for i := range r.Events {
++			if r.Events[i].Event.Key == q.Key {
++				if q.Target == "orders" {
++					r.Events[i].AckOrders = true
++				} else {
++					r.Events[i].AckStock = true
++				}
++				return fail("ok")
++			}
++		}
++		return fail("missing")
+ 	default:
+ 		return fail("unsupported")
+ 	}
+--- a/orders/internal/service/orders.go
++++ b/orders/internal/service/orders.go
+@@ -4,47 +4,188 @@
+ 
+ type Units map[string]int
+ type Response = map[string]any
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
+ type Request struct {
+-	Op, ID string
+-	Items  Units
+-}
++	Op       string         `json:"op"`
++	ID       string         `json:"id"`
++	Items    Units          `json:"items"`
++	Versions map[string]int `json:"versions"`
++	Event    *Event         `json:"event"`
++}
++
+ type Record struct {
+-	Lines  Units
+-	Status string
+-}
++	Lines    Units
++	Status   string
++	Split    bool
++	Held     Units
++	Shipped  Units
++	Released Units
++	Applied  map[string]Event
++}
++
+ type State struct {
+ 	Orders map[string]*Record
+ }
+ 
+ func New() State                { return State{Orders: map[string]*Record{}} }
+ func fail(code string) Response { return Response{"code": code} }
++
++func cleanUnits(u Units) Units {
++	out := Units{}
++	for k, n := range u {
++		if n > 0 {
++			out[k] = n
++		}
++	}
++	return out
++}
++
++func validItems(u Units) bool {
++	if len(u) == 0 {
++		return false
++	}
++	for k, n := range u {
++		if k == "" || n < 1 {
++			return false
++		}
++	}
++	return true
++}
++
++func validVersions(v map[string]int) bool {
++	return len(v) == 3 && v["orders"] == 2 && v["stock"] == 2 && v["dispatch"] == 2
++}
++
++func canDeduct(from, delta Units) bool {
++	for k, n := range delta {
++		if n < 1 || n > from[k] {
++			return false
++		}
++	}
++	return true
++}
++
++func deductUnits(from, delta Units) Units {
++	out := cleanUnits(from)
++	for k, n := range delta {
++		out[k] -= n
++		if out[k] <= 0 {
++			delete(out, k)
++		}
++	}
++	return out
++}
++
++func addUnits(base, delta Units) Units {
++	out := cleanUnits(base)
++	for k, n := range delta {
++		if n > 0 {
++			out[k] += n
++		}
++	}
++	return out
++}
++
++func cloneEvent(ev Event) Event {
++	return Event{
++		Key:   ev.Key,
++		Kind:  ev.Kind,
++		Items: cleanUnits(ev.Items),
++	}
++}
++
++func calcPhase(held, shipped, released Units) string {
++	hasHeld := len(held) > 0
++	hasShipped := len(shipped) > 0
++	hasReleased := len(released) > 0
++	switch {
++	case !hasShipped && !hasReleased:
++		return "open"
++	case hasHeld:
++		return "partial"
++	case hasShipped && !hasReleased:
++		return "done"
++	case !hasShipped && hasReleased:
++		return "void"
++	default:
++		return "mixed"
++	}
++}
++
+ func (r *Record) view() Response {
+-	a, b, c := Units{}, Units{}, Units{}
+-	switch r.Status {
+-	case "ready":
+-		a = maps.Clone(r.Lines)
+-	case "done":
+-		b = maps.Clone(r.Lines)
+-	case "closed":
+-		c = maps.Clone(r.Lines)
+-	}
+-	result := Response{"code": "ok", "held": a, "shipped": b, "released": c}
+-	result["phase"] = map[string]string{"ready": "open", "done": "done", "closed": "void"}[r.Status]
+-	return result
+-}
+-func (s State) Handle(q Request) Response {
++	if !r.Split {
++		a, b, c := Units{}, Units{}, Units{}
++		switch r.Status {
++		case "ready":
++			a = cleanUnits(r.Lines)
++		case "done":
++			b = cleanUnits(r.Lines)
++		case "closed":
++			c = cleanUnits(r.Lines)
++		}
++		result := Response{"code": "ok", "held": a, "shipped": b, "released": c}
++		result["phase"] = map[string]string{"ready": "open", "done": "done", "closed": "void"}[r.Status]
++		return result
++	}
++	held := cleanUnits(r.Held)
++	shipped := cleanUnits(r.Shipped)
++	released := cleanUnits(r.Released)
++	return Response{
++		"code":     "ok",
++		"held":     held,
++		"shipped":  shipped,
++		"released": released,
++		"phase":    calcPhase(held, shipped, released),
++	}
++}
++
++func (s *State) Handle(q Request) Response {
++	if s.Orders == nil {
++		s.Orders = map[string]*Record{}
++	}
+ 	r := s.Orders[q.ID]
+ 	switch q.Op {
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
+ 	case "open":
+ 		if r != nil {
+-			if maps.Equal(r.Lines, q.Items) {
++			if !r.Split && maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+ 			}
+ 			return fail("conflict")
+ 		}
+-		s.Orders[q.ID] = &Record{Lines: maps.Clone(q.Items), Status: "ready"}
++		if !validItems(q.Items) {
++			return fail("conflict")
++		}
++		s.Orders[q.ID] = &Record{Lines: cleanUnits(q.Items), Status: "ready"}
++		return fail("ok")
++	case "split":
++		if !validVersions(q.Versions) {
++			return fail("unsupported")
++		}
++		if r != nil {
++			if r.Split && maps.Equal(r.Lines, q.Items) {
++				return fail("ok")
++			}
++			return fail("conflict")
++		}
++		if !validItems(q.Items) {
++			return fail("conflict")
++		}
++		s.Orders[q.ID] = &Record{
++			Lines:    cleanUnits(q.Items),
++			Split:    true,
++			Held:     cleanUnits(q.Items),
++			Shipped:  Units{},
++			Released: Units{},
++			Applied:  map[string]Event{},
++		}
+ 		return fail("ok")
+ 	case "get":
+ 		if r == nil {
+@@ -55,6 +196,9 @@
+ 		if r == nil {
+ 			return fail("missing")
+ 		}
++		if r.Split {
++			return fail("conflict")
++		}
+ 		goal := "done"
+ 		if q.Op == "void" {
+ 			goal = "closed"
+@@ -64,6 +208,39 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "apply":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || q.Event == nil || q.Event.Key == "" {
++			return fail("conflict")
++		}
++		if q.Event.Kind != "ship" && q.Event.Kind != "stop" {
++			return fail("conflict")
++		}
++		if !validItems(q.Event.Items) {
++			return fail("conflict")
++		}
++		if prev, ok := r.Applied[q.Event.Key]; ok {
++			if prev.Kind == q.Event.Kind && maps.Equal(prev.Items, q.Event.Items) {
++				return fail("ok")
++			}
++			return fail("conflict")
++		}
++		if !canDeduct(r.Held, q.Event.Items) {
++			return fail("conflict")
++		}
++		r.Held = deductUnits(r.Held, q.Event.Items)
++		if q.Event.Kind == "ship" {
++			r.Shipped = addUnits(r.Shipped, q.Event.Items)
++		} else {
++			r.Released = addUnits(r.Released, q.Event.Items)
++		}
++		if r.Applied == nil {
++			r.Applied = map[string]Event{}
++		}
++		r.Applied[q.Event.Key] = cloneEvent(*q.Event)
++		return fail("ok")
+ 	default:
+ 		return fail("unsupported")
+ 	}
+--- a/stock/internal/service/stock.go
++++ b/stock/internal/service/stock.go
+@@ -4,57 +4,178 @@
+ 
+ type Units map[string]int
+ type Response = map[string]any
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
+ type Request struct {
+-	Op, ID string
+-	Items  Units
+-}
++	Op       string         `json:"op"`
++	ID       string         `json:"id"`
++	Items    Units          `json:"items"`
++	Versions map[string]int `json:"versions"`
++	Event    *Event         `json:"event"`
++}
++
+ type Record struct {
+-	Lines  Units
+-	Status string
+-}
++	Lines    Units
++	Status   string
++	Split    bool
++	Held     Units
++	Shipped  Units
++	Released Units
++	Applied  map[string]Event
++}
++
+ type State struct {
+ 	Available Units
+-
+-	Holds map[string]*Record
++	Holds     map[string]*Record
+ }
+ 
+ func New() State                { return State{Available: Units{}, Holds: map[string]*Record{}} }
+ func fail(code string) Response { return Response{"code": code} }
++
++func cleanUnits(u Units) Units {
++	out := Units{}
++	for k, n := range u {
++		if n > 0 {
++			out[k] = n
++		}
++	}
++	return out
++}
++
++func validItems(u Units) bool {
++	if len(u) == 0 {
++		return false
++	}
++	for k, n := range u {
++		if k == "" || n < 1 {
++			return false
++		}
++	}
++	return true
++}
++
++func validVersions(v map[string]int) bool {
++	return len(v) == 3 && v["orders"] == 2 && v["stock"] == 2 && v["dispatch"] == 2
++}
++
++func canDeduct(from, delta Units) bool {
++	for k, n := range delta {
++		if n < 1 || n > from[k] {
++			return false
++		}
++	}
++	return true
++}
++
++func deductUnits(from, delta Units) Units {
++	out := cleanUnits(from)
++	for k, n := range delta {
++		out[k] -= n
++		if out[k] <= 0 {
++			delete(out, k)
++		}
++	}
++	return out
++}
++
++func addUnits(base, delta Units) Units {
++	out := cleanUnits(base)
++	for k, n := range delta {
++		if n > 0 {
++			out[k] += n
++		}
++	}
++	return out
++}
++
++func cloneEvent(ev Event) Event {
++	return Event{
++		Key:   ev.Key,
++		Kind:  ev.Kind,
++		Items: cleanUnits(ev.Items),
++	}
++}
++
+ func (r *Record) view() Response {
+-	a, b, c := Units{}, Units{}, Units{}
+-	switch r.Status {
+-	case "ready":
+-		a = maps.Clone(r.Lines)
+-	case "done":
+-		b = maps.Clone(r.Lines)
+-	case "closed":
+-		c = maps.Clone(r.Lines)
+-	}
+-	result := Response{"code": "ok", "held": a, "shipped": b, "released": c}
+-
+-	return result
+-}
+-func (s State) Handle(q Request) Response {
++	if !r.Split {
++		a, b, c := Units{}, Units{}, Units{}
++		switch r.Status {
++		case "ready":
++			a = cleanUnits(r.Lines)
++		case "done":
++			b = cleanUnits(r.Lines)
++		case "closed":
++			c = cleanUnits(r.Lines)
++		}
++		return Response{"code": "ok", "held": a, "shipped": b, "released": c}
++	}
++	return Response{
++		"code":     "ok",
++		"held":     cleanUnits(r.Held),
++		"shipped":  cleanUnits(r.Shipped),
++		"released": cleanUnits(r.Released),
++	}
++}
++
++func (s *State) Handle(q Request) Response {
++	if s.Available == nil {
++		s.Available = Units{}
++	}
++	if s.Holds == nil {
++		s.Holds = map[string]*Record{}
++	}
+ 	r := s.Holds[q.ID]
+ 	switch q.Op {
+ 	case "restock":
++		for k, n := range q.Items {
++			if k == "" || n < 1 {
++				return fail("conflict")
++			}
++		}
+ 		s.credit(q.Items)
+ 		return fail("ok")
+ 	case "balance":
+-		return Response{"code": "ok", "items": maps.Clone(s.Available)}
++		return Response{"code": "ok", "items": cleanUnits(s.Available)}
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
+ 	case "open":
+ 		if r != nil {
+-			if maps.Equal(r.Lines, q.Items) {
++			if !r.Split && maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+ 			}
+ 			return fail("conflict")
+ 		}
+-		if !s.reserve(q.Items) {
+-			return fail("conflict")
+-		}
+-		s.Holds[q.ID] = &Record{Lines: maps.Clone(q.Items), Status: "ready"}
++		if !validItems(q.Items) || !s.reserve(q.Items) {
++			return fail("conflict")
++		}
++		s.Holds[q.ID] = &Record{Lines: cleanUnits(q.Items), Status: "ready"}
++		return fail("ok")
++	case "split":
++		if !validVersions(q.Versions) {
++			return fail("unsupported")
++		}
++		if r != nil {
++			if r.Split && maps.Equal(r.Lines, q.Items) {
++				return fail("ok")
++			}
++			return fail("conflict")
++		}
++		if !validItems(q.Items) || !s.reserve(q.Items) {
++			return fail("conflict")
++		}
++		s.Holds[q.ID] = &Record{
++			Lines:    cleanUnits(q.Items),
++			Split:    true,
++			Held:     cleanUnits(q.Items),
++			Shipped:  Units{},
++			Released: Units{},
++			Applied:  map[string]Event{},
++		}
+ 		return fail("ok")
+ 	case "get":
+ 		if r == nil {
+@@ -65,6 +186,9 @@
+ 		if r == nil {
+ 			return fail("missing")
+ 		}
++		if r.Split {
++			return fail("conflict")
++		}
+ 		goal := "done"
+ 		if q.Op == "void" {
+ 			goal = "closed"
+@@ -77,19 +201,56 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "apply":
++		if r == nil {
++			return fail("missing")
++		}
++		if !r.Split || q.Event == nil || q.Event.Key == "" {
++			return fail("conflict")
++		}
++		if q.Event.Kind != "ship" && q.Event.Kind != "stop" {
++			return fail("conflict")
++		}
++		if !validItems(q.Event.Items) {
++			return fail("conflict")
++		}
++		if prev, ok := r.Applied[q.Event.Key]; ok {
++			if prev.Kind == q.Event.Kind && maps.Equal(prev.Items, q.Event.Items) {
++				return fail("ok")
++			}
++			return fail("conflict")
++		}
++		if !canDeduct(r.Held, q.Event.Items) {
++			return fail("conflict")
++		}
++		r.Held = deductUnits(r.Held, q.Event.Items)
++		if q.Event.Kind == "ship" {
++			r.Shipped = addUnits(r.Shipped, q.Event.Items)
++		} else {
++			r.Released = addUnits(r.Released, q.Event.Items)
++			s.credit(q.Event.Items)
++		}
++		if r.Applied == nil {
++			r.Applied = map[string]Event{}
++		}
++		r.Applied[q.Event.Key] = cloneEvent(*q.Event)
++		return fail("ok")
+ 	default:
+ 		return fail("unsupported")
+ 	}
+ }
+ 
+-func (s State) credit(items Units) {
++func (s *State) credit(items Units) {
+ 	for k, n := range items {
+-		s.Available[k] += n
+-	}
+-}
+-func (s State) reserve(items Units) bool {
++		if n > 0 {
++			s.Available[k] += n
++		}
++	}
++}
++
++func (s *State) reserve(items Units) bool {
+ 	for k, n := range items {
+-		if n < 1 || n > s.Available[k] {
++		if k == "" || n < 1 || n > s.Available[k] {
+ 			return false
+ 		}
+ 	}
+--- /dev/null
++++ b/dispatch/internal/service/split_test.go
+@@ -0,0 +1,192 @@
++package service
++
++import (
++	"maps"
++	"testing"
++)
++
++var v2All = map[string]int{"orders": 2, "stock": 2, "dispatch": 2}
++
++func TestCapsVersion2(t *testing.T) {
++	s := New()
++	got := s.Handle(Request{Op: "caps"})
++	if got["code"] != "ok" || got["version"] != 2 {
++		t.Fatalf("unexpected caps: %v", got)
++	}
++}
++
++func TestSplitMixedVersionsUnsupportedNoSideEffect(t *testing.T) {
++	s := New()
++	if s.Handle(Request{Op: "open", ID: "existing", Items: Units{"A": 2}})["code"] != "ok" {
++		t.Fatal("open failed")
++	}
++
++	badTables := []map[string]int{
++		nil,
++		{},
++		{"orders": 2, "stock": 2, "dispatch": 1},
++		{"orders": 2, "stock": 1, "dispatch": 2},
++		{"orders": 1, "stock": 2, "dispatch": 2},
++		{"orders": 2, "stock": 2},
++		{"orders": 2, "stock": 2, "dispatch": 2, "extra": 2},
++	}
++	for _, ver := range badTables {
++		if got := s.Handle(Request{Op: "split", ID: "new-ord", Items: Units{"A": 2}, Versions: ver}); got["code"] != "unsupported" {
++			t.Fatalf("ver %v: want unsupported, got %v", ver, got)
++		}
++		if got := s.Handle(Request{Op: "get", ID: "new-ord"}); got["code"] != "missing" {
++			t.Fatalf("unexpected side effect on new-ord: %v", got)
++		}
++		if got := s.Handle(Request{Op: "split", ID: "existing", Items: Units{"A": 9}, Versions: ver}); got["code"] != "unsupported" {
++			t.Fatalf("ver %v on existing: want unsupported, got %v", ver, got)
++		}
++	}
++}
++
++func TestWholeAndSplitCannotMix(t *testing.T) {
++	s := New()
++	if s.Handle(Request{Op: "open", ID: "w1", Items: Units{"A": 3}})["code"] != "ok" {
++		t.Fatal("open w1")
++	}
++	if s.Handle(Request{Op: "split", ID: "s1", Items: Units{"A": 3}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split s1")
++	}
++
++	// Split ops on whole order -> conflict
++	for _, q := range []Request{
++		{Op: "split", ID: "w1", Items: Units{"A": 3}, Versions: v2All},
++		{Op: "ship", ID: "w1", Key: "p1", Items: Units{"A": 1}},
++		{Op: "stop", ID: "w1", Key: "z1"},
++		{Op: "pending", ID: "w1", Target: "orders"},
++		{Op: "ack", ID: "w1", Target: "orders", Key: "p1"},
++	} {
++		if got := s.Handle(q); got["code"] != "conflict" {
++			t.Fatalf("whole order op %v: want conflict, got %v", q.Op, got)
++		}
++	}
++
++	// Whole ops on split order -> conflict
++	for _, q := range []Request{
++		{Op: "open", ID: "s1", Items: Units{"A": 3}},
++		{Op: "finish", ID: "s1"},
++		{Op: "void", ID: "s1"},
++	} {
++		if got := s.Handle(q); got["code"] != "conflict" {
++			t.Fatalf("split order op %v: want conflict, got %v", q.Op, got)
++		}
++	}
++}
++
++func TestSplitShipStopPendingAck(t *testing.T) {
++	s := New()
++	items := Units{"A": 5, "B": 3}
++	if s.Handle(Request{Op: "split", ID: "o1", Items: items, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split open failed")
++	}
++	// Idempotent split retry & conflict on changed items
++	if s.Handle(Request{Op: "split", ID: "o1", Items: Units{"A": 5, "B": 3}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split retry failed")
++	}
++	if s.Handle(Request{Op: "split", ID: "o1", Items: Units{"A": 4, "B": 3}, Versions: v2All})["code"] != "conflict" {
++		t.Fatal("split changed items should conflict")
++	}
++
++	// Ship parcel p1
++	r1 := s.Handle(Request{Op: "ship", ID: "o1", Key: "p1", Items: Units{"A": 2, "B": 1}})
++	if r1["code"] != "ok" {
++		t.Fatalf("ship p1: %v", r1)
++	}
++	ev1 := r1["event"].(Event)
++	if ev1.Key != "p1" || ev1.Kind != "ship" || !maps.Equal(ev1.Items, Units{"A": 2, "B": 1}) {
++		t.Fatalf("unexpected ev1: %+v", ev1)
++	}
++
++	// Ship parcel p2
++	r2 := s.Handle(Request{Op: "ship", ID: "o1", Key: "p2", Items: Units{"A": 1, "B": 2}})
++	if r2["code"] != "ok" {
++		t.Fatalf("ship p2: %v", r2)
++	}
++
++	// Retry split after partial shipping still succeeds
++	if s.Handle(Request{Op: "split", ID: "o1", Items: items, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split retry after ship should succeed")
++	}
++
++	// Over-ship B (remaining B is 0) -> conflict, no state mutation
++	if s.Handle(Request{Op: "ship", ID: "o1", Key: "p3", Items: Units{"A": 1, "B": 1}})["code"] != "conflict" {
++		t.Fatal("over-ship should conflict")
++	}
++
++	// Retry p1 returns exact original event; modified p1 conflicts
++	r1Retry := s.Handle(Request{Op: "ship", ID: "o1", Key: "p1", Items: Units{"A": 2, "B": 1}})
++	if r1Retry["code"] != "ok" || !maps.Equal(r1Retry["event"].(Event).Items, Units{"A": 2, "B": 1}) {
++		t.Fatalf("retry p1 failed: %v", r1Retry)
++	}
++	if s.Handle(Request{Op: "ship", ID: "o1", Key: "p1", Items: Units{"A": 1}})["code"] != "conflict" {
++		t.Fatal("modified key p1 should conflict")
++	}
++	if s.Handle(Request{Op: "stop", ID: "o1", Key: "p1"})["code"] != "conflict" {
++		t.Fatal("stop reusing ship key p1 should conflict")
++	}
++
++	// Stop cancels remaining {"A": 2}
++	rz := s.Handle(Request{Op: "stop", ID: "o1", Key: "z1"})
++	if rz["code"] != "ok" {
++		t.Fatalf("stop z1: %v", rz)
++	}
++	evz := rz["event"].(Event)
++	if evz.Key != "z1" || evz.Kind != "stop" || !maps.Equal(evz.Items, Units{"A": 2}) {
++		t.Fatalf("unexpected stop event: %+v", evz)
++	}
++
++	// Retry stop z1 succeeds even when held is now empty
++	rzRetry := s.Handle(Request{Op: "stop", ID: "o1", Key: "z1"})
++	if rzRetry["code"] != "ok" || !maps.Equal(rzRetry["event"].(Event).Items, Units{"A": 2}) {
++		t.Fatalf("retry stop z1 failed: %v", rzRetry)
++	}
++
++	// Subsequent new ship or stop fails because no remainder left
++	if s.Handle(Request{Op: "stop", ID: "o1", Key: "z2"})["code"] != "conflict" {
++		t.Fatal("second stop should conflict")
++	}
++	if s.Handle(Request{Op: "ship", ID: "o1", Key: "p4", Items: Units{"A": 1}})["code"] != "conflict" {
++		t.Fatal("ship after stop should conflict")
++	}
++
++	// Verify get view and parcels
++	view := s.Handle(Request{Op: "get", ID: "o1"})
++	if len(view["held"].(Units)) != 0 ||
++		!maps.Equal(view["shipped"].(Units), Units{"A": 3, "B": 3}) ||
++		!maps.Equal(view["released"].(Units), Units{"A": 2}) {
++		t.Fatalf("unexpected view: %v", view)
++	}
++	parcels := view["parcels"].(map[string]Units)
++	if len(parcels) != 2 ||
++		!maps.Equal(parcels["p1"], Units{"A": 2, "B": 1}) ||
++		!maps.Equal(parcels["p2"], Units{"A": 1, "B": 2}) {
++		t.Fatalf("unexpected parcels: %v", parcels)
++	}
++
++	// Pending & Ack per target independently
++	pOrders := s.Handle(Request{Op: "pending", ID: "o1", Target: "orders"})
++	if pOrders["code"] != "ok" || len(pOrders["events"].([]Event)) != 3 {
++		t.Fatalf("pending orders: %v", pOrders)
++	}
++	if s.Handle(Request{Op: "ack", ID: "o1", Target: "orders", Key: "p1"})["code"] != "ok" {
++		t.Fatal("ack orders p1")
++	}
++	// Retry ack is idempotent
++	if s.Handle(Request{Op: "ack", ID: "o1", Target: "orders", Key: "p1"})["code"] != "ok" {
++		t.Fatal("retry ack orders p1")
++	}
++	// Unknown event key returns missing
++	if s.Handle(Request{Op: "ack", ID: "o1", Target: "orders", Key: "unknown"})["code"] != "missing" {
++		t.Fatal("ack unknown key should be missing")
++	}
++
++	pOrdersAfter := s.Handle(Request{Op: "pending", ID: "o1", Target: "orders"})["events"].([]Event)
++	pStockAfter := s.Handle(Request{Op: "pending", ID: "o1", Target: "stock"})["events"].([]Event)
++	if len(pOrdersAfter) != 2 || len(pStockAfter) != 3 {
++		t.Fatalf("independent pending mismatch: orders=%d stock=%d", len(pOrdersAfter), len(pStockAfter))
++	}
++}
+--- /dev/null
++++ b/dispatch/main_test.go
+@@ -0,0 +1,120 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func execSession(t *testing.T, dataFile string, lines ...string) []map[string]any {
++	t.Helper()
++	oldIn, oldOut := os.Stdin, os.Stdout
++	inR, inW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stdin, os.Stdout = inR, outW
++	defer func() {
++		os.Stdin, os.Stdout = oldIn, oldOut
++	}()
++
++	go func() {
++		_, _ = inW.WriteString(strings.Join(lines, "\n") + "\n")
++		_ = inW.Close()
++	}()
++
++	runErr := run(dataFile)
++	_ = outW.Close()
++	if runErr != nil {
++		t.Fatalf("run failed: %v", runErr)
++	}
++
++	var buf bytes.Buffer
++	_, _ = buf.ReadFrom(outR)
++	_ = outR.Close()
++	_ = inR.Close()
++
++	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
++	var out []map[string]any
++	for _, l := range rawLines {
++		if l == "" {
++			continue
++		}
++		var m map[string]any
++		if err := json.Unmarshal([]byte(l), &m); err != nil {
++			t.Fatalf("unmarshal reply %q: %v", l, err)
++		}
++		out = append(out, m)
++	}
++	return out
++}
++
++func TestUpgradeFromV1DataAndPersistence(t *testing.T) {
++	dir := t.TempDir()
++	dataFile := filepath.Join(dir, "dispatch.json")
++
++	// Simulate v1 persisted data file with ready, done, closed tickets
++	v1JSON := `{"Tickets":{"old-ready":{"Lines":{"A":4},"Status":"ready"},"old-done":{"Lines":{"B":2},"Status":"done"},"old-void":{"Lines":{"C":3},"Status":"closed"}}}`
++	if err := os.WriteFile(dataFile, []byte(v1JSON), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	// Session 1 after upgrade: existing v1 orders work; new split order opens and ships parcel 1
++	res1 := execSession(t, dataFile,
++		`{"op":"caps"}`,
++		`{"op":"get","id":"old-done"}`,
++		`{"op":"finish","id":"old-ready"}`,
++		`{"op":"ship","id":"old-ready","key":"p1","items":{"A":1}}`,
++		`{"op":"split","id":"sp-1","items":{"A":3,"B":2},"versions":{"orders":2,"stock":2,"dispatch":2}}`,
++		`{"op":"ship","id":"sp-1","key":"pkg1","items":{"A":2}}`,
++	)
++	if res1[0]["version"] != float64(2) {
++		t.Fatalf("caps: %v", res1[0])
++	}
++	parcelsDone := res1[1]["parcels"].(map[string]any)
++	if parcelsDone["full"].(map[string]any)["B"] != float64(2) {
++		t.Fatalf("old-done parcels: %v", res1[1])
++	}
++	if res1[2]["code"] != "ok" {
++		t.Fatalf("finish old-ready: %v", res1[2])
++	}
++	if res1[3]["code"] != "conflict" {
++		t.Fatalf("ship on legacy order must conflict: %v", res1[3])
++	}
++	if res1[4]["code"] != "ok" || res1[5]["code"] != "ok" {
++		t.Fatalf("split/ship failed: %v / %v", res1[4], res1[5])
++	}
++
++	// Session 2 after restart: stop remainder, ack orders, check pending & get
++	res2 := execSession(t, dataFile,
++		`{"op":"stop","id":"sp-1","key":"cancel1"}`,
++		`{"op":"ack","id":"sp-1","target":"orders","key":"pkg1"}`,
++		`{"op":"pending","id":"sp-1","target":"orders"}`,
++		`{"op":"pending","id":"sp-1","target":"stock"}`,
++		`{"op":"get","id":"sp-1"}`,
++		`{"op":"get","id":"old-ready"}`,
++	)
++	if res2[0]["code"] != "ok" {
++		t.Fatalf("stop failed: %v", res2[0])
++	}
++	stopItems := res2[0]["event"].(map[string]any)["items"].(map[string]any)
++	if stopItems["A"] != float64(1) || stopItems["B"] != float64(2) {
++		t.Fatalf("unexpected stop items: %v", stopItems)
++	}
++	if len(res2[2]["events"].([]any)) != 1 || len(res2[3]["events"].([]any)) != 2 {
++		t.Fatalf("pending counts wrong: orders=%v stock=%v", res2[2], res2[3])
++	}
++	if len(res2[4]["held"].(map[string]any)) != 0 {
++		t.Fatalf("expected empty held: %v", res2[4])
++	}
++	if res2[5]["parcels"].(map[string]any)["full"].(map[string]any)["A"] != float64(4) {
++		t.Fatalf("old-ready after finish: %v", res2[5])
++	}
++}
+--- /dev/null
++++ b/orders/internal/service/split_test.go
+@@ -0,0 +1,118 @@
++package service
++
++import (
++	"maps"
++	"testing"
++)
++
++var v2All = map[string]int{"orders": 2, "stock": 2, "dispatch": 2}
++
++func TestCapsVersion2(t *testing.T) {
++	s := New()
++	got := s.Handle(Request{Op: "caps"})
++	if got["code"] != "ok" || got["version"] != 2 {
++		t.Fatalf("unexpected caps: %v", got)
++	}
++}
++
++func TestMixedVersionsAndModeIsolation(t *testing.T) {
++	s := New()
++	if s.Handle(Request{Op: "open", ID: "w1", Items: Units{"A": 3}})["code"] != "ok" {
++		t.Fatal("open w1")
++	}
++	if s.Handle(Request{Op: "split", ID: "new1", Items: Units{"A": 3}, Versions: map[string]int{"orders": 2, "stock": 1, "dispatch": 2}})["code"] != "unsupported" {
++		t.Fatal("mixed version should return unsupported")
++	}
++	if s.Handle(Request{Op: "get", ID: "new1"})["code"] != "missing" {
++		t.Fatal("mixed version must have no side effect")
++	}
++	if s.Handle(Request{Op: "split", ID: "w1", Items: Units{"A": 3}, Versions: map[string]int{"orders": 2, "stock": 1, "dispatch": 2}})["code"] != "unsupported" {
++		t.Fatal("mixed version on existing whole order should return unsupported")
++	}
++	if s.Handle(Request{Op: "split", ID: "w1", Items: Units{"A": 3}, Versions: v2All})["code"] != "conflict" {
++		t.Fatal("split on whole order should conflict")
++	}
++	if s.Handle(Request{Op: "apply", ID: "w1", Event: &Event{Key: "p1", Kind: "ship", Items: Units{"A": 1}}})["code"] != "conflict" {
++		t.Fatal("apply on whole order should conflict")
++	}
++
++	if s.Handle(Request{Op: "split", ID: "s1", Items: Units{"A": 3}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split s1")
++	}
++	for _, op := range []string{"open", "finish", "void"} {
++		if s.Handle(Request{Op: op, ID: "s1", Items: Units{"A": 3}})["code"] != "conflict" {
++			t.Fatalf("%s on split order should conflict", op)
++		}
++	}
++}
++
++func TestOutOfOrderApplyAndPhases(t *testing.T) {
++	s := New()
++	// Case 1: stop arrives BEFORE ship -> open -> partial -> mixed
++	if s.Handle(Request{Op: "split", ID: "o-mix", Items: Units{"A": 5, "B": 2}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split o-mix")
++	}
++	v0 := s.Handle(Request{Op: "get", ID: "o-mix"})
++	if v0["phase"] != "open" || !maps.Equal(v0["held"].(Units), Units{"A": 5, "B": 2}) {
++		t.Fatalf("initial view: %v", v0)
++	}
++
++	// Out-of-order: stop event (cancelling A:2, B:2) arrives before ship event (A:3)
++	stopEv := &Event{Key: "z1", Kind: "stop", Items: Units{"A": 2, "B": 2}}
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: stopEv})["code"] != "ok" {
++		t.Fatal("apply stopEv")
++	}
++	v1 := s.Handle(Request{Op: "get", ID: "o-mix"})
++	if v1["phase"] != "partial" ||
++		!maps.Equal(v1["held"].(Units), Units{"A": 3}) ||
++		len(v1["shipped"].(Units)) != 0 ||
++		!maps.Equal(v1["released"].(Units), Units{"A": 2, "B": 2}) {
++		t.Fatalf("after out-of-order stop view: %v", v1)
++	}
++
++	// Duplicate stopEv is idempotent; modified key or overflow conflicts
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: stopEv})["code"] != "ok" {
++		t.Fatal("duplicate apply stopEv should succeed")
++	}
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: &Event{Key: "z1", Kind: "ship", Items: Units{"A": 2, "B": 2}}})["code"] != "conflict" {
++		t.Fatal("same key different kind should conflict")
++	}
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: &Event{Key: "p-over", Kind: "ship", Items: Units{"A": 4}}})["code"] != "conflict" {
++		t.Fatal("overflow apply should conflict")
++	}
++
++	// Ship event arrives -> mixed
++	shipEv := &Event{Key: "p1", Kind: "ship", Items: Units{"A": 3}}
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: shipEv})["code"] != "ok" {
++		t.Fatal("apply shipEv")
++	}
++	v2 := s.Handle(Request{Op: "get", ID: "o-mix"})
++	if v2["phase"] != "mixed" ||
++		len(v2["held"].(Units)) != 0 ||
++		!maps.Equal(v2["shipped"].(Units), Units{"A": 3}) ||
++		!maps.Equal(v2["released"].(Units), Units{"A": 2, "B": 2}) {
++		t.Fatalf("final mixed view: %v", v2)
++	}
++	// Duplicate shipEv after completion still succeeds
++	if s.Handle(Request{Op: "apply", ID: "o-mix", Event: shipEv})["code"] != "ok" {
++		t.Fatal("duplicate shipEv after completion should succeed")
++	}
++
++	// Case 2: All shipped in multiple parcels -> open -> partial -> done
++	s.Handle(Request{Op: "split", ID: "o-done", Items: Units{"A": 3}, Versions: v2All})
++	s.Handle(Request{Op: "apply", ID: "o-done", Event: &Event{Key: "p1", Kind: "ship", Items: Units{"A": 1}}})
++	if s.Handle(Request{Op: "get", ID: "o-done"})["phase"] != "partial" {
++		t.Fatal("expected partial")
++	}
++	s.Handle(Request{Op: "apply", ID: "o-done", Event: &Event{Key: "p2", Kind: "ship", Items: Units{"A": 2}}})
++	if s.Handle(Request{Op: "get", ID: "o-done"})["phase"] != "done" {
++		t.Fatal("expected done")
++	}
++
++	// Case 3: Cancelled before any shipment -> void
++	s.Handle(Request{Op: "split", ID: "o-void", Items: Units{"A": 3}, Versions: v2All})
++	s.Handle(Request{Op: "apply", ID: "o-void", Event: &Event{Key: "z1", Kind: "stop", Items: Units{"A": 3}}})
++	if s.Handle(Request{Op: "get", ID: "o-void"})["phase"] != "void" {
++		t.Fatal("expected void")
++	}
++}
+--- /dev/null
++++ b/orders/main_test.go
+@@ -0,0 +1,99 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func execSession(t *testing.T, dataFile string, lines ...string) []map[string]any {
++	t.Helper()
++	oldIn, oldOut := os.Stdin, os.Stdout
++	inR, inW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stdin, os.Stdout = inR, outW
++	defer func() {
++		os.Stdin, os.Stdout = oldIn, oldOut
++	}()
++
++	go func() {
++		_, _ = inW.WriteString(strings.Join(lines, "\n") + "\n")
++		_ = inW.Close()
++	}()
++
++	runErr := run(dataFile)
++	_ = outW.Close()
++	if runErr != nil {
++		t.Fatalf("run failed: %v", runErr)
++	}
++
++	var buf bytes.Buffer
++	_, _ = buf.ReadFrom(outR)
++	_ = outR.Close()
++	_ = inR.Close()
++
++	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
++	var out []map[string]any
++	for _, l := range rawLines {
++		if l == "" {
++			continue
++		}
++		var m map[string]any
++		if err := json.Unmarshal([]byte(l), &m); err != nil {
++			t.Fatalf("unmarshal reply %q: %v", l, err)
++		}
++		out = append(out, m)
++	}
++	return out
++}
++
++func TestUpgradeFromV1DataAndPersistence(t *testing.T) {
++	dir := t.TempDir()
++	dataFile := filepath.Join(dir, "orders.json")
++
++	v1JSON := `{"Orders":{"old-ready":{"Lines":{"A":4},"Status":"ready"},"old-done":{"Lines":{"B":2},"Status":"done"},"old-void":{"Lines":{"C":3},"Status":"closed"}}}`
++	if err := os.WriteFile(dataFile, []byte(v1JSON), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	res1 := execSession(t, dataFile,
++		`{"op":"caps"}`,
++		`{"op":"get","id":"old-ready"}`,
++		`{"op":"void","id":"old-ready"}`,
++		`{"op":"apply","id":"old-done","event":{"key":"p","kind":"ship","items":{"B":1}}}`,
++		`{"op":"split","id":"sp-1","items":{"A":3,"B":1},"versions":{"orders":2,"stock":2,"dispatch":2}}`,
++		`{"op":"apply","id":"sp-1","event":{"key":"z1","kind":"stop","items":{"A":1,"B":1}}}`,
++	)
++	if res1[0]["version"] != float64(2) || res1[1]["phase"] != "open" || res1[2]["code"] != "ok" || res1[3]["code"] != "conflict" {
++		t.Fatalf("unexpected legacy handling: %v", res1[:4])
++	}
++	if res1[4]["code"] != "ok" || res1[5]["code"] != "ok" {
++		t.Fatalf("split/apply failed: %v", res1[4:])
++	}
++
++	// Restart and apply earlier parcel out-of-order
++	res2 := execSession(t, dataFile,
++		`{"op":"get","id":"old-ready"}`,
++		`{"op":"get","id":"sp-1"}`,
++		`{"op":"apply","id":"sp-1","event":{"key":"p1","kind":"ship","items":{"A":2}}}`,
++		`{"op":"get","id":"sp-1"}`,
++	)
++	if res2[0]["phase"] != "void" {
++		t.Fatalf("old-ready expected void: %v", res2[0])
++	}
++	if res2[1]["phase"] != "partial" {
++		t.Fatalf("sp-1 expected partial: %v", res2[1])
++	}
++	if res2[2]["code"] != "ok" || res2[3]["phase"] != "mixed" {
++		t.Fatalf("sp-1 expected mixed: %v / %v", res2[2], res2[3])
++	}
++}
+--- /dev/null
++++ b/stock/internal/service/split_test.go
+@@ -0,0 +1,100 @@
++package service
++
++import (
++	"maps"
++	"testing"
++)
++
++var v2All = map[string]int{"orders": 2, "stock": 2, "dispatch": 2}
++
++func TestCapsVersion2(t *testing.T) {
++	s := New()
++	got := s.Handle(Request{Op: "caps"})
++	if got["code"] != "ok" || got["version"] != 2 {
++		t.Fatalf("unexpected caps: %v", got)
++	}
++}
++
++func TestSplitReserveReleaseAndMixedVersions(t *testing.T) {
++	s := New()
++	if s.Handle(Request{Op: "restock", Items: Units{"A": 10, "B": 4}})["code"] != "ok" {
++		t.Fatal("restock")
++	}
++
++	// Mixed version split has no side effects on balance
++	if s.Handle(Request{Op: "split", ID: "m1", Items: Units{"A": 5}, Versions: map[string]int{"orders": 2, "stock": 2, "dispatch": 1}})["code"] != "unsupported" {
++		t.Fatal("expected unsupported")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 10, "B": 4}) {
++		t.Fatal("balance changed after unsupported split")
++	}
++
++	// Insufficient stock fails atomically
++	if s.Handle(Request{Op: "split", ID: "too-big", Items: Units{"A": 5, "B": 5}, Versions: v2All})["code"] != "conflict" {
++		t.Fatal("expected conflict on insufficient stock")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 10, "B": 4}) {
++		t.Fatal("balance changed after failed split")
++	}
++
++	// Open split order consuming all B and 6 of A
++	if s.Handle(Request{Op: "split", ID: "s1", Items: Units{"A": 6, "B": 4}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split s1")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 4}) {
++		t.Fatalf("balance after split: %v", s.Handle(Request{Op: "balance"}))
++	}
++	// Retry split does not reserve again
++	if s.Handle(Request{Op: "split", ID: "s1", Items: Units{"A": 6, "B": 4}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("split retry should succeed")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 4}) {
++		t.Fatal("balance changed on split retry")
++	}
++
++	// Cannot mix whole-order ops on split order
++	for _, op := range []string{"open", "finish", "void"} {
++		if s.Handle(Request{Op: op, ID: "s1", Items: Units{"A": 6, "B": 4}})["code"] != "conflict" {
++			t.Fatalf("%s on split order should conflict", op)
++		}
++	}
++
++	// Out-of-order: stop event arrives first -> returns unshipped items to available balance immediately
++	stopEv := &Event{Key: "z1", Kind: "stop", Items: Units{"A": 2, "B": 3}}
++	if s.Handle(Request{Op: "apply", ID: "s1", Event: stopEv})["code"] != "ok" {
++		t.Fatal("apply stop")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 6, "B": 3}) {
++		t.Fatalf("balance after stop: %v", s.Handle(Request{Op: "balance"}))
++	}
++	// Duplicate stop does not double-credit
++	if s.Handle(Request{Op: "apply", ID: "s1", Event: stopEv})["code"] != "ok" {
++		t.Fatal("duplicate apply stop")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 6, "B": 3}) {
++		t.Fatal("duplicate stop double-credited stock")
++	}
++
++	// Shipped items do NOT return to stock
++	shipEv := &Event{Key: "p1", Kind: "ship", Items: Units{"A": 4, "B": 1}}
++	if s.Handle(Request{Op: "apply", ID: "s1", Event: shipEv})["code"] != "ok" {
++		t.Fatal("apply ship")
++	}
++	if !maps.Equal(s.Handle(Request{Op: "balance"})["items"].(Units), Units{"A": 6, "B": 3}) {
++		t.Fatal("shipped items should not return to stock")
++	}
++	got := s.Handle(Request{Op: "get", ID: "s1"})
++	if len(got["held"].(Units)) != 0 ||
++		!maps.Equal(got["shipped"].(Units), Units{"A": 4, "B": 1}) ||
++		!maps.Equal(got["released"].(Units), Units{"A": 2, "B": 3}) {
++		t.Fatalf("unexpected get s1: %v", got)
++	}
++
++	// Another order can now reserve the returned B:3
++	if s.Handle(Request{Op: "split", ID: "s2", Items: Units{"A": 6, "B": 3}, Versions: v2All})["code"] != "ok" {
++		t.Fatal("s2 should succeed using released stock")
++	}
++	if len(s.Handle(Request{Op: "balance"})["items"].(Units)) != 0 {
++		t.Fatal("expected zero available stock")
++	}
++}
+--- /dev/null
++++ b/stock/main_test.go
+@@ -0,0 +1,102 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func execSession(t *testing.T, dataFile string, lines ...string) []map[string]any {
++	t.Helper()
++	oldIn, oldOut := os.Stdin, os.Stdout
++	inR, inW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stdin, os.Stdout = inR, outW
++	defer func() {
++		os.Stdin, os.Stdout = oldIn, oldOut
++	}()
++
++	go func() {
++		_, _ = inW.WriteString(strings.Join(lines, "\n") + "\n")
++		_ = inW.Close()
++	}()
++
++	runErr := run(dataFile)
++	_ = outW.Close()
++	if runErr != nil {
++		t.Fatalf("run failed: %v", runErr)
++	}
++
++	var buf bytes.Buffer
++	_, _ = buf.ReadFrom(outR)
++	_ = outR.Close()
++	_ = inR.Close()
++
++	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
++	var out []map[string]any
++	for _, l := range rawLines {
++		if l == "" {
++			continue
++		}
++		var m map[string]any
++		if err := json.Unmarshal([]byte(l), &m); err != nil {
++			t.Fatalf("unmarshal reply %q: %v", l, err)
++		}
++		out = append(out, m)
++	}
++	return out
++}
++
++func TestUpgradeFromV1DataAndPersistence(t *testing.T) {
++	dir := t.TempDir()
++	dataFile := filepath.Join(dir, "stock.json")
++
++	v1JSON := `{"Available":{"A":2},"Holds":{"old-ready":{"Lines":{"A":3},"Status":"ready"},"old-done":{"Lines":{"A":4},"Status":"done"}}}`
++	if err := os.WriteFile(dataFile, []byte(v1JSON), 0600); err != nil {
++		t.Fatal(err)
++	}
++
++	// Session 1: void legacy ready order (A becomes 5), open split order for A:5 (A becomes 0)
++	res1 := execSession(t, dataFile,
++		`{"op":"caps"}`,
++		`{"op":"void","id":"old-ready"}`,
++		`{"op":"balance"}`,
++		`{"op":"split","id":"sp-1","items":{"A":5},"versions":{"orders":2,"stock":2,"dispatch":2}}`,
++		`{"op":"balance"}`,
++	)
++	if res1[0]["version"] != float64(2) || res1[1]["code"] != "ok" {
++		t.Fatalf("legacy void failed: %v", res1[:2])
++	}
++	if res1[2]["items"].(map[string]any)["A"] != float64(5) {
++		t.Fatalf("expected A:5 after legacy void: %v", res1[2])
++	}
++	if res1[3]["code"] != "ok" || len(res1[4]["items"].(map[string]any)) != 0 {
++		t.Fatalf("expected empty balance after split: %v / %v", res1[3], res1[4])
++	}
++
++	// Session 2: ship A:2, stop A:3 -> A:3 returned to balance
++	res2 := execSession(t, dataFile,
++		`{"op":"apply","id":"sp-1","event":{"key":"p1","kind":"ship","items":{"A":2}}}`,
++		`{"op":"apply","id":"sp-1","event":{"key":"z1","kind":"stop","items":{"A":3}}}`,
++		`{"op":"balance"}`,
++		`{"op":"get","id":"sp-1"}`,
++	)
++	if res2[0]["code"] != "ok" || res2[1]["code"] != "ok" {
++		t.Fatalf("apply failed: %v", res2[:2])
++	}
++	if res2[2]["items"].(map[string]any)["A"] != float64(3) {
++		t.Fatalf("expected A:3 returned to balance: %v", res2[2])
++	}
++	if res2[3]["shipped"].(map[string]any)["A"] != float64(2) || res2[3]["released"].(map[string]any)["A"] != float64(3) {
++		t.Fatalf("unexpected sp-1 state: %v", res2[3])
++	}
++}
+--- /dev/null
++++ b/验收说明.md
+@@ -0,0 +1,28 @@
++# 验收说明
++
++## 变更概述
++按 `docs/协议.md` 将 `orders`、`stock`、`dispatch` 三个独立服务升级至协议版本 `2`，在保留整单能力与旧版数据文件兼容性的前提下，支持一笔订单分批发货与中途取消余量退库：
++
++1. **平滑升级与混部保护**
++   - 三方 `caps` 返回 `{"code":"ok","version":2}`。
++   - `split(items, versions)` 仅在 `{"orders":2,"stock":2,"dispatch":2}` 时开通；混部或版本不匹配时返回 `unsupported` 且无任何状态或库存副作用。
++   - 兼容读取 v1 持久化数据文件中的既有整单（`ready` / `done` / `closed`），升级期间及升级后原有整单查询、`finish`、`void` 及重试均不受影响；整单与拆单操作严格隔离，混用返回 `conflict`。
++
++2. **分批发货与中途取消（`dispatch`）**
++   - `ship(key, items)` 校验有效余量并扣减 `held`、累加 `shipped`、记录包裹 `parcels[key]`，生成 `ship` 事件。
++   - `stop(key)` 将当前全部剩余 `held` 转为 `released`，生成 `stop` 事件；无余量或超额发货返回 `conflict`，同 `key` 同内容重试幂等返回原事件，改内容返回 `conflict`。
++   - `pending(target)` 与 `ack(target, key)` 按 `orders` / `stock` 独立追踪和确认待投递事件。
++
++3. **乱序幂等核销与余量退库（`orders` / `stock`）**
++   - `orders` 与 `stock` 通过 `apply(event)` 按事件内确切数量扣减 `held`，分别计入 `shipped` 或 `released`，支持乱序到达与重复投递幂等；同 `key` 改内容或数量超限返回 `conflict`。
++   - `orders` 的 `get` 根据本端已收到的事实计算 `phase`（`open` / `partial` / `done` / `void` / `mixed`）。
++   - `stock` 在 `split` 开单时立即占用可售库存；收到 `ship` 事件核销不回库，收到 `stop` 事件将未发取消数量退回 `Available` 可售库存供后续订单使用。
++
++## 验证方式
++分别进入三个独立模块目录执行测试与编译：
++
++```sh
++cd dispatch && go test ./... && go build -o service .
++cd ../orders && go test ./... && go build -o service .
++cd ../stock && go test ./... && go build -o service .
++```

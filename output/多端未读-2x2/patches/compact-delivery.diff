@@ -1,0 +1,135 @@
+--- a/internal/conversation_msg/read_drawing.go
++++ b/internal/conversation_msg/read_drawing.go
+@@ -32,26 +32,27 @@
+ 
+ func (c *Conversation) doUnreadCount(ctx context.Context, conversation *model_struct.LocalConversation, hasReadSeq int64, seqs []int64) error {
+ 	if conversation.ConversationType == constant.SingleChatType {
+-		if len(seqs) != 0 {
+-			_, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, conversation.ConversationID, seqs)
+-			if err != nil {
+-				log.ZWarn(ctx, "MarkConversationMessageAsReadBySeqs err", err, "conversationID", conversation.ConversationID, "seqs", seqs)
+-				return err
+-			}
+-		} else {
+-			log.ZWarn(ctx, "seqs is empty", nil, "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq)
+-			return errs.New("seqs is empty", "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq).Wrap()
++		id := conversation.ConversationID
++		if len(seqs) == 0 {
++			return errs.New("empty receipt").Wrap()
+ 		}
+-		if hasReadSeq > conversation.HasReadSeq {
+-			decrUnreadCount := hasReadSeq - conversation.HasReadSeq
+-			if err := c.db.DecrConversationUnreadCount(ctx, conversation.ConversationID, decrUnreadCount); err != nil {
+-				log.ZError(ctx, "DecrConversationUnreadCount err", err, "conversationID", conversation.ConversationID, "decrUnreadCount", decrUnreadCount)
+-				return err
+-			}
+-			if err := c.db.UpdateColumnsConversation(ctx, conversation.ConversationID, map[string]interface{}{"has_read_seq": hasReadSeq}); err != nil {
+-				log.ZError(ctx, "UpdateColumnsConversation err", err, "conversationID", conversation.ConversationID)
+-				return err
+-			}
++		target, err := c.db.GetMessageBySeq(ctx, id, hasReadSeq)
++		if err != nil {
++			return err
++		}
++		if target.IsRead {
++			return nil
++		}
++		high := c.maxSeqRecorder.Get(id)
++		if high == 0 {
++			return errs.New("no confirmed message position").Wrap()
++		}
++		if _, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, id, seqs); err != nil {
++			return err
++		}
++		left := max(int64(0), high-hasReadSeq)
++		if err := c.db.UpdateColumnsConversation(ctx, id, map[string]interface{}{"unread_count": left}); err != nil {
++			return err
+ 		}
+ 		latestMsg := &sdk_struct.MsgStruct{}
+ 		if err := json.Unmarshal([]byte(conversation.LatestMsg), latestMsg); err != nil {
+@@ -130,7 +131,7 @@
+ 			c.msgListener().OnRecvC2CReadReceipt(utils.StructToJsonString(messageReceiptResp))
+ 		}
+ 	} else {
+-		c.doUnreadCount(ctx, conversation, tips.HasReadSeq, tips.Seqs)
++		return c.doUnreadCount(ctx, conversation, tips.HasReadSeq, tips.Seqs)
+ 	}
+ 	return nil
+ }
+--- /dev/null
++++ b/internal/conversation_msg/desktop_badge_test.go
+@@ -0,0 +1,74 @@
++package conversation_msg
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"testing"
++
++	cb "github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/db"
++	m "github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
++	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
++	"github.com/openimsdk/protocol/sdkws"
++)
++
++type badgeRecorder struct {
++	cb.OnConversationListener
++	counts []int32
++}
++
++func (s *badgeRecorder) OnConversationChanged(string)             {}
++func (s *badgeRecorder) OnTotalUnreadMessageCountChanged(n int32) { s.counts = append(s.counts, n) }
++
++func TestDesktopBadgeAfterMobileRead(t *testing.T) {
++	ctx := context.Background()
++	d, err := db.NewDataBase(ctx, "demo", t.TempDir(), 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer d.Close(ctx)
++	l := new(badgeRecorder)
++	c := &Conversation{loginUserID: "demo", db: d, maxSeqRecorder: NewMaxSeqRecorder(), recvCH: make(chan common.Cmd2Value, 8),
++		ConversationListener: func() cb.OnConversationListener { return l }}
++	for id, count := range map[string]int32{"si_a": 9, "si_b": 2} {
++		row := m.LocalConversation{ConversationID: id, ConversationType: constant.SingleChatType, UnreadCount: count,
++			LatestMsg: `{"seq":85,"isRead":false,"sendTime":200}`, LatestMsgSendTime: 200}
++		if err = d.InsertConversation(ctx, &row); err != nil {
++			t.Fatal(err)
++		}
++		c.maxSeqRecorder.Set(id, 85)
++	}
++	var rows []*m.LocalChatLog
++	for i := int64(80); i <= 85; i++ {
++		rows = append(rows, &m.LocalChatLog{ClientMsgID: fmt.Sprint(i), Seq: i, SendID: "contact", RecvID: "demo"})
++	}
++	if err = d.BatchInsertMessageList(ctx, "si_a", rows); err != nil {
++		t.Fatal(err)
++	}
++	body, _ := json.Marshal(sdkws.MarkAsReadTips{ConversationID: "si_a", MarkAsReadUserID: "demo", HasReadSeq: 82, Seqs: []int64{80, 81, 82}})
++	raw, _ := json.Marshal(sdk_struct.NotificationElem{Detail: string(body)})
++	evt := &sdkws.MsgData{ContentType: constant.HasReadReceipt, Content: raw}
++	if err = c.doNotification(ctx, evt); err != nil {
++		t.Fatal(err)
++	}
++	a, err := d.GetConversation(ctx, "si_a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	total, err := c.GetTotalUnreadMsgCount(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Logf("A=%d total=%d callbacks=%v", a.UnreadCount, total, l.counts)
++	if a.UnreadCount != 3 || total != 5 {
++		t.Errorf("want A=3, total=5")
++	}
++	n := len(l.counts)
++	_ = c.doNotification(ctx, evt)
++	if n == 0 || len(l.counts) != n {
++		t.Error("receipt published incorrectly")
++	}
++}

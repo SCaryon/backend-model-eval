@@ -1,0 +1,1 @@
+if(document.documentElement.dataset.paused!=="yes"){location.reload()}

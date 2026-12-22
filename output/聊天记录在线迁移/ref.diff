@@ -1,0 +1,343 @@
+--- a/chat/internal/moderation/recall.go
++++ b/chat/internal/moderation/recall.go
+@@ -7,6 +7,26 @@
+ )
+ 
+ func Recall(s route.Session, q cli.Request) (cli.Reply, error) {
++	if s.Zone == "west" {
++		var found bool
++		e := s.QueryRow("SELECT EXISTS(SELECT 1 FROM archive WHERE owner=? AND thread=? AND position=?)", q.Team, q.Room, q.Seq).Scan(&found)
++		if e != nil {
++			return nil, e
++		}
++		if !found {
++			return nil, cli.Missing
++		}
++		res, e := s.Exec("INSERT OR IGNORE INTO retractions VALUES(?,?,?)", q.Team, q.Room, q.Seq)
++		if e != nil {
++			return nil, e
++		}
++		n, e := res.RowsAffected()
++		if e != nil || n == 0 {
++			return nil, e
++		}
++		_, e = s.Exec("UPDATE archive SET change_no=(SELECT max(change_no)+1 FROM archive WHERE owner=?) WHERE owner=? AND thread=? AND position=?", q.Team, q.Team, q.Room, q.Seq)
++		return nil, e
++	}
+ 
+ 	var hidden bool
+ 	e := s.QueryRow("SELECT recalled FROM messages WHERE team=? AND room=? AND seq=?", q.Team, q.Room, q.Seq).Scan(&hidden)
+--- a/chat/internal/publish/append.go
++++ b/chat/internal/publish/append.go
+@@ -12,6 +12,12 @@
+ 	position := "SELECT coalesce(max(seq),0)+1 FROM messages WHERE team=? AND room=?"
+ 	rev := "SELECT coalesce(max(revision),0)+1 FROM messages WHERE team=?"
+ 	add := "INSERT INTO messages(team,room,seq,request,body,revision) VALUES(?,?,?,?,?,?)"
++	if s.Zone == "west" {
++		find = "SELECT position,payload FROM archive WHERE owner=? AND thread=? AND client_ref=?"
++		position = "SELECT coalesce(max(position),0)+1 FROM archive WHERE owner=? AND thread=?"
++		rev = "SELECT coalesce(max(change_no),0)+1 FROM archive WHERE owner=?"
++		add = "INSERT INTO archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)"
++	}
+ 
+ 	var old string
+ 	var seq, version int64
+--- a/chat/internal/route/route.go
++++ b/chat/internal/route/route.go
+@@ -10,8 +10,9 @@
+ 	Zone string
+ }
+ 
++// Hold the routing decision through the commit. Promotion uses the same catalog.
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
++	db, e := cli.Open(dir, "catalog")
+ 	if e != nil {
+ 		return nil, e
+ 	}
+@@ -21,7 +22,14 @@
+ 		return nil, e
+ 	}
+ 	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
++	var zone string
++	if e := tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone); e != nil {
++		return nil, cli.Missing
++	}
++	if e := cli.Attach(tx, dir, zone); e != nil {
++		return nil, e
++	}
++	result, e := fn(Session{tx, zone})
+ 	if e != nil {
+ 		return nil, e
+ 	}
+--- a/ops/internal/admin/commands.go
++++ b/ops/internal/admin/commands.go
+@@ -29,7 +29,10 @@
+ 	switch q.Op {
+ 	case "status":
+ 		result = cli.Reply{"zone": zone, "epoch": epoch}
+-
++	case "move":
++		e = schedule(tx, dir, q, zone)
++	case "tick":
++		e = advance(tx, dir, q, zone)
+ 	default:
+ 		return nil, cli.Unsupported
+ 	}
+--- /dev/null
++++ b/ops/internal/admin/job.go
+@@ -0,0 +1,90 @@
++package admin
++
++import (
++	"database/sql"
++	"office.test/ops/internal/cli"
++	"office.test/ops/internal/conversion"
++)
++
++const schema = `CREATE TABLE IF NOT EXISTS relocations(
++ team TEXT, job TEXT, destination TEXT, done INTEGER DEFAULT 0,
++ seen INTEGER DEFAULT 0, phase TEXT DEFAULT 'tail',
++ border TEXT DEFAULT '', position INTEGER DEFAULT 0,
++ PRIMARY KEY(team,job));`
++
++func schedule(tx *sql.Tx, dir string, q cli.Request, zone string) error {
++	if _, e := tx.Exec(schema); e != nil {
++		return e
++	}
++	if q.To != "west" && q.To != "east" {
++		return cli.Conflict
++	}
++	var dest string
++	e := tx.QueryRow("SELECT destination FROM relocations WHERE team=? AND job=?", q.Team, q.Job).Scan(&dest)
++	if e == nil {
++		if dest == q.To {
++			return nil
++		}
++		return cli.Conflict
++	}
++	if e != sql.ErrNoRows {
++		return e
++	}
++	var pending int
++	if e := tx.QueryRow("SELECT count(*) FROM relocations WHERE team=? AND done=0", q.Team).Scan(&pending); e != nil {
++		return e
++	}
++	if pending != 0 || q.To == zone {
++		return cli.Conflict
++	}
++	cursor, phase := int64(0), "tail"
++
++	_, e = tx.Exec("INSERT INTO relocations(team,job,destination,seen,phase) VALUES(?,?,?,?,?)", q.Team, q.Job, q.To, cursor, phase)
++	return e
++}
++func advance(tx *sql.Tx, dir string, q cli.Request, zone string) error {
++	if _, e := tx.Exec(schema); e != nil {
++		return e
++	}
++	var dest, id, phase, room string
++	var seen, seq int64
++	e := tx.QueryRow("SELECT destination,job,seen,phase,border,position FROM relocations WHERE team=? AND done=0", q.Team).Scan(&dest, &id, &seen, &phase, &room, &seq)
++	if e == sql.ErrNoRows {
++		return nil
++	}
++	if e != nil {
++		return e
++	}
++	if e = cli.Attach(tx, dir, zone); e != nil {
++		return e
++	}
++	if e = cli.Attach(tx, dir, dest); e != nil {
++		return e
++	}
++	batch, e := conversion.Read(tx, q.Team, zone, phase, seen, room, seq)
++	if e != nil {
++		return e
++	}
++	for _, row := range batch {
++		if e = conversion.Put(tx, q.Team, dest, row); e != nil {
++			return e
++		}
++		if phase == "base" {
++			room, seq = row.Room, row.Seq
++		} else {
++			seen = row.Rev
++		}
++	}
++	if len(batch) < 64 && phase == "tail" {
++		if _, e = tx.Exec("UPDATE tenants SET zone=?,epoch=epoch+1 WHERE team=?", dest, q.Team); e != nil {
++			return e
++		}
++		_, e = tx.Exec("UPDATE relocations SET done=1 WHERE team=? AND job=?", q.Team, id)
++		return e
++	}
++	if phase == "base" && len(batch) < 64 {
++		phase = "tail"
++	}
++	_, e = tx.Exec("UPDATE relocations SET seen=?,phase=?,border=?,position=? WHERE team=? AND job=?", seen, phase, room, seq, q.Team, id)
++	return e
++}
+--- /dev/null
++++ b/ops/internal/conversion/convert.go
+@@ -0,0 +1,57 @@
++package conversion
++
++import "database/sql"
++
++type Message struct {
++	Room, Key, Body string
++	Seq, Rev        int64
++	Recalled        bool
++}
++
++func Read(tx *sql.Tx, team, from, phase string, seen int64, room string, seq int64) ([]Message, error) {
++	base := "SELECT room,seq,request,body,recalled,revision FROM messages WHERE team=?"
++	if from == "west" {
++		base = `SELECT thread AS room,position AS seq,client_ref,payload,
++  d.position IS NOT NULL,change_no AS revision
++  FROM archive a LEFT JOIN retractions d USING(owner,thread,position)
++  WHERE a.owner=?`
++	}
++	text := "SELECT * FROM (" + base + ") WHERE revision>? ORDER BY revision LIMIT 64"
++	args := []any{team, seen}
++	if phase == "base" {
++		text = "SELECT * FROM (" + base + ") WHERE (room,seq)>(?,?) ORDER BY room,seq LIMIT 64"
++		args = []any{team, room, seq}
++	}
++	rows, e := tx.Query(text, args...)
++	if e != nil {
++		return nil, e
++	}
++	defer rows.Close()
++	var batch []Message
++	for rows.Next() {
++		var m Message
++		if e := rows.Scan(&m.Room, &m.Seq, &m.Key, &m.Body, &m.Recalled, &m.Rev); e != nil {
++			return nil, e
++		}
++		batch = append(batch, m)
++	}
++	return batch, rows.Err()
++}
++func Put(tx *sql.Tx, team, to string, m Message) error {
++	if to == "east" {
++		_, e := tx.Exec(`INSERT INTO messages(team,room,seq,request,body,recalled,revision)
++     VALUES(?,?,?,?,?,?,?) ON CONFLICT(team,room,seq) DO UPDATE SET
++     request=excluded.request,body=excluded.body,recalled=excluded.recalled,revision=excluded.revision`, team, m.Room, m.Seq, m.Key, m.Body, m.Recalled, m.Rev)
++		return e
++	}
++	_, e := tx.Exec(`INSERT INTO archive(owner,thread,position,client_ref,payload,change_no)
++     VALUES(?,?,?,?,?,?) ON CONFLICT(owner,thread,position) DO UPDATE SET
++     client_ref=excluded.client_ref,payload=excluded.payload,change_no=excluded.change_no`, team, m.Room, m.Seq, m.Key, m.Body, m.Rev)
++	if e != nil {
++		return e
++	}
++	if m.Recalled {
++		_, e = tx.Exec("INSERT OR IGNORE INTO retractions VALUES(?,?,?)", team, m.Room, m.Seq)
++	}
++	return e
++}
+--- a/relay/internal/publish/append.go
++++ b/relay/internal/publish/append.go
+@@ -12,6 +12,12 @@
+ 	position := "SELECT coalesce(max(seq),0)+1 FROM messages WHERE team=? AND room=?"
+ 	rev := "SELECT coalesce(max(revision),0)+1 FROM messages WHERE team=?"
+ 	add := "INSERT INTO messages(team,room,seq,request,body,revision) VALUES(?,?,?,?,?,?)"
++	if s.Zone == "west" {
++		find = "SELECT position,payload FROM archive WHERE owner=? AND thread=? AND client_ref=?"
++		position = "SELECT coalesce(max(position),0)+1 FROM archive WHERE owner=? AND thread=?"
++		rev = "SELECT coalesce(max(change_no),0)+1 FROM archive WHERE owner=?"
++		add = "INSERT INTO archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)"
++	}
+ 
+ 	var old string
+ 	var seq, version int64
+--- a/relay/internal/route/route.go
++++ b/relay/internal/route/route.go
+@@ -10,8 +10,9 @@
+ 	Zone string
+ }
+ 
++// Hold the routing decision through the commit. Promotion uses the same catalog.
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
++	db, e := cli.Open(dir, "catalog")
+ 	if e != nil {
+ 		return nil, e
+ 	}
+@@ -21,7 +22,14 @@
+ 		return nil, e
+ 	}
+ 	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
++	var zone string
++	if e := tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone); e != nil {
++		return nil, cli.Missing
++	}
++	if e := cli.Attach(tx, dir, zone); e != nil {
++		return nil, e
++	}
++	result, e := fn(Session{tx, zone})
+ 	if e != nil {
+ 		return nil, e
+ 	}
+--- a/views/internal/digest/digest.go
++++ b/views/internal/digest/digest.go
+@@ -7,6 +7,12 @@
+ 
+ func Rooms(s route.Session, q cli.Request) (cli.Reply, error) {
+ 	base := "SELECT room,seq,body,recalled FROM messages WHERE team=?"
++	if s.Zone == "west" {
++		base = `SELECT m.thread AS room,m.position AS seq,m.payload AS body,
++ d.position IS NOT NULL AS recalled
++ FROM archive m LEFT JOIN retractions d USING(owner,thread,position)
++ WHERE m.owner=?`
++	}
+ 
+ 	rows, e := s.Query("WITH mine AS ("+base+`), totals AS (
+  SELECT room, max(seq) AS newest, sum(1-recalled) AS visible FROM mine GROUP BY room
+--- a/views/internal/route/route.go
++++ b/views/internal/route/route.go
+@@ -10,8 +10,9 @@
+ 	Zone string
+ }
+ 
++// Hold the routing decision through the commit. Promotion uses the same catalog.
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
++	db, e := cli.Open(dir, "catalog")
+ 	if e != nil {
+ 		return nil, e
+ 	}
+@@ -21,7 +22,14 @@
+ 		return nil, e
+ 	}
+ 	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
++	var zone string
++	if e := tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone); e != nil {
++		return nil, cli.Missing
++	}
++	if e := cli.Attach(tx, dir, zone); e != nil {
++		return nil, e
++	}
++	result, e := fn(Session{tx, zone})
+ 	if e != nil {
+ 		return nil, e
+ 	}
+--- a/views/internal/timeline/page.go
++++ b/views/internal/timeline/page.go
+@@ -7,6 +7,12 @@
+ 
+ func Page(s route.Session, q cli.Request) (cli.Reply, error) {
+ 	sql := "SELECT seq,body,recalled FROM messages WHERE team=? AND room=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?"
++	if s.Zone == "west" {
++		sql = `SELECT m.position,m.payload,d.position IS NOT NULL
++  FROM archive m LEFT JOIN retractions d USING(owner,thread,position)
++  WHERE m.owner=? AND m.thread=? AND (?=0 OR m.position<?)
++  ORDER BY m.position DESC LIMIT ?`
++	}
+ 
+ 	if q.Limit < 1 || q.Limit > 100 {
+ 		return nil, cli.Conflict

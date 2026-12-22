@@ -1,0 +1,477 @@
+--- a/dispatch/internal/service/dispatch.go
++++ b/dispatch/internal/service/dispatch.go
+@@ -5,12 +5,16 @@
+ type Units map[string]int
+ type Response = map[string]any
+ type Request struct {
+-	Op, ID string
+-	Items  Units
++	Op, ID      string
++	Versions    map[string]int
++	Key, Target string
++	Items       Units
+ }
+ type Record struct {
+-	Lines  Units
+-	Status string
++	Lines     Units
++	Status    string
++	Log       map[string]Event
++	Delivered map[string]map[string]bool
+ }
+ type State struct {
+ 	Tickets map[string]*Record
+@@ -40,8 +44,13 @@
+ 	r := s.Tickets[q.ID]
+ 	switch q.Op {
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
++	case "split":
++		return s.start(q, r)
+ 	case "open":
++		if r != nil && r.Status == "parts" {
++			return fail("conflict")
++		}
+ 		if r != nil {
+ 			if maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+@@ -54,6 +63,9 @@
+ 		if r == nil {
+ 			return fail("missing")
+ 		}
++		if r.Status == "parts" {
++			return r.parts()
++		}
+ 		return r.view()
+ 	case "finish", "void":
+ 		if r == nil {
+@@ -68,7 +80,129 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "ship", "stop", "pending", "ack":
++		if r == nil {
++			return fail("missing")
++		}
++		if r.Status != "parts" {
++			return fail("conflict")
++		}
++		return r.handle(q)
+ 	default:
+ 		return fail("unsupported")
+ 	}
+ }
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
++func enough(have, amount Units) bool {
++	if len(amount) == 0 {
++		return false
++	}
++	for k, n := range amount {
++		if n < 1 || n > have[k] {
++			return false
++		}
++	}
++	return true
++}
++func move(held, posted Units, ev Event) {
++	for sku, v := range ev.Items {
++		held[sku] -= v
++		if held[sku] == 0 {
++			delete(held, sku)
++		}
++		posted[sku] += v
++	}
++}
++func (s State) start(q Request, r *Record) Response {
++	for _, role := range []string{"orders", "stock", "dispatch"} {
++		if q.Versions[role] < 2 {
++			return fail("unsupported")
++		}
++	}
++	if r != nil {
++		if r.Status == "parts" && maps.Equal(r.Lines, q.Items) {
++			return fail("ok")
++		}
++		return fail("conflict")
++	}
++	s.Tickets[q.ID] = &Record{Status: "parts", Lines: maps.Clone(q.Items), Log: map[string]Event{}, Delivered: map[string]map[string]bool{}}
++	return fail("ok")
++}
++func (r *Record) totals() (Units, Units, Units) {
++	h, a, b := maps.Clone(r.Lines), Units{}, Units{}
++	for _, ev := range r.Log {
++		if ev.Kind == "ship" {
++			move(h, a, ev)
++		} else {
++			move(h, b, ev)
++		}
++	}
++	return h, a, b
++}
++func (r *Record) record(ev Event) {
++	r.Log[ev.Key] = ev
++
++}
++func (r *Record) parts() Response {
++	held, shipped, released := r.totals()
++	result := Response{"code": "ok", "held": held, "shipped": shipped, "released": released}
++	parcels := map[string]Units{}
++	for k, v := range r.Log {
++		if v.Kind == "ship" {
++			parcels[k] = v.Items
++		}
++	}
++	result["parcels"] = parcels
++	return result
++}
++
++func (r *Record) handle(q Request) Response {
++	switch q.Op {
++	case "pending", "ack":
++		if q.Target != "orders" && q.Target != "stock" {
++			return fail("conflict")
++		}
++		if q.Op == "ack" {
++			if _, ok := r.Log[q.Key]; !ok {
++				return fail("missing")
++			}
++			if r.Delivered[q.Target] == nil {
++				r.Delivered[q.Target] = map[string]bool{}
++			}
++			r.Delivered[q.Target][q.Key] = true
++			return fail("ok")
++		}
++		pending := []Event{}
++		for key, ev := range r.Log {
++			if !r.Delivered[q.Target][key] {
++				pending = append(pending, ev)
++			}
++		}
++		return Response{"code": "ok", "events": pending}
++	case "ship", "stop":
++		if old, ok := r.Log[q.Key]; ok {
++			if old.Kind == q.Op && (q.Op == "stop" || maps.Equal(old.Items, q.Items)) {
++				return Response{"code": "ok", "event": old}
++			}
++			return fail("conflict")
++		}
++		held, _, _ := r.totals()
++		lines := q.Items
++		if q.Op == "stop" {
++			lines = maps.Clone(held)
++		}
++		if !enough(held, lines) {
++			return fail("conflict")
++		}
++		ev := Event{Kind: q.Op, Key: q.Key, Items: maps.Clone(lines)}
++		r.record(ev)
++		return Response{"code": "ok", "event": ev}
++	}
++	return fail("unsupported")
++}
+--- a/orders/internal/service/orders.go
++++ b/orders/internal/service/orders.go
+@@ -5,12 +5,16 @@
+ type Units map[string]int
+ type Response = map[string]any
+ type Request struct {
+-	Op, ID string
+-	Items  Units
++	Op, ID   string
++	Versions map[string]int
++	Event    Event
++	Items    Units
+ }
+ type Record struct {
+-	Lines  Units
+-	Status string
++	Lines                   Units
++	Status                  string
++	Held, Shipped, Released Units
++	Log                     map[string]Event
+ }
+ type State struct {
+ 	Orders map[string]*Record
+@@ -36,8 +40,13 @@
+ 	r := s.Orders[q.ID]
+ 	switch q.Op {
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
++	case "split":
++		return s.start(q, r)
+ 	case "open":
++		if r != nil && r.Status == "parts" {
++			return fail("conflict")
++		}
+ 		if r != nil {
+ 			if maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+@@ -49,6 +58,9 @@
+ 	case "get":
+ 		if r == nil {
+ 			return fail("missing")
++		}
++		if r.Status == "parts" {
++			return r.parts()
+ 		}
+ 		return r.view()
+ 	case "finish", "void":
+@@ -64,7 +76,101 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "apply":
++		if r == nil {
++			return fail("missing")
++		}
++		if r.Status != "parts" {
++			return fail("conflict")
++		}
++		return r.handle(q)
+ 	default:
+ 		return fail("unsupported")
+ 	}
+ }
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
++func enough(have, amount Units) bool {
++	if len(amount) == 0 {
++		return false
++	}
++	for k, n := range amount {
++		if n < 1 || n > have[k] {
++			return false
++		}
++	}
++	return true
++}
++func move(held, posted Units, ev Event) {
++	for sku, v := range ev.Items {
++		held[sku] -= v
++		if held[sku] == 0 {
++			delete(held, sku)
++		}
++		posted[sku] += v
++	}
++}
++func (s State) start(q Request, r *Record) Response {
++	for _, role := range []string{"orders", "stock", "dispatch"} {
++		if q.Versions[role] < 2 {
++			return fail("unsupported")
++		}
++	}
++	if r != nil {
++		if r.Status == "parts" && maps.Equal(r.Lines, q.Items) {
++			return fail("ok")
++		}
++		return fail("conflict")
++	}
++	s.Orders[q.ID] = &Record{Status: "parts", Lines: maps.Clone(q.Items), Log: map[string]Event{}, Held: maps.Clone(q.Items), Shipped: Units{}, Released: Units{}}
++	return fail("ok")
++}
++func (r *Record) totals() (Units, Units, Units) {
++	return r.Held, r.Shipped, r.Released
++}
++func (r *Record) record(ev Event) {
++	r.Log[ev.Key] = ev
++	if ev.Kind == "ship" {
++		move(r.Held, r.Shipped, ev)
++	} else {
++		move(r.Held, r.Released, ev)
++	}
++}
++func (r *Record) parts() Response {
++	held, shipped, released := r.totals()
++	result := Response{"code": "ok", "held": held, "shipped": shipped, "released": released}
++	phase := "mixed"
++	switch {
++	case len(held) > 0 && len(shipped) == 0 && len(released) == 0:
++		phase = "open"
++	case len(held) > 0:
++		phase = "partial"
++	case len(shipped) == 0:
++		phase = "void"
++	case len(released) == 0:
++		phase = "done"
++	}
++	result["phase"] = phase
++	return result
++}
++
++func (r *Record) handle(q Request) Response {
++	ev := q.Event
++	if old, ok := r.Log[ev.Key]; ok {
++		if old.Kind == ev.Kind && maps.Equal(old.Items, ev.Items) {
++			return fail("ok")
++		}
++		return fail("conflict")
++	}
++	held, _, _ := r.totals()
++	if (ev.Kind != "ship" && ev.Kind != "stop") || !enough(held, ev.Items) {
++		return fail("conflict")
++	}
++	r.record(ev)
++	return fail("ok")
++}
+--- a/stock/internal/service/stock.go
++++ b/stock/internal/service/stock.go
+@@ -5,12 +5,15 @@
+ type Units map[string]int
+ type Response = map[string]any
+ type Request struct {
+-	Op, ID string
+-	Items  Units
++	Op, ID   string
++	Versions map[string]int
++	Event    Event
++	Items    Units
+ }
+ type Record struct {
+ 	Lines  Units
+ 	Status string
++	Log    map[string]Event
+ }
+ type State struct {
+ 	Available Units
+@@ -43,8 +46,13 @@
+ 	case "balance":
+ 		return Response{"code": "ok", "items": maps.Clone(s.Available)}
+ 	case "caps":
+-		return Response{"code": "ok", "version": 1}
++		return Response{"code": "ok", "version": 2}
++	case "split":
++		return s.start(q, r)
+ 	case "open":
++		if r != nil && r.Status == "parts" {
++			return fail("conflict")
++		}
+ 		if r != nil {
+ 			if maps.Equal(r.Lines, q.Items) {
+ 				return fail("ok")
+@@ -60,6 +68,9 @@
+ 		if r == nil {
+ 			return fail("missing")
+ 		}
++		if r.Status == "parts" {
++			return r.parts()
++		}
+ 		return r.view()
+ 	case "finish", "void":
+ 		if r == nil {
+@@ -77,6 +88,14 @@
+ 		}
+ 		r.Status = goal
+ 		return fail("ok")
++	case "apply":
++		if r == nil {
++			return fail("missing")
++		}
++		if r.Status != "parts" {
++			return fail("conflict")
++		}
++		return r.handle(q, s)
+ 	default:
+ 		return fail("unsupported")
+ 	}
+@@ -101,3 +120,88 @@
+ 	}
+ 	return true
+ }
++
++type Event struct {
++	Key   string `json:"key"`
++	Kind  string `json:"kind"`
++	Items Units  `json:"items"`
++}
++
++func enough(have, amount Units) bool {
++	if len(amount) == 0 {
++		return false
++	}
++	for k, n := range amount {
++		if n < 1 || n > have[k] {
++			return false
++		}
++	}
++	return true
++}
++func move(held, posted Units, ev Event) {
++	for sku, v := range ev.Items {
++		held[sku] -= v
++		if held[sku] == 0 {
++			delete(held, sku)
++		}
++		posted[sku] += v
++	}
++}
++func (s State) start(q Request, r *Record) Response {
++	for _, role := range []string{"orders", "stock", "dispatch"} {
++		if q.Versions[role] < 2 {
++			return fail("unsupported")
++		}
++	}
++	if r != nil {
++		if r.Status == "parts" && maps.Equal(r.Lines, q.Items) {
++			return fail("ok")
++		}
++		return fail("conflict")
++	}
++	if !s.reserve(q.Items) {
++		return fail("conflict")
++	}
++	s.Holds[q.ID] = &Record{Status: "parts", Lines: maps.Clone(q.Items), Log: map[string]Event{}}
++	return fail("ok")
++}
++func (r *Record) totals() (Units, Units, Units) {
++	h, a, b := maps.Clone(r.Lines), Units{}, Units{}
++	for _, ev := range r.Log {
++		if ev.Kind == "ship" {
++			move(h, a, ev)
++		} else {
++			move(h, b, ev)
++		}
++	}
++	return h, a, b
++}
++func (r *Record) record(ev Event) {
++	r.Log[ev.Key] = ev
++
++}
++func (r *Record) parts() Response {
++	held, shipped, released := r.totals()
++	result := Response{"code": "ok", "held": held, "shipped": shipped, "released": released}
++
++	return result
++}
++
++func (r *Record) handle(q Request, s State) Response {
++	ev := q.Event
++	if old, ok := r.Log[ev.Key]; ok {
++		if old.Kind == ev.Kind && maps.Equal(old.Items, ev.Items) {
++			return fail("ok")
++		}
++		return fail("conflict")
++	}
++	held, _, _ := r.totals()
++	if (ev.Kind != "ship" && ev.Kind != "stop") || !enough(held, ev.Items) {
++		return fail("conflict")
++	}
++	r.record(ev)
++	if ev.Kind == "stop" {
++		s.credit(ev.Items)
++	}
++	return fail("ok")
++}

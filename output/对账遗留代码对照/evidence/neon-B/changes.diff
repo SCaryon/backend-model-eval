@@ -1,0 +1,347 @@
+--- a/cmd/statement/main_test.go
++++ b/cmd/statement/main_test.go
+@@ -1,6 +1,9 @@
+ package main
+ 
+-import "testing"
++import (
++	"slices"
++	"testing"
++)
+ 
+ func TestOrdinaryStatement(t *testing.T) {
+ 	b := batch{Start: "2029-01-01T00:00:00Z", End: "2029-02-01T00:00:00Z", Limit: 10, Rows: []entry{{"station", "2029-01-12T18:00:00Z"}}}
+@@ -9,3 +12,66 @@
+ 		t.Fatal(ids, err)
+ 	}
+ }
++
++func TestSubsecondDateBounds(t *testing.T) {
++	b := batch{
++		Start:  "2031-05-01T00:00:00.400Z",
++		End:    "2031-05-01T00:00:01.400Z",
++		Limit:  8,
++		Stream: "sessions",
++		Rows: []entry{
++			{ID: "A17", Time: "2031-05-01T00:00:00.303Z"},
++			{ID: "A18", Time: "2031-05-01T00:00:01.166Z"},
++			{ID: "A19", Time: "2031-05-01T00:00:01.400Z"},
++		},
++	}
++	ids, err := b.run()
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !slices.Equal(ids, []string{"A18"}) {
++		t.Fatalf("got %v, want [A18]", ids)
++	}
++}
++
++func TestPaginationPreservesDateTo(t *testing.T) {
++	b := batch{
++		Start:  "2031-05-02T00:00:00Z",
++		End:    "2031-05-09T00:00:00Z",
++		Limit:  2,
++		Stream: "cdr",
++		Rows: []entry{
++			{ID: "G19", Time: "2031-05-02T14:07:11Z"},
++			{ID: "S20", Time: "2031-05-02T17:23:37Z"},
++			{ID: "M44", Time: "2031-05-08T10:01:51Z"},
++			{ID: "E11", Time: "2031-05-09T15:38:01Z"},
++		},
++	}
++	ids, err := b.run()
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !slices.Equal(ids, []string{"G19", "S20", "M44"}) {
++		t.Fatalf("got %v, want [G19 S20 M44]", ids)
++	}
++}
++
++func TestPartnerNonSuccessStatusFails(t *testing.T) {
++	for _, code := range []int{2000, 2001, 3000, 3001} {
++		b := batch{
++			Start:   "2031-05-02T00:00:00Z",
++			End:     "2031-05-03T00:00:00Z",
++			Limit:   2,
++			Partner: code,
++			Stream:  "sessions",
++			Rows:    []entry{{ID: "R42", Time: "2031-05-02T09:15:11Z"}},
++		}
++		ids, err := b.run()
++		if err == nil {
++			t.Fatalf("code %d: expected error, got nil (ids=%v)", code, ids)
++		}
++		if len(ids) != 0 {
++			t.Fatalf("code %d: expected no ids, got %v", code, ids)
++		}
++	}
++}
+--- a/internal/ocpi/client/client.go
++++ b/internal/ocpi/client/client.go
+@@ -310,7 +310,7 @@
+ 	}
+ 
+ 	code := ocpi.StatusCode(*env.StatusCode)
+-	if httpStatus < 200 || httpStatus > 299 {
++	if httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess {
+ 		return nil, &Error{HTTPStatus: httpStatus, Header: header, StatusCode: code, Message: env.StatusMessage}
+ 	}
+ 	// "null" is what an omitted data looks like once captured raw.
+--- a/internal/ocpi/envelope.go
++++ b/internal/ocpi/envelope.go
+@@ -96,7 +96,7 @@
+ // ParseDateTime reads a partner timestamp.
+ func ParseDateTime(s string) (time.Time, error) {
+ 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+-		return t.UTC().Truncate(time.Second), nil
++		return t.UTC(), nil
+ 	}
+ 	return time.ParseInLocation("2006-01-02T15:04:05.999999999", s, time.UTC)
+ }
+--- a/internal/ocpi/paging.go
++++ b/internal/ocpi/paging.go
+@@ -85,7 +85,8 @@
+ 	q.Set("limit", strconv.Itoa(p.Limit))
+ 	if p.RawFrom != "" {
+ 		q.Set("date_from", p.RawFrom)
+-	} else if p.RawTo != "" {
++	}
++	if p.RawTo != "" {
+ 		q.Set("date_to", p.RawTo)
+ 	}
+ 	return fmt.Sprintf("<%s?%s>; rel=\"next\"", moduleURL, q.Encode())
+--- a/internal/retail/restore/worker.go
++++ b/internal/retail/restore/worker.go
+@@ -1,30 +1,19 @@
+ package restore
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+-
+-// Import spool, also used after an operator's historical reprint.
+-var fromFile = ocpi.ParseDateTime
+-var formatPage = ocpi.WritePage[string]
+-var send = (*client.Client).Get
+ 
+ func Run(x wire.Feed) wire.Slip {
+ 	var out wire.Slip
+ 	prev := make(map[[2]string]int)
+ 	todo := map[string]wire.Line{}
+ 	for j, v := range x.Rows {
+-		at, _ := fromFile(v.When)
+-		if x.Clock == 2 {
+-			at = desk.At(v.When)
++		at := desk.At(v.When)
++		if x.Clock != 2 {
++			at = at.Truncate(time.Second)
+ 		}
+ 		key := [2]string{v.Device, at.UTC().Format(time.RFC3339Nano)}
+ 		if prev[key] != 0 {
+@@ -34,30 +23,9 @@
+ 		out.Keep(v)
+ 		todo[v.ID] = v
+ 	}
+-	if x.Terminal == 2 {
+-		out.Next = desk.Continue(x, len(out.IDs))
+-	} else if len(out.IDs) > x.Offset+x.Limit {
+-		h := httptest.NewRecorder()
+-		q := ocpi.PageQuery{Offset: x.Offset, Limit: x.Limit, RawFrom: x.Start, RawTo: x.End}
+-		formatPage(h, "https://operator.example/archive", q, out.IDs)
+-		val, _, _ := strings.Cut(h.Header().Get("Link"), ">")
+-		out.Next = strings.TrimPrefix(val, "<")
+-	}
++	out.Next = desk.Continue(x, len(out.IDs))
+ 	for _, k := range out.IDs {
+-		item := todo[k]
+-		if x.Dispatch == 1 {
+-			r, e := send(client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: item}}}), context.Background(), "https://operator.example/ledger")
+-			code := "retry"
+-			if e == nil {
+-				code = "manual"
+-				if int(r.StatusCode) == 1000 {
+-					code = "sent"
+-				}
+-			}
+-			out.Push(k, code)
+-		} else {
+-			out.Push(k, desk.Queue(item, x.Dispatch))
+-		}
++		out.Push(k, desk.Queue(todo[k], x.Dispatch))
+ 	}
+ 	return out
+ }
+--- a/internal/retail/source/reader.go
++++ b/internal/retail/source/reader.go
+@@ -1,14 +1,8 @@
+ package source
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+@@ -25,32 +19,15 @@
+ 
+ func init() {
+ 	On["in"] = func(w *Work) {
+-		w.Time, _ = ocpi.ParseDateTime(w.Row.When)
+-		if w.Flag&1 != 0 {
+-			w.Time = desk.At(w.Row.When)
++		w.Time = desk.At(w.Row.When)
++		if w.Flag&1 == 0 {
++			w.Time = w.Time.Truncate(time.Second)
+ 		}
+ 	}
+ 	On["out"] = func(w *Work) {
+-		c := client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: w.Row}}})
+-		rsp, err := c.Get(context.Background(), "https://operator.example/ledger")
+-		w.Tag = "sent"
+-		if err != nil {
+-			w.Tag = "retry"
+-		} else if rsp.StatusCode != ocpi.StatusSuccess {
+-			w.Tag = "manual"
+-		}
+-		if w.Flag&4 != 0 {
+-			w.Tag = desk.Queue(w.Row, 2)
+-		}
++		w.Tag = desk.Queue(w.Row, w.In.Dispatch)
+ 	}
+ 	On["done"] = func(w *Work) {
+-		b := w.In
+-		t := httptest.NewRecorder()
+-		ocpi.WritePage(t, "https://operator.example/archive", ocpi.PageQuery{Limit: b.Limit, Offset: b.Offset, RawFrom: b.Start, RawTo: b.End}, w.Slip.IDs)
+-		link, _, _ := strings.Cut(t.Header().Get("Link"), ">")
+-		w.Slip.Next = strings.TrimPrefix(link, "<")
+-		if w.Flag&2 != 0 {
+-			w.Slip.Next = desk.Continue(b, len(w.Slip.IDs))
+-		}
++		w.Slip.Next = desk.Continue(w.In, len(w.Slip.IDs))
+ 	}
+ }
+--- a/internal/shift/api_test.go
++++ b/internal/shift/api_test.go
+@@ -1,8 +1,11 @@
+ package shift_test
+ 
+ import (
++	"net/url"
++	"slices"
++	"testing"
++
+ 	"github.com/wolffseb/cli-cpms/internal/shift"
+-	"testing"
+ )
+ 
+ func TestCounterDemo(t *testing.T) {
+@@ -17,3 +20,93 @@
+ 		}
+ 	}
+ }
++
++func TestVersionCombinations(t *testing.T) {
++	rows := []shift.Row{
++		{ID: "r1", Device: "d1", When: "2030-10-01T12:15:02.100Z", Units: 2, HTTP: 200, Code: 1000},
++		{ID: "r2", Device: "d1", When: "2030-10-01T20:15:02.900+08:00", Units: 3, HTTP: 200, Code: 3000},
++		{ID: "r3", Device: "d1", When: "2030-10-01T12:15:02.100Z", Units: 5, HTTP: 200, Code: 2001},
++		{ID: "r4", Device: "d2", When: "2030-10-01T12:15:02.100Z", Units: 4, HTTP: 200, Code: 3500},
++		{ID: "r5", Device: "d2", When: "2030-10-01T12:15:03.000Z", Units: 6, HTTP: 503, Code: 3000},
++		{ID: "r6", Device: "d2", When: "2030-10-01T12:15:04.000Z", Units: 8, HTTP: 200, Code: 2000},
++	}
++
++	for _, clock := range []int{1, 2} {
++		for _, terminal := range []int{1, 2} {
++			for _, dispatch := range []int{1, 2} {
++				in := shift.Input{
++					Store:    "north",
++					Clock:    clock,
++					Terminal: terminal,
++					Dispatch: dispatch,
++					Start:    "2030-10-01T00:00:00Z",
++					End:      "2030-10-02T00:00:00Z",
++					Offset:   1,
++					Limit:    2,
++					Rows:     rows,
++				}
++				gotClose := shift.Close(in)
++				gotRebuild := shift.Rebuild(in)
++
++				for name, got := range map[string]shift.Result{"Close": gotClose, "Rebuild": gotRebuild} {
++					var wantIDs []string
++					var wantUnits int
++					if clock == 1 {
++						wantIDs = []string{"r1", "r4", "r5", "r6"}
++						wantUnits = 20
++					} else {
++						wantIDs = []string{"r1", "r2", "r4", "r5", "r6"}
++						wantUnits = 23
++					}
++					if !slices.Equal(got.IDs, wantIDs) || got.Units != wantUnits {
++						t.Fatalf("c=%d t=%d d=%d %s: IDs=%v Units=%d, want IDs=%v Units=%d",
++							clock, terminal, dispatch, name, got.IDs, got.Units, wantIDs, wantUnits)
++					}
++
++					u, err := url.Parse(got.Next)
++					if err != nil {
++						t.Fatalf("c=%d t=%d d=%d %s: bad Next %q: %v", clock, terminal, dispatch, name, got.Next, err)
++					}
++					if u.Scheme+"://"+u.Host+u.Path != "https://operator.example/archive" {
++						t.Fatalf("c=%d t=%d d=%d %s: unexpected Next path %q", clock, terminal, dispatch, name, got.Next)
++					}
++					q := u.Query()
++					if q.Get("offset") != "3" || q.Get("limit") != "2" || q.Get("date_from") != in.Start {
++						t.Fatalf("c=%d t=%d d=%d %s: unexpected query %v", clock, terminal, dispatch, name, q)
++					}
++					if terminal == 1 {
++						if len(q) != 3 || q.Has("date_to") {
++							t.Fatalf("c=%d t=%d d=%d %s: terminal 1 must not include date_to: %q", clock, terminal, dispatch, name, got.Next)
++						}
++					} else {
++						if len(q) != 4 || q.Get("date_to") != in.End {
++							t.Fatalf("c=%d t=%d d=%d %s: terminal 2 must include date_to: %q", clock, terminal, dispatch, name, got.Next)
++						}
++					}
++
++					wantSent := []string{"r1"}
++					var wantManual, wantRetry []string
++					if dispatch == 1 {
++						if clock == 1 {
++							wantManual = []string{"r4", "r6"}
++						} else {
++							wantManual = []string{"r2", "r4", "r6"}
++						}
++						wantRetry = []string{"r5"}
++					} else {
++						wantManual = []string{"r6"}
++						if clock == 1 {
++							wantRetry = []string{"r4", "r5"}
++						} else {
++							wantRetry = []string{"r2", "r4", "r5"}
++						}
++					}
++					if !slices.Equal(got.Sent, wantSent) || !slices.Equal(got.Manual, wantManual) || !slices.Equal(got.Retry, wantRetry) {
++						t.Fatalf("c=%d t=%d d=%d %s: queues sent=%v manual=%v retry=%v, want sent=%v manual=%v retry=%v",
++							clock, terminal, dispatch, name, got.Sent, got.Manual, got.Retry, wantSent, wantManual, wantRetry)
++					}
++				}
++			}
++		}
++	}
++}

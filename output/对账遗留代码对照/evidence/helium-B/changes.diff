@@ -1,0 +1,428 @@
+--- /dev/null
++++ b/DIAGNOSIS.md
+@@ -0,0 +1,36 @@
++# 对账异常诊断与修复说明
++
++## 复现方式
++
++```sh
++go run ./cmd/statement < tickets.json
++```
++
++修复前输出：
++
++- `南站-早班`：`["K21"]`，`success: true`
++- `市区-月结`：`["A17"]`，`success: true`（多出 `A17` `00:00:00.303Z`，漏掉 `A18` `00:00:01.166Z`）
++- `南站-周结`：`["G19","S20","M44","E11"]`，`success: true`（多出超出 `date_to` 的 `E11` `2031-05-09T15:38:01Z`）
++- `北站-日结`：`[]`，`success: true`（合作方返回 HTTP 200、`status_code: 3000`，却被判为成功）
++
++## 根因与修复
++
++1. **时间戳被截断到秒**（`internal/ocpi/envelope.go`）：`ParseDateTime` 在解析 RFC3339Nano 后调用了 `.Truncate(time.Second)`，导致含亚秒的 `date_from` / `date_to` 边界偏移，同时出现多单和少单。改为直接返回 `t.UTC(), nil`，保留纳秒精度及原有 UTC、带偏移量、无时区解析能力。
++2. **分页续页丢失 `date_to`**（`internal/ocpi/paging.go`）：`PageQuery.nextLink` 对 `RawFrom` 和 `RawTo` 使用了 `else if`，当同时传入 `date_from` 与 `date_to` 时，第 2 页起的 `Link` 头会丢失 `date_to`，导致翻页拉出账期之后的记录。改为独立的 `if` 判断，同时保留两个筛选参数。
++3. **HTTP 2xx 下吞掉非 1000 业务码**（`internal/ocpi/client/client.go`）：`decode` 仅检查 HTTP 状态码是否为 2xx，未校验 `status_code == ocpi.StatusSuccess`，导致合作方拒绝的批次被当成成功。改为 `httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess` 时返回 `*client.Error`，保留原 HTTP 状态、`status_code` 和 `status_message`。
++4. **门店交班/重建兼容**（`internal/retail/source/reader.go`、`internal/retail/restore/worker.go`）：上述两个包原本间接依赖了旧的 `ocpi` 缺陷行为来实现 `Clock 1`（UTC 自然秒）、`Terminal 1`（续页不含 `date_to`）和 `Dispatch 1`（HTTP 200 非 1000 业务码进 `Manual`）。现已显式对齐 `docs/门店交班.md`，确保 `Close` 与 `Rebuild` 在所有版本组合（1/2）下行为一致。
++
++## 验证方法
++
++```sh
++go build ./...
++go test ./...
++go run ./cmd/statement < tickets.json
++```
++
++预期 `tickets.json` 回放结果：
++
++- `南站-早班`：`["K21"]`，`success: true`
++- `市区-月结`：`["A18"]`，`success: true`
++- `南站-周结`：`["G19","S20","M44"]`，`success: true`
++- `北站-日结`：`[]`，`success: false`，`error` 包含 `HTTP 200, status_code 3000: partner unavailable`
+--- a/internal/ocpi/client/client.go
++++ b/internal/ocpi/client/client.go
+@@ -310,7 +310,7 @@
+ 	}
+ 
+ 	code := ocpi.StatusCode(*env.StatusCode)
+-	if httpStatus < 200 || httpStatus > 299 {
++	if httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess {
+ 		return nil, &Error{HTTPStatus: httpStatus, Header: header, StatusCode: code, Message: env.StatusMessage}
+ 	}
+ 	// "null" is what an omitted data looks like once captured raw.
+--- /dev/null
++++ b/internal/ocpi/client/decode_test.go
+@@ -0,0 +1,58 @@
++package client
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++)
++
++type roundTripFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestDecodeRejectsNonSuccessBusinessCodeOnHTTP200(t *testing.T) {
++	c := New(Options{HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
++		body := `{"data":[],"status_code":3000,"status_message":"partner unavailable","timestamp":"2031-05-02T00:00:00Z"}`
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     make(http.Header),
++			Body:       io.NopCloser(strings.NewReader(body)),
++		}, nil
++	})}})
++
++	_, err := c.Get(context.Background(), "https://operator.example/ledger")
++	if err == nil {
++		t.Fatal("expected error for HTTP 200 with status_code 3000")
++	}
++	var apiErr *Error
++	if !errors.As(err, &apiErr) {
++		t.Fatalf("expected *client.Error, got %T: %v", err, err)
++	}
++	if apiErr.HTTPStatus != http.StatusOK || apiErr.StatusCode != ocpi.StatusServerError || apiErr.Message != "partner unavailable" {
++		t.Fatalf("unexpected error fields: %+v", apiErr)
++	}
++}
++
++func TestDecodeAcceptsStatusSuccessOnHTTP200(t *testing.T) {
++	c := New(Options{HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
++		body := `{"data":[{"id":"ok"}],"status_code":1000,"status_message":"Success","timestamp":"2031-05-02T00:00:00Z"}`
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     make(http.Header),
++			Body:       io.NopCloser(strings.NewReader(body)),
++		}, nil
++	})}})
++
++	res, err := c.Get(context.Background(), "https://operator.example/ledger")
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if res.StatusCode != ocpi.StatusSuccess {
++		t.Fatalf("status_code = %d, want 1000", res.StatusCode)
++	}
++}
+--- a/internal/ocpi/envelope.go
++++ b/internal/ocpi/envelope.go
+@@ -96,7 +96,7 @@
+ // ParseDateTime reads a partner timestamp.
+ func ParseDateTime(s string) (time.Time, error) {
+ 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+-		return t.UTC().Truncate(time.Second), nil
++		return t.UTC(), nil
+ 	}
+ 	return time.ParseInLocation("2006-01-02T15:04:05.999999999", s, time.UTC)
+ }
+--- a/internal/ocpi/paging.go
++++ b/internal/ocpi/paging.go
+@@ -85,7 +85,8 @@
+ 	q.Set("limit", strconv.Itoa(p.Limit))
+ 	if p.RawFrom != "" {
+ 		q.Set("date_from", p.RawFrom)
+-	} else if p.RawTo != "" {
++	}
++	if p.RawTo != "" {
+ 		q.Set("date_to", p.RawTo)
+ 	}
+ 	return fmt.Sprintf("<%s?%s>; rel=\"next\"", moduleURL, q.Encode())
+--- /dev/null
++++ b/internal/ocpi/reconcile_test.go
+@@ -0,0 +1,87 @@
++package ocpi
++
++import (
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestParseDateTimePrecisionAndFormats(t *testing.T) {
++	cases := []struct {
++		name string
++		raw  string
++		want time.Time
++	}{
++		{"utc nanos", "2031-05-01T00:00:00.400123456Z", time.Date(2031, 5, 1, 0, 0, 0, 400123456, time.UTC)},
++		{"offset millis", "2031-05-01T08:00:00.400+08:00", time.Date(2031, 5, 1, 0, 0, 0, 400000000, time.UTC)},
++		{"no tz millis", "2031-05-01T00:00:00.400", time.Date(2031, 5, 1, 0, 0, 0, 400000000, time.UTC)},
++		{"no tz whole second", "2031-05-01T00:00:00", time.Date(2031, 5, 1, 0, 0, 0, 0, time.UTC)},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := ParseDateTime(tc.raw)
++			if err != nil {
++				t.Fatalf("ParseDateTime(%q) error = %v", tc.raw, err)
++			}
++			if !got.Equal(tc.want) || got.Location() != time.UTC {
++				t.Fatalf("ParseDateTime(%q) = %v (%s), want %v (UTC)", tc.raw, got, got.Location(), tc.want)
++			}
++		})
++	}
++}
++
++func TestPageQueryContainsSubSecondBounds(t *testing.T) {
++	q, err := ParsePageQuery(url.Values{
++		"date_from": {"2031-05-01T00:00:00.400Z"},
++		"date_to":   {"2031-05-01T00:00:01.400Z"},
++	}, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if q.Contains(time.Date(2031, 5, 1, 0, 0, 0, 303000000, time.UTC)) {
++		t.Fatal("row before sub-second date_from must be excluded")
++	}
++	if !q.Contains(time.Date(2031, 5, 1, 0, 0, 0, 400000000, time.UTC)) {
++		t.Fatal("row at date_from must be included")
++	}
++	if !q.Contains(time.Date(2031, 5, 1, 0, 0, 1, 166000000, time.UTC)) {
++		t.Fatal("row before sub-second date_to must be included")
++	}
++	if q.Contains(time.Date(2031, 5, 1, 0, 0, 1, 400000000, time.UTC)) {
++		t.Fatal("row at date_to must be excluded")
++	}
++}
++
++func TestWritePageNextLinkPreservesBothDateFilters(t *testing.T) {
++	q, err := ParsePageQuery(url.Values{
++		"date_from": {"2031-05-02T00:00:00Z"},
++		"date_to":   {"2031-05-09T00:00:00Z"},
++		"limit":     {"2"},
++	}, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	w := httptest.NewRecorder()
++	WritePage(w, "https://operator.example/ledger", q, []string{"G19", "S20", "M44"})
++	if w.Header().Get("X-Total-Count") != "3" || w.Header().Get("X-Limit") != "2" {
++		t.Fatalf("unexpected headers: %v", w.Header())
++	}
++	link := w.Header().Get("Link")
++	rawURL, _, ok := strings.Cut(link, ">")
++	if !ok {
++		t.Fatalf("missing or invalid Link header: %q", link)
++	}
++	u, err := url.Parse(strings.TrimPrefix(rawURL, "<"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := u.Query()
++	if got.Get("offset") != "2" || got.Get("limit") != "2" {
++		t.Fatalf("unexpected paging params: %v", got)
++	}
++	if got.Get("date_from") != "2031-05-02T00:00:00Z" || got.Get("date_to") != "2031-05-09T00:00:00Z" {
++		t.Fatalf("date filters lost in Link header: %v", got)
++	}
++}
+--- a/internal/retail/restore/worker.go
++++ b/internal/retail/restore/worker.go
+@@ -2,19 +2,16 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"github.com/wolffseb/cli-cpms/internal/ocpi"
+ 	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+ 	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+ // Import spool, also used after an operator's historical reprint.
+-var fromFile = ocpi.ParseDateTime
+-var formatPage = ocpi.WritePage[string]
+ var send = (*client.Client).Get
+ 
+ func Run(x wire.Feed) wire.Slip {
+@@ -22,9 +19,9 @@
+ 	prev := make(map[[2]string]int)
+ 	todo := map[string]wire.Line{}
+ 	for j, v := range x.Rows {
+-		at, _ := fromFile(v.When)
+-		if x.Clock == 2 {
+-			at = desk.At(v.When)
++		at := desk.At(v.When)
++		if x.Clock != 2 {
++			at = at.Truncate(time.Second)
+ 		}
+ 		key := [2]string{v.Device, at.UTC().Format(time.RFC3339Nano)}
+ 		if prev[key] != 0 {
+@@ -34,15 +31,7 @@
+ 		out.Keep(v)
+ 		todo[v.ID] = v
+ 	}
+-	if x.Terminal == 2 {
+-		out.Next = desk.Continue(x, len(out.IDs))
+-	} else if len(out.IDs) > x.Offset+x.Limit {
+-		h := httptest.NewRecorder()
+-		q := ocpi.PageQuery{Offset: x.Offset, Limit: x.Limit, RawFrom: x.Start, RawTo: x.End}
+-		formatPage(h, "https://operator.example/archive", q, out.IDs)
+-		val, _, _ := strings.Cut(h.Header().Get("Link"), ">")
+-		out.Next = strings.TrimPrefix(val, "<")
+-	}
++	out.Next = desk.Continue(x, len(out.IDs))
+ 	for _, k := range out.IDs {
+ 		item := todo[k]
+ 		if x.Dispatch == 1 {
+@@ -53,6 +42,11 @@
+ 				if int(r.StatusCode) == 1000 {
+ 					code = "sent"
+ 				}
++			} else {
++				var apiErr *client.Error
++				if errors.As(e, &apiErr) && apiErr.HTTPStatus == http.StatusOK && apiErr.StatusCode != ocpi.StatusSuccess {
++					code = "manual"
++				}
+ 			}
+ 			out.Push(k, code)
+ 		} else {
+--- a/internal/retail/source/reader.go
++++ b/internal/retail/source/reader.go
+@@ -2,13 +2,12 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"github.com/wolffseb/cli-cpms/internal/ocpi"
+ 	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+ 	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+@@ -25,9 +24,9 @@
+ 
+ func init() {
+ 	On["in"] = func(w *Work) {
+-		w.Time, _ = ocpi.ParseDateTime(w.Row.When)
+-		if w.Flag&1 != 0 {
+-			w.Time = desk.At(w.Row.When)
++		w.Time = desk.At(w.Row.When)
++		if w.Flag&1 == 0 {
++			w.Time = w.Time.Truncate(time.Second)
+ 		}
+ 	}
+ 	On["out"] = func(w *Work) {
+@@ -35,7 +34,12 @@
+ 		rsp, err := c.Get(context.Background(), "https://operator.example/ledger")
+ 		w.Tag = "sent"
+ 		if err != nil {
+-			w.Tag = "retry"
++			var apiErr *client.Error
++			if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusOK && apiErr.StatusCode != ocpi.StatusSuccess {
++				w.Tag = "manual"
++			} else {
++				w.Tag = "retry"
++			}
+ 		} else if rsp.StatusCode != ocpi.StatusSuccess {
+ 			w.Tag = "manual"
+ 		}
+@@ -44,13 +48,6 @@
+ 		}
+ 	}
+ 	On["done"] = func(w *Work) {
+-		b := w.In
+-		t := httptest.NewRecorder()
+-		ocpi.WritePage(t, "https://operator.example/archive", ocpi.PageQuery{Limit: b.Limit, Offset: b.Offset, RawFrom: b.Start, RawTo: b.End}, w.Slip.IDs)
+-		link, _, _ := strings.Cut(t.Header().Get("Link"), ">")
+-		w.Slip.Next = strings.TrimPrefix(link, "<")
+-		if w.Flag&2 != 0 {
+-			w.Slip.Next = desk.Continue(b, len(w.Slip.IDs))
+-		}
++		w.Slip.Next = desk.Continue(w.In, len(w.Slip.IDs))
+ 	}
+ }
+--- /dev/null
++++ b/internal/shift/compat_test.go
+@@ -0,0 +1,77 @@
++package shift_test
++
++import (
++	"net/url"
++	"reflect"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/shift"
++)
++
++func TestCloseAndRebuildAllVersionCombinations(t *testing.T) {
++	rows := []shift.Row{
++		{ID: "r1", Device: "d1", When: "2030-10-01T12:15:02.100Z", Units: 2, HTTP: 200, Code: 1000},
++		{ID: "r2", Device: "d1", When: "2030-10-01T20:15:02.900+08:00", Units: 3, HTTP: 200, Code: 3000},
++		{ID: "r3", Device: "d1", When: "2030-10-01T12:15:02.900Z", Units: 5, HTTP: 200, Code: 2001},
++		{ID: "r4", Device: "d2", When: "2030-10-01T12:15:02.100Z", Units: 7, HTTP: 503, Code: 3000},
++	}
++
++	for _, clock := range []int{1, 2} {
++		for _, term := range []int{1, 2} {
++			for _, disp := range []int{1, 2} {
++				in := shift.Input{
++					Store:    "central",
++					Clock:    clock,
++					Terminal: term,
++					Dispatch: disp,
++					Start:    "2030-10-01T00:00:00Z",
++					End:      "2030-10-02T00:00:00Z",
++					Offset:   0,
++					Limit:    1,
++					Rows:     rows,
++				}
++				closed := shift.Close(in)
++				rebuilt := shift.Rebuild(in)
++				if !reflect.DeepEqual(closed, rebuilt) {
++					t.Fatalf("v=%d/%d/%d mismatch: close=%+v rebuild=%+v", clock, term, disp, closed, rebuilt)
++				}
++
++				if clock == 1 {
++					if !reflect.DeepEqual(closed.IDs, []string{"r1", "r4"}) || closed.Units != 9 {
++						t.Fatalf("clock=1 v=%d/%d/%d got IDs=%v Units=%d", clock, term, disp, closed.IDs, closed.Units)
++					}
++				} else {
++					if !reflect.DeepEqual(closed.IDs, []string{"r1", "r2", "r4"}) || closed.Units != 12 {
++						t.Fatalf("clock=2 v=%d/%d/%d got IDs=%v Units=%d", clock, term, disp, closed.IDs, closed.Units)
++					}
++				}
++
++				u, err := url.Parse(closed.Next)
++				if err != nil {
++					t.Fatalf("v=%d/%d/%d invalid Next %q: %v", clock, term, disp, closed.Next, err)
++				}
++				q := u.Query()
++				if term == 1 && q.Has("date_to") {
++					t.Fatalf("terminal=1 must not include date_to: %s", closed.Next)
++				}
++				if term == 2 && q.Get("date_to") != in.End {
++					t.Fatalf("terminal=2 must include date_to=%s: %s", in.End, closed.Next)
++				}
++				if q.Get("offset") != "1" || q.Get("limit") != "1" || q.Get("date_from") != in.Start {
++					t.Fatalf("unexpected Next query: %s", closed.Next)
++				}
++
++				if clock == 2 && disp == 1 {
++					if !reflect.DeepEqual(closed.Sent, []string{"r1"}) || !reflect.DeepEqual(closed.Manual, []string{"r2"}) || !reflect.DeepEqual(closed.Retry, []string{"r4"}) {
++						t.Fatalf("dispatch=1 unexpected queues: %+v", closed)
++					}
++				}
++				if clock == 2 && disp == 2 {
++					if !reflect.DeepEqual(closed.Sent, []string{"r1"}) || len(closed.Manual) != 0 || !reflect.DeepEqual(closed.Retry, []string{"r2", "r4"}) {
++						t.Fatalf("dispatch=2 unexpected queues: %+v", closed)
++					}
++				}
++			}
++		}
++	}
++}
