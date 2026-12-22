@@ -1,0 +1,450 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var db *sql.DB
+var cache *redis.Client
+var ctx = context.Background()
+var mode = os.Getenv("CONTROL")
+var ttl int64
+
+type Item struct {
+	Sku string
+	Qty int
+}
+type Input struct {
+	Items               []Item
+	Merchant, Order_ID  string
+	Price, Stock, Cents int
+}
+type Order struct {
+	ID, Owner, Merchant, State string
+	Items                      []Item
+	Paid, Paying               bool
+	Amount, Reserved, Refunded int
+	Expires                    int64
+	Refunds                    map[string]int
+}
+type Action struct {
+	Order_ID, Event_Key, Kind, Merchant string
+	Cents                               int
+}
+
+func must(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func enc(v any) []byte                   { b, e := json.Marshal(v); must(e); return b }
+func exec(t *sql.Tx, q string, a ...any) { _, e := t.Exec(q, a...); must(e) }
+func transact(f func(*sql.Tx)) (err error) {
+	for i := 0; i < 100; i++ {
+		opt := &sql.TxOptions{}
+		if mode == "B" {
+			opt.Isolation = sql.LevelSerializable
+		}
+		t, e := db.BeginTx(ctx, opt)
+		if e != nil {
+			return e
+		}
+		err = func() (e error) {
+			defer t.Rollback()
+			defer func() {
+				if x := recover(); x != nil {
+					e = fmt.Errorf("%v", x)
+					if z, ok := x.(error); ok {
+						e = z
+					}
+				}
+			}()
+			f(t)
+			return t.Commit()
+		}()
+		if err == nil {
+			return nil
+		}
+		var p *pq.Error
+		if !errors.As(err, &p) || (p.Code != "40001" && p.Code != "40P01" && p.Code != "23505") {
+			return err
+		}
+		time.Sleep(time.Duration(1+i%10) * time.Millisecond)
+	}
+	return
+}
+func enqueue(t *sql.Tx, o Order, kind, key string, n int) {
+	a := Action{o.ID, o.ID + ":" + kind + ":" + key, kind, o.Merchant, n}
+	exec(t, "INSERT INTO jobs(k,body) values($1,$2) on conflict do nothing", a.Event_Key, string(enc(a)))
+}
+func mutate(t *sql.Tx, id string, fn func(*Order)) {
+	if mode != "B" {
+		exec(t, "select pg_advisory_xact_lock(hashtext($1))", id)
+	}
+	var s string
+	e := t.QueryRow("select body from orders where id=$1", id).Scan(&s)
+	var o Order
+	if e != sql.ErrNoRows {
+		must(e)
+		must(json.Unmarshal([]byte(s), &o))
+	}
+	before := string(enc(o))
+	fn(&o)
+	if o.ID == "" || string(enc(o)) == before {
+		return
+	}
+	if e == sql.ErrNoRows {
+		exec(t, "insert into orders(id,body) values($1,$2)", id, string(enc(o)))
+	} else {
+		exec(t, "update orders set body=$2 where id=$1", id, string(enc(o)))
+	}
+}
+func closeOrder(t *sql.Tx, o *Order) {
+	if o.State != "open" {
+		return
+	}
+	o.State = "closed"
+	for _, x := range o.Items {
+		exec(t, "update stock set n=n+$1 where sku=$2", x.Qty, x.Sku)
+	}
+}
+func reserve(t *sql.Tx, o *Order, k string, n int) {
+	o.Reserved += n
+	o.Refunds[k] = n
+	enqueue(t, *o, "refund", k, n)
+}
+func settle(t *sql.Tx, o *Order) {
+	if !o.Paying || o.Paid {
+		return
+	}
+	if time.Now().UnixMilli() >= o.Expires {
+		closeOrder(t, o)
+	}
+	o.Paid = true
+	if o.State == "closed" {
+		if mode != "late" {
+			reserve(t, o, "auto", o.Amount)
+		}
+	} else {
+		o.State = "paid"
+		enqueue(t, *o, "paid", "once", o.Amount)
+	}
+}
+
+type fault string
+
+func (e fault) Error() string { return string(e) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	respond := func(code int, x any) { w.WriteHeader(code); json.NewEncoder(w).Encode(x) }
+	fail := func(status int, msg string) {
+		respond(status, map[string]string{"code": msg, "request_id": r.Header.Get("X-Request-ID")})
+	}
+	p := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if r.URL.Path == "/healthz" {
+		if db.Ping() != nil {
+			fail(503, "DB")
+			return
+		}
+		respond(200, true)
+		return
+	}
+	var in Input
+	if r.Method != "GET" && json.NewDecoder(r.Body).Decode(&in) != nil {
+		fail(400, "INVALID")
+		return
+	}
+	if len(p) == 3 && p[0] == "admin" && p[1] == "skus" && r.Method == "PUT" {
+		_, e := db.Exec("insert into stock values($1,$2,$3) on conflict do nothing", p[2], in.Price, in.Stock)
+		if e != nil {
+			fail(503, "DB")
+			return
+		}
+		respond(200, true)
+		return
+	}
+	if len(p) == 2 && p[0] == "skus" && r.Method == "GET" {
+		k := p[1]
+		n, err := cache.Get(ctx, "sku:"+k).Int()
+		if err != nil {
+			if db.QueryRow("select n from stock where sku=$1", k).Scan(&n) != nil {
+				fail(404, "MISSING")
+				return
+			}
+			cache.Set(ctx, "sku:"+k, n, 300*time.Millisecond)
+		}
+		respond(200, map[string]int{"stock": n})
+		return
+	}
+	user, key := r.Header.Get("X-User"), r.Header.Get("Idempotency-Key")
+	op, id := "", ""
+	switch {
+	case r.URL.Path == "/orders" && r.Method == "POST":
+		op = "create"
+		id = user + "." + key
+	case r.URL.Path == "/payment-events":
+		op = "event"
+		id = in.Order_ID
+	case len(p) == 2 && p[0] == "orders" && r.Method == "GET":
+		op = "get"
+		id = p[1]
+	case len(p) == 3 && p[0] == "orders" && r.Method == "POST":
+		op = p[2]
+		id = p[1]
+	default:
+		fail(404, "MISSING")
+		return
+	}
+	merchant := op == "confirm" || op == "reject"
+	if merchant && r.Header.Get("X-Merchant") == "" || !merchant && op != "event" && user == "" {
+		fail(401, "AUTH")
+		return
+	}
+	if (op == "create" || op == "refunds") && key == "" {
+		fail(400, "KEY")
+		return
+	}
+	var out Order
+	sort.Slice(in.Items, func(i, j int) bool { return in.Items[i].Sku < in.Items[j].Sku })
+	err := transact(func(t *sql.Tx) {
+		mutate(t, id, func(o *Order) {
+			if op == "create" {
+				if o.ID != "" {
+					if o.Merchant != in.Merchant || !reflect.DeepEqual(o.Items, in.Items) {
+						panic(fault("CONFLICT"))
+					}
+					out = *o
+					return
+				}
+				if len(in.Items) == 0 {
+					panic(fault("INVALID"))
+				}
+				*o = Order{ID: id, Owner: user, Merchant: in.Merchant, State: "open", Items: in.Items, Refunds: map[string]int{}, Expires: time.Now().UnixMilli() + ttl}
+				for _, x := range in.Items {
+					var price int
+					if x.Qty <= 0 {
+						panic(fault("INVALID"))
+					}
+					if mode == "stock" {
+						var left int
+						must(t.QueryRow("select n,price from stock where sku=$1", x.Sku).Scan(&left, &price))
+						if left < x.Qty {
+							panic(fault("OUT_OF_STOCK"))
+						}
+						time.Sleep(100 * time.Millisecond)
+						exec(t, "update stock set n=$2 where sku=$1", x.Sku, left-x.Qty)
+					} else {
+						e := t.QueryRow("update stock set n=n-$2 where sku=$1 and n >= $2 returning price", x.Sku, x.Qty).Scan(&price)
+						if e == sql.ErrNoRows {
+							panic(fault("OUT_OF_STOCK"))
+						}
+						must(e)
+					}
+					o.Amount += price * x.Qty
+				}
+				out = *o
+				return
+			}
+			if o.ID == "" {
+				panic(fault("MISSING"))
+			}
+			if merchant && o.Merchant != r.Header.Get("X-Merchant") || !merchant && op != "event" && user != o.Owner {
+				panic(fault("FORBIDDEN"))
+			}
+			if o.State == "open" && time.Now().UnixMilli() >= o.Expires {
+				closeOrder(t, o)
+			}
+			switch op {
+			case "pay":
+				if !o.Paying && o.State == "open" {
+					o.Paying = true
+					enqueue(t, *o, "debit", "once", o.Amount)
+				}
+			case "event":
+				settle(t, o)
+			case "cancel":
+				if o.State != "open" && o.State != "closed" {
+					panic(fault("CONFLICT"))
+				}
+				closeOrder(t, o)
+			case "refunds":
+				k := "user/" + key
+				if n, ok := o.Refunds[k]; ok {
+					if in.Cents != n {
+						panic(fault("CONFLICT"))
+					}
+					break
+				}
+				if (o.State != "paid" && o.State != "confirmed") || in.Cents <= 0 || o.Reserved+in.Cents > o.Amount {
+					panic(fault("REFUND_EXCEEDED"))
+				}
+				reserve(t, o, k, in.Cents)
+			case "confirm", "reject":
+				if op == "confirm" && o.State == "confirmed" || op == "reject" && o.State == "rejected" {
+					break
+				}
+				if o.State != "paid" {
+					panic(fault("CONFLICT"))
+				}
+				if op == "reject" {
+					o.State = "rejected"
+					if o.Amount > o.Reserved {
+						reserve(t, o, "auto", o.Amount-o.Reserved)
+					}
+					enqueue(t, *o, "rejected", "once", 0)
+				} else {
+					o.State = "confirmed"
+				}
+			case "get":
+			default:
+				panic(fault("INVALID"))
+			}
+			out = *o
+		})
+	})
+	if err != nil {
+		if f, ok := err.(fault); ok {
+			code := 409
+			if f == "MISSING" {
+				code = 404
+			}
+			if f == "FORBIDDEN" {
+				code = 403
+			}
+			fail(code, string(f))
+		} else {
+			fail(503, "DB")
+		}
+		return
+	}
+	status := 200
+	if op == "pay" && !out.Paid || op == "refunds" {
+		status = 202
+	}
+	respond(status, out)
+}
+func send(a Action) bool {
+	url := os.Getenv("MERCHANT_BASE_URL") + "/merchants/" + a.Merchant + "/events"
+	if a.Kind == "debit" || a.Kind == "refund" {
+		url = os.Getenv("WALLET_BASE_URL") + "/wallet/" + a.Kind + "s"
+	}
+	c := http.Client{Timeout: 1100 * time.Millisecond}
+	res, e := c.Post(url, "application/json", bytes.NewReader(enc(a)))
+	if e != nil {
+		return false
+	}
+	defer res.Body.Close()
+	io.Copy(io.Discard, res.Body)
+	return res.StatusCode == 200
+}
+func worker() {
+	for {
+		var s, k string
+		var version int
+		e := db.QueryRow(`update jobs set due=now()+interval '1400 milliseconds',v=v+1
+  where k=(select k from jobs where due<=now() order by due,k for update skip locked limit 1) returning k,body,v`).Scan(&k, &s, &version)
+		if e != nil {
+			time.Sleep(45 * time.Millisecond)
+			continue
+		}
+		var a Action
+		must(json.Unmarshal([]byte(s), &a))
+		if mode == "lease" && version > 1 {
+			a.Event_Key += fmt.Sprint("/", version)
+		}
+		var tx *sql.Tx
+		if mode == "rpc" {
+			tx, _ = db.Begin()
+		}
+		success := send(a)
+		if tx != nil {
+			tx.Rollback()
+		}
+		if !success {
+			continue
+		}
+		transact(func(t *sql.Tx) {
+			res, e := t.Exec("delete from jobs where k=$1 and v=$2", k, version)
+			must(e)
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return
+			}
+			mutate(t, a.Order_ID, func(o *Order) {
+				if a.Kind == "debit" {
+					settle(t, o)
+				}
+				if a.Kind == "refund" {
+					o.Refunded += a.Cents
+					enqueue(t, *o, "refunded", a.Event_Key, a.Cents)
+				}
+			})
+		})
+	}
+}
+func main() {
+	ttl, _ = strconv.ParseInt(os.Getenv("ORDER_TTL_MS"), 10, 64)
+	var err error
+	db, err = sql.Open("postgres", os.Getenv("DATABASE_URL"))
+	must(err)
+	db.SetMaxOpenConns(7)
+	cache = redis.NewClient(&redis.Options{Addr: strings.TrimPrefix(os.Getenv("REDIS_URL"), "redis://")})
+	t, err := db.Begin()
+	must(err)
+	if mode != "ddl" {
+		exec(t, "select pg_advisory_xact_lock(91)")
+	}
+	ddl := `create table if not exists stock(sku text primary key, price int,n int);
+ create table if not exists orders(id text primary key,body text);
+ create table if not exists jobs(k text primary key,body text,due timestamptz default now(),v int default 0);`
+	if mode == "ddl" {
+		ddl = strings.ReplaceAll(ddl, "if not exists ", "")
+	}
+	exec(t, ddl)
+	must(t.Commit())
+	for range 10 {
+		go worker()
+	}
+	go func() {
+		for {
+			rows, e := db.Query("select id from orders where body::jsonb->>'State'='open' and (body::jsonb->>'Expires')::bigint<$1", time.Now().UnixMilli())
+			if e == nil {
+				var ids []string
+				for rows.Next() {
+					var id string
+					rows.Scan(&id)
+					ids = append(ids, id)
+				}
+				rows.Close()
+				for _, id := range ids {
+					transact(func(t *sql.Tx) { mutate(t, id, func(o *Order) { closeOrder(t, o) }) })
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	srv := http.Server{Addr: ":" + os.Getenv("PORT"), Handler: http.HandlerFunc(handle)}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM)
+	go func() { <-stop; srv.Shutdown(ctx) }()
+	if e := srv.ListenAndServe(); e != http.ErrServerClosed {
+		must(e)
+	}
+}

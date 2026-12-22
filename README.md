@@ -1,5 +1,7 @@
 # 后端模型评测
 
+[外卖交易与履约实验 · Gemini Medium 与 High 对照](experiments/takeout-v2/high/REPORT.md) · [Medium 试测](experiments/takeout-v2/medium/REPORT.md) · [离线校准](experiments/takeout-v2/REPORT.md)
+
 **[最新总览与可执行题库（CURRENT.md）](CURRENT.md)**
 
 ## v2.0.1 / v2.0.0 · 2 万行开源定位、跨模块迁移与拆单履约 · 2026-12-22

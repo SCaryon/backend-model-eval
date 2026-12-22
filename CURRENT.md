@@ -1,5 +1,7 @@
 # 当前总览 · v2.0.1
 
+[外卖交易与履约实验 · Gemini Medium 与 High 对照](experiments/takeout-v2/high/REPORT.md) · [Medium 试测](experiments/takeout-v2/medium/REPORT.md) · [离线校准](experiments/takeout-v2/REPORT.md)
+
 ## v2.0.0 新题实验与专题归档
 
 本批实验覆盖万行开源仓库定位、2×2 提示/裁剪消融、4 模块真实 SQLite 在线迁移与 3 进程混部拆单履约，已归档于 `experiments/` 与 `output/`。大体积离线复核 `.zip` 包已通过 [`output/.gitignore`](output/.gitignore) 移出 Git 主分支跟踪（历史快照仍保留于 `v2.0.0` 标签，仅保留旧版清单依赖的 `output/后端模型多档实测-完整包.zip`）。
