@@ -4,7 +4,7 @@
 
 **难度判断为偏易，暂不进入正式比较。** 完整交付达到 10 份以上，按事前门槛判定偏易。本题留作回归用例。若继续测这一类，下一张工单应改变操作之间的依赖关系。
 
-[离线交互报告](index.html) · [评测协议](../../undo/protocol.md) · [公开题面](../../undo/tasks/undo/TASK.md) · [当前题库](../../CURRENT.md)
+[离线交互报告](index.html) · [评测协议](../../archive/undo/protocol.md) · [公开题面](../../archive/undo/tasks/undo/TASK.md) · [当前题库](../../CURRENT.md)
 
 ## 两代 Astra 在同档下的差别
 

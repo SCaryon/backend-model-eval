@@ -26,7 +26,7 @@
 
 ## 3. 线性一致幂等 KV 服务与客户端（`internal/kv`）
 
-- `NewServer(id int, peers int, ep *cluster.Endpoint, persister *cluster.Persister, maxRaftState int) *Server`：构建运行在 Raft 之上的 KV 副本。当 `maxRaftState > 0` 且 `persister.RaftStateSize()` 接近或超过 `maxRaftState` 时，须主动生成真实状态机快照调用 `Compact` 将持久化 Raft 状态压缩至 `2 * maxRaftState` 以内。`(s *Server) HandleClient(op string, req []byte) ([]byte, error)` 处理来自 `Client` 的请求（内部等待单次共识提交时应设合理超时上限并在 `Kill()` 时及时唤醒返回，避免分区期间堆积悬挂协程）；`(s *Server) Kill()` 终止该副本。
+- `NewServer(id int, peers int, ep *cluster.Endpoint, persister *cluster.Persister, maxRaftState int) *Server`：构建运行在 Raft 之上的 KV 副本。当 `maxRaftState > 0` 且 `persister.RaftStateSize()` 接近或超过 `maxRaftState` 时，须主动生成真实状态机快照调用 `Compact` 将持久化 Raft 状态压缩至 `2 * maxRaftState` 以内。`(s *Server) HandleClient(op string, req []byte) ([]byte, error)` 处理来自 `Client` 的请求。请求等待时间须有界，`Kill()` 后未完成的请求须及时返回；`(s *Server) Kill()` 终止该副本。
 - `NewClient(peers int, callKV func(ctx context.Context, server int, op string, req []byte) ([]byte, error)) *Client`：每个 `Client` 实例可并发或顺序调用以下四个操作（`ctx` 到期前自动重试切换可用副本；若 `ctx` 超时或取消则返回 `ctx.Err()`）：
   1. `Get(ctx context.Context, key string) (string, error)`：不存在返回 `"", nil`；
   2. `Put(ctx context.Context, key, value string) error`：覆盖写入；
@@ -35,5 +35,5 @@
 
 ## 4. 正确性与资源预算
 
-- **严格线性一致性（Linearizability）与 Exactly-Once**：在丢包、乱序、任意对称/单向分区（含旧 Leader 被隔离在少数派分区但客户端仍优先连接该旧 Leader）、Leader 频繁崩溃重启与快照截断并发发生时，所有完成操作（含超时未决写操作的合法生效窗口）在实时墙钟顺序下必须存在合法的全局原子线性化顺序；重试不得导致 `Append` 或 `CAS` 重复生效。
-- **收敛与通信预算**：网络正常无分区时，5 节点集群须在 1.5 秒内完成选主；空闲期 1 秒内全集群维持领导权的心跳 RPC 须满足 `4 <= RPCs <= 80`，单组测试不得产生 RPC 风暴或协程泄漏，全程开启 `-race` 零数据竞争。故障测试由两轮分区、单向断链、节点离线、重启和网络恢复组成。每阶段 6 个调用方两两共用客户端，执行 12 次操作，至少成功 1 次，累计至少成功 40 次。
+- **严格线性一致性（Linearizability）与 Exactly-Once**：在丢包、乱序、任意对称/单向分区、Leader 频繁崩溃重启与快照截断并发发生时，所有完成操作（含超时未决写操作的合法生效窗口）在实时墙钟顺序下必须存在合法的全局原子线性化顺序；重试不得导致 `Append` 或 `CAS` 重复生效。
+- **收敛与通信预算**：网络正常无分区时，5 节点集群须在 1.5 秒内完成选主；空闲期 1 秒内全集群维持领导权的心跳 RPC 须满足 `4 <= RPCs <= 80`，单组测试不得产生 RPC 风暴或协程泄漏，全程开启 `-race` 零数据竞争。同一 Client 必须支持多个调用方并发使用。网络故障、节点重启和恢复期间，可达多数派时服务须持续取得进展。

@@ -59,6 +59,7 @@ export function launchAnswer(job,inputs,spawnClient=spawn,suffix=''){
   assert(walk(cwd).every(f=>f.regular),'invalid starter entry')
   const task=fs.readFileSync(join(cwd,'TASK.md'),'utf8')+suffix
   const config=request({...job,task,log,env})
+  if(job.promptHash)assert.equal(config.promptHash,job.promptHash,'prompt mismatch')
   if(spawnClient===spawn)session.authenticate(job.executable)
   const child=session.attach(spawnClient(job.executable,config.args,{cwd,env,stdio:[config.stdin==null?'ignore':'pipe','pipe','pipe'],detached:true}))
   if(config.stdin!==null){child.stdin.on('error',()=>{});child.stdin.end(config.stdin)}

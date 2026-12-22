@@ -53,7 +53,7 @@
 
 ## 哪几张工单继续扩大？
 
-中断恢复达到门槛，追加 45 次开发。共执行 81 次。 [预先冻结的规则](../../workshop/protocol.md)要求先核对原始响应，再按题封存[决定](../../runs/workshop-160/decision.json)。有工具记录不完整或全部未交付的题目不进入扩量。
+中断恢复达到门槛，追加 45 次开发。共执行 81 次。 [预先冻结的规则](../../archive/workshop/protocol.md)要求先核对原始响应，再按题封存[决定](../../runs/workshop-160/decision.json)。有工具记录不完整或全部未交付的题目不进入扩量。
 
 - **交付差**要求相差至少两份，较低档至少两次独立开发在同一业务点连续三轮出错。排除受阻的后续步骤。
 - **测试差**要求 12 份全部交付、12 套正常对照都有效，同一对档位至少两种相邻回退同方向呈现 3/3 对 0/3。零检出只接受三次未触发或触发后仍通过。
@@ -66,7 +66,7 @@
 
 第 1 轮校准，在 `scope-003` 对照公开接口。原工程拒收旧交接条，返回 cursor。独立修复后，从 plum 接上，终点仍为第 1 版。收到第几张，要在所选相册里计算。改页长不应漏掉照片，也不能把后来补拍的照片夹进旧批次。
 
-[原始工单](../../workshop/tasks/migrate/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example migrate`
+[原始工单](../../archive/workshop/tasks/migrate/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example migrate`
 
 项目有 3,273 行 Go。每轮安排 911 个检查点和 2 次从存档重开。普通验收未记录到可单独归因的业务偏差。 相邻回退中，「换页长后剩余数准确」的稳定检出为 11/11。
 
@@ -98,7 +98,7 @@
 
 第 1 轮校准，在 `watermark-011` 对照公开接口。原工程备用机拒绝载入，返回 image。独立修复后，新进程载入成功，保留终端状态。已上屏内容和暂存内容要分开。抢先换展会让观众看到半套作品，丢掉进度则得从头再传。
 
-[原始工单](../../workshop/tasks/restore/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example restore`
+[原始工单](../../archive/workshop/tasks/restore/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example restore`
 
 项目有 3,312 行 Go。每轮安排 1,023 个检查点和 7 次从存档重开。普通验收未记录到可单独归因的业务偏差。 相邻回退中，「增量生效时保留未改的作品」的稳定检出为 8/12。另有 0 份未触发、4 份触发后仍通过。
 
@@ -145,7 +145,7 @@
 
 第 1 轮校准，在 `count-006` 对照公开接口。原工程返回 Rev = 1，Live = 1。独立修复后，Rev = 1，Live = 2。回执记录当时的结果。重送旧单既不能重复登记，也不能用今天的在展数覆盖昨天的回执。
 
-[原始工单](../../workshop/tasks/receipt/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example receipt`
+[原始工单](../../archive/workshop/tasks/receipt/TASK.md)　[输入及响应摘录](../../runs/workshop-160/examples.json)　`bash workshop/local.sh inspect example receipt`
 
 项目有 3,331 行 Go。每轮安排 946 个检查点和 8 次从存档重开。普通验收未记录到可单独归因的业务偏差。 相邻回退中，「失败批次整单回滚」的稳定检出为 6/12。另有 6 份未触发、0 份触发后仍通过。
 
@@ -242,7 +242,7 @@ GPT-6.2 Astra XHigh 第 1 份把交接材料送给两个新进程，分别检查
 | Max | 8 | 8 | 0 | 3 | 3 | 0.48× |
 | Ultra | 8 | 8 | 0 | 3 | 3 | 0.95× |
 
-子进程复核使用 1,920 个容器，完整交付结果发生变化的有 0 份。详情见 [复核方案](../../workshop/relay/README.md) 和 [原判与复核逐份对照](recovery.csv)。
+子进程复核使用 1,920 个容器，完整交付结果发生变化的有 0 份。详情见 [复核方案](../../archive/workshop/relay/README.md) 和 [原判与复核逐份对照](recovery.csv)。
 
 ## 传了 1 页、2 张作品，已收数应该填几？
 
@@ -295,7 +295,7 @@ Neon High 的第 3 份换机续传测试要求拒绝编码里夹有回车或换�
 | `neon-high-migrate-2` | 8/8 | 8/8 | 三轮通过 | 三轮通过 | — |
 | `neon-high-migrate-3` | 对照无效 | 8/8 | 三轮通过 | 三轮通过 | — |
 
-复核共运行 424 个容器。两代记录分别测试 CR、LF。每份提交单独复验原有行为，八种回退的检出仍只依赖原八项。[复核方法与命令](../../workshop/recheck/README.md)　[逐份对照与移植明细](supplement.csv)　[测试源码](https://github.com/SCaryon/backend-model-eval/blob/v1.6.0/runs/workshop-160/submissions/neon-high-migrate-3/files/continuation_test.go.txt#L577)
+复核共运行 424 个容器。两代记录分别测试 CR、LF。每份提交单独复验原有行为，八种回退的检出仍只依赖原八项。[复核方法与命令](../../archive/workshop/recheck/README.md)　[逐份对照与移植明细](supplement.csv)　[测试源码](https://github.com/SCaryon/backend-model-eval/blob/v1.6.0/runs/workshop-160/submissions/neon-high-migrate-3/files/continuation_test.go.txt#L577)
 
 ## 两项复核后，升档的比较有变化吗？
 
@@ -425,6 +425,6 @@ bash workshop/local.sh inspect example restore
 bash workshop/local.sh inspect astra63-low-migrate-1 files
 ```
 
-源码仓库用 check，完整 ZIP 用 full。两者都不会发起模型请求或启动容器。[运行说明](../../workshop/README.md)　[冻结输入](../../runs/workshop-160/inputs.json)　[归档索引](../../runs/workshop-160/index.json)　[前版报告](../lab-150/README.md)
+源码仓库用 check，完整 ZIP 用 full。两者都不会发起模型请求或启动容器。[运行说明](../../archive/workshop/README.md)　[冻结输入](../../runs/workshop-160/inputs.json)　[归档索引](../../runs/workshop-160/index.json)　[前版报告](../lab-150/README.md)
 
 冻结输入 SHA-256　`897985692b580caef99914a42cab56bcb76210a3b5694a03d496aca72bef37a3`

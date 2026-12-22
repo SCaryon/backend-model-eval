@@ -6,17 +6,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+from registry import CONTROLS
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-TASKS = {"ledger-audit": 4, "csms-ghost": 3, "lsm-quant": 4, "raft-kv": 4}
 IMAGE = "golang:1.24.3-bookworm@sha256:29d97266c1d341b7424e2f5085440b74654ae0b61ecdba206bc12d6264844e21"
 
 
 def task_dir(key):
-    if key not in TASKS:
+    if key not in CONTROLS:
         raise ValueError(f"未知工单 {key}")
     return HERE.parent / key
 
@@ -114,35 +113,3 @@ def reference(key, work):
         (work / "internal/audit/auditor.go").write_text(literal("REF_AUDITOR_GO"))
     else:
         (work / "internal/engine/engine.go").write_text(literal("TRUE_LSM_REF_GO"))
-
-
-def judge(key, dest, frozen):
-    """Score sealed files. An unavailable judge is not a zero score."""
-    folder = task_dir(key)
-    submission = dest / "submission"
-    if fingerprint(key) != frozen or file_tree(submission) != read(dest / "files.json"):
-        raise ValueError("封存后工单或交付文件发生变化")
-    path = dest / "grade.json"
-    if path.exists():
-        raise FileExistsError(path)
-    proc = subprocess.run(
-        [sys.executable, "-B", "-I", str(folder / "grade.py"), str(submission),
-         "--docker", "--out", str(path)], cwd=folder, capture_output=True, text=True, timeout=1200)
-    if not path.is_file() or proc.returncode not in (0, 1):
-        raise RuntimeError("评分程序异常退出 " + proc.stderr[-600:])
-    report = read(path)
-    if proc.returncode != int(not report["passed"]):
-        raise ValueError("裁判退出状态与评分不一致")
-    errors = [v for k, v in report.get("diagnostics", {}).items() if k.endswith("Stderr") and v]
-    if any("docker:" in e.lower() or "error response from daemon" in e.lower() for e in errors):
-        raise RuntimeError("Docker 运行异常 " + " ".join(errors)[-450:])
-    if not report["passed"]:
-        docker_ready()
-    if fingerprint(key) != frozen or file_tree(submission) != read(dest / "files.json"):
-        raise ValueError("验收时工单或交付文件发生变化")
-    points = report.get("level", report.get("tier"))
-    if type(points) is not int or not 0 <= points <= TASKS[key]:
-        raise ValueError("裁判未返回有效档位")
-    return {"status": "AC" if report["passed"] else "FAIL", "points": points,
-            "failed": [name for name, ok in report["checks"].items() if not ok],
-            "benchmark": report.get("benchmark")}

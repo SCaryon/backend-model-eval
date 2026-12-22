@@ -6,7 +6,7 @@
 
 **维护时要留意的地方**　GPT-6.2 Astra Low 的 3 份通知实现都正确送达。另在副本中模拟跨商户同号漏投，每份重复 3 次，9 次都未被新增测试发现。此项只衡量这批测试对特定回归的反应，不计入主验收。 [查看测试复核](#regression-tests)
 
-[下载交互报告、PDF 与完整证据包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.3.0) · [可打印 PDF](../../output/pdf/后端模型评测-v1.3.0.pdf) · [全档表](comparison.csv) · [每次开发](attempts.csv) · [原始规则](../../field/protocol.md) · [验收复核](../../field/README.md)
+[下载交互报告、PDF 与完整证据包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.3.0) · [可打印 PDF](../../output/pdf/后端模型评测-v1.3.0.pdf) · [全档表](comparison.csv) · [每次开发](attempts.csv) · [原始规则](../../archive/field/protocol.md) · [验收复核](../../archive/field/README.md)
 
 ## 按工作目标选档位
 
@@ -73,7 +73,7 @@
 | 快照与即时撤回 | 9 | 513/513 | 8 | 4 | 2 | 5 |
 | 并发读 | 97 | 5529/5529 | 97 | 12 | 47 | 0 |
 
-**翻页示例**　用 W112 的游标继续请求 W115。两页之间有作品被删除、改为仅自己可见，另有作品修改了类型。按旧快照续页应返回 w004、w012、w013、w016。若不检查即时撤回，会多返回 w007 和 w008。若用最新类型筛选旧卡片，则错误地收进 w005。 [对照程序](../../field/control/source.mjs) · [查看每次请求的方法](../../field/README.md)
+**翻页示例**　用 W112 的游标继续请求 W115。两页之间有作品被删除、改为仅自己可见，另有作品修改了类型。按旧快照续页应返回 w004、w012、w013、w016。若不检查即时撤回，会多返回 w007 和 w008。若用最新类型筛选旧卡片，则错误地收进 w005。 [对照程序](../../archive/field/control/source.mjs) · [查看每次请求的方法](../../archive/field/README.md)
 
 ## 局部故障下的表现
 
@@ -101,7 +101,7 @@
 
 双商户故障下，19 档健康 P95 的档位中位数在 319.8 至 333.6 毫秒之间，差距只有 13.8 毫秒。GPT-6.2 Astra Ultra 的故障商户恢复中位数最短，为 397.4 毫秒。两项指标衡量不同的等待，不宜把几毫秒的顺序解释为稳定优势。
 
-另将 12369 个作品响应逐条与参考实现的实际返回做结构化比较，全部一致。游标仅比较有无及后续翻页结果。[独立复算脚本](../../field/report/crosscheck.mjs)
+另将 12369 个作品响应逐条与参考实现的实际返回做结构化比较，全部一致。游标仅比较有无及后续翻页结果。[独立复算脚本](../../archive/field/report/crosscheck.mjs)
 
 ## 升档与返工信号
 
@@ -143,9 +143,9 @@
 | 商户通知 | 忽略下游等待时间 | 49 | 2 | 4 | 0 | 2 |
 | 商户通知 | 取消错误被吞掉 | 53 | 0 | 4 | 0 | 0 |
 
-跳过旧测试。对照与每个变体各运行三次，三次均观察到偏差且有共同失败测试和断言行才算检出。未触发也可能是直接测试内部方法造成。共 1710 次提交测试执行、30 次手写正例执行。[逐条断言](tests.csv) · [完整方法](../../field/diagnostic/README.md)
+跳过旧测试。对照与每个变体各运行三次，三次均观察到偏差且有共同失败测试和断言行才算检出。未触发也可能是直接测试内部方法造成。共 1710 次提交测试执行、30 次手写正例执行。[逐条断言](tests.csv) · [完整方法](../../archive/field/diagnostic/README.md)
 
-原脚本写入结果后，因 JSON 省略空的原因字段而未通过内存对象比较。保留冻结代码与全部记录。使用 `node field/check-diagnostic.mjs` 独立复算，汇总与原文件逐字节一致。[复核入口与说明](../../field/README.md#复核新增测试的三次结果)
+原脚本写入结果后，因 JSON 省略空的原因字段而未通过内存对象比较。保留冻结代码与全部记录。使用 `node field/check-diagnostic.mjs` 独立复算，汇总与原文件逐字节一致。[复核入口与说明](../../archive/field/README.md#复核新增测试的三次结果)
 
 ### 从测试源码看漏检
 
@@ -153,9 +153,9 @@
 
 **两页都测了，却没发现只返回第一类。** GPT-6.2 Astra High 的第 2 份作品测试在首页把照片写在首位，翻页时又把视频放在首位。每一页恰好都只期待第一类。另一个全类型请求只使用了返回的游标。副本丢掉其他类型后，三次测试仍通过。可补一条单页同时包含照片和视频的断言，再交换类型顺序核对结果。 [阅读测试](../../runs/field-130/submissions/astra62-high-works-2/files/works/filter_test.go.txt#L89) · [三次原始记录](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/astra62-high-works-2/)
 
-**怎样补测试。** [作品对照](../../field/diagnostic/works_fixture_test.go.txt#L30)让两条视频和一张照片同时命中，少了照片就从三条变成两条。[通知对照](../../field/diagnostic/relay_fixture_test.go.txt#L30)核对两家商户同号消息的实际回调次数。这两个手写对照在相应变更下各三次都触发断言，未修改模型交付。
+**怎样补测试。** [作品对照](../../archive/field/diagnostic/works_fixture_test.go.txt#L30)让两条视频和一张照片同时命中，少了照片就从三条变成两条。[通知对照](../../archive/field/diagnostic/relay_fixture_test.go.txt#L30)核对两家商户同号消息的实际回调次数。这两个手写对照在相应变更下各三次都触发断言，未修改模型交付。
 
-以下命令只读取已封存的记录。[对照复核方法](../../field/README.md#两个可以直接对照的案例)
+以下命令只读取已封存的记录。[对照复核方法](../../archive/field/README.md#两个可以直接对照的案例)
 
 ```sh
 bash field/local.sh inspect astra62-low-relay-1 diagnostic collision
@@ -207,7 +207,7 @@ bash field/local.sh inspect ref-works diagnostic union
 | [carbon-medium-relay-3](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/carbon-medium-relay-3/) | 忽略下游等待时间 | 6 / 6 / 6 | 失败 / 通过 / 失败 |
 | [carbon-low-relay-3](https://github.com/SCaryon/backend-model-eval/tree/v1.3.0/runs/field-diagnostics/carbon-low-relay-3/) | 跨商户同号漏投 | — / — / — | 超时 / 超时 / 超时 |
 
-例如 [Neon Low 通知第 2 次](../../runs/field-130/submissions/neon-low-relay-2/files/relay/relay_test.go.txt#L139) 在三轮中都出现了提前重试，只有第三轮触发了第 139 行的时间断言。[查看复核命令](../../field/README.md#复核新增测试的三次结果)
+例如 [Neon Low 通知第 2 次](../../runs/field-130/submissions/neon-low-relay-2/files/relay/relay_test.go.txt#L139) 在三轮中都出现了提前重试，只有第三轮触发了第 139 行的时间断言。[查看复核命令](../../archive/field/README.md#复核新增测试的三次结果)
 
 [Neon High 通知第 2 次](../../runs/field-130/submissions/neon-high-relay-2/files/relay/run_test.go.txt#L479) 的取消测试等到四次回调启动才发出取消。在跨商户同号漏投的副本里，六家商户使用同一个 ID，余下回调被跳过，三轮都在这里超时。此前虽已有断言报错，仍缺少完整结束记录，故列待复核。
 
@@ -243,7 +243,7 @@ bash field/local.sh inspect ref-works diagnostic union
 
 ## 每份源码与运行记录
 
-以下链接指向每次独立开发。源码变更以 .go.txt 保存，未改部分见[作品服务](../../field/tasks/works/)与[通知服务](../../field/tasks/relay/)。独立验收记录以压缩 JSON 保存。
+以下链接指向每次独立开发。源码变更以 .go.txt 保存，未改部分见[作品服务](../../archive/field/tasks/works)与[通知服务](../../archive/field/tasks/relay)。独立验收记录以压缩 JSON 保存。
 
 <a id="astra63-low"></a>
 

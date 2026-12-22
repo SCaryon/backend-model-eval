@@ -1,0 +1,75 @@
+"""Run the frozen contest gates on sealed submissions only. No model access."""
+import contextlib,fcntl,subprocess,sys
+from pathlib import Path
+from engine import ROOT, read, write
+
+key, directory = sys.argv[1:]
+d = Path(directory)
+src=Path('experiments',{'coupon-chaos':'coupon-chaos','takeout':'takeout-v2'}[key]).resolve()
+sys.path.insert(0,str(src))
+import build
+build.work.mkdir(parents=True,exist_ok=True)
+stages=['basic','chaos','performance'] if key=='coupon-chaos' else ['basic','late','takeover','performance']
+submission=d/'submission'
+checks={}
+gates={}
+audit=[]
+diagnostics={}
+def finish():
+    result=dict(passed=all(checks.values()) and not audit,points=sum(gates.values()),maximum=len(stages)+1,checks=checks,audit={'violations':audit},diagnostics=diagnostics,phases=gates)
+    write(d/'native.json',result)
+    print('end',gates,flush=True)
+    sys.exit(0)
+def rejected(reason):
+    print('build rejected',reason)
+    checks['build']=False
+    diagnostics['build']=reason
+    finish()
+def phase(name):
+    dest=d/(name+'.json')
+    if not dest.exists():
+        print('begin',name,flush=True)
+        if name=='self':
+            with (d/'test.log').open('w') as out:
+                p=subprocess.run([sys.executable,'-B','dev.py',str(submission)],stdout=out,stderr=subprocess.STDOUT,cwd=src,timeout=430)
+            if p.returncode:
+                msg=(d/'test.log').read_text(errors='replace')
+                if ('returned non-zero exit status 1.' not in msg and 'returned non-zero exit status 2.' not in msg) or 'Error response from daemon' in msg:raise RuntimeError('dev.py execution error')
+            write(dest,{'checks':{'race':p.returncode==0},'code':p.returncode})
+        else:
+            with (ROOT/'.local/bench-performance.lock').open('a') if name=='performance' else contextlib.nullcontext() as lock:
+                if lock:fcntl.flock(lock,fcntl.LOCK_EX)
+                result=build.trial('candidate',name,binary)
+                write(dest,result)
+    result=read(dest)
+    if not result['checks']:raise RuntimeError('empty phase '+name)
+    if result.get('interrupted'):
+        review=d/('review-'+name)/'evidence.json'
+        if not review.exists():raise RuntimeError('phase interrupted '+name)
+        report=read(review)
+        assert report['original']==report['review']==result and result['checks']['phaseComplete'] is False
+        assert len(report['runs'])==2 and all('AssertionError' in item['basicTrace'] for item in report['runs'])
+        diagnostics['review.'+name]=report
+    assert all(isinstance(x,bool) for x in result['checks'].values()),name
+    for n,v in result['checks'].items():checks[name+'.'+n]=v
+    gates[name]=all(result['checks'].values())
+    diagnostics[name]=result.get('metrics',{})
+    print('done',name,gates[name],flush=True)
+try:
+    if not (d/'binary').exists():
+        binary=build.build(submission)
+        (d/'binary').write_text(str(binary))
+    else:binary=Path((d/'binary').read_text())
+except subprocess.CalledProcessError as exc:
+    if exc.returncode in (1,2):rejected('离线编译失败')
+    raise
+except (ValueError,FileNotFoundError) as exc:
+    if isinstance(exc,FileNotFoundError) and not str(exc.filename).startswith(str(submission)+'/'):raise
+    audit.append(str(exc).replace(str(submission)+'/','')[:160])
+    rejected('交付检查未通过')
+checks['build']=True
+checks['README']=(submission/'README.md').is_file() and bool((submission/'README.md').read_bytes().strip())
+checks['tests']=any('vendor' not in p.relative_to(submission).parts for p in submission.rglob('*_test.go'))
+for step in [*stages[:-1],'self','performance']:phase(step)
+gates['self'] &= checks['README'] and checks['tests']
+finish()

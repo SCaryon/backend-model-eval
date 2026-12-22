@@ -12,17 +12,17 @@
 
 | 工单与必要条件 | 6.2 Medium 另验 | 6.2 High 另验 | 同题四份代码的业务表现 |
 |---|---|---|---|
-| [现场占用](../../v19/observe/ord3.go.txt)，状态、事件和到期处理 | [通过](../../runs/field-190/diagnostic/3b5ff174662652.json.gz) | [通过](../../runs/field-190/diagnostic/074ee597b17aa1.json.gz) | 4/4 |
-| [离线履约](../../v19/observe/ord4.go.txt)，合作方关联、会话终态和 50 条边界 | [通过](../../runs/field-190/diagnostic/a6fbed1ba27d31.json.gz) | [通过](../../runs/field-190/diagnostic/7be64b3a940293.json.gz) | 4/4 |
-| [预览续页](../../v19/observe/exp3.go.txt)，同名同 ID、重试及两套接口 | [通过](../../runs/field-190/diagnostic/2f91bf422a1a65.json.gz) | [通过](../../runs/field-190/diagnostic/2c99dbb2d12ff1.json.gz) | 4/4 |
+| [现场占用](../../archive/v19/observe/ord3.go.txt)，状态、事件和到期处理 | [通过](../../runs/field-190/diagnostic/3b5ff174662652.json.gz) | [通过](../../runs/field-190/diagnostic/074ee597b17aa1.json.gz) | 4/4 |
+| [离线履约](../../archive/v19/observe/ord4.go.txt)，合作方关联、会话终态和 50 条边界 | [通过](../../runs/field-190/diagnostic/a6fbed1ba27d31.json.gz) | [通过](../../runs/field-190/diagnostic/7be64b3a940293.json.gz) | 4/4 |
+| [预览续页](../../archive/v19/observe/exp3.go.txt)，同名同 ID、重试及两套接口 | [通过](../../runs/field-190/diagnostic/2f91bf422a1a65.json.gz) | [通过](../../runs/field-190/diagnostic/2c99dbb2d12ff1.json.gz) | 4/4 |
 
-全部 24 份都通过了含自测、业务断言、保留的既有回归和竞态检查。验收范围见[执行协议](../../v19/protocol.md)。这不代表没有其他缺陷，也不代表已能维护原项目的全部代码。
+全部 24 份都通过了含自测、业务断言、保留的既有回归和竞态检查。验收范围见[执行协议](../../archive/v19/protocol.md)。这不代表没有其他缺陷，也不代表已能维护原项目的全部代码。
 
 ## 新增的测试能否证明旧版有问题
 
 23 份新增测试放回旧版后触发了失败，另一份无法移植。6.2 High 在分页测试中引用新加的 `previewOffsetPrefix`，旧版两个包均无法编译该项测试。它在提交版能跑，不能从编译失败推断检出了重复翻页。[新增测试](../../runs/field-190/submissions/astra62-high-exp3-1/files/catalog/internal/server/openapi/v1/preview_pagination_test.go.txt) · [编译记录](../../runs/field-190/diagnostic/2c99dbb2d12ff1.json.gz)
 
-首次旧版移植时 Docker 的简略输出只给出构建失败。用相同镜像、目标和源码展开构建日志后证实了缺失符号。诊断路径补充了此类报错的记录，原判脚本未改。另在新目录复跑了该提交和一份已读回执提交，两者都与封存结果一致。[复跑命令](../../v19/report/README.md)
+首次旧版移植时 Docker 的简略输出只给出构建失败。用相同镜像、目标和源码展开构建日志后证实了缺失符号。诊断路径补充了此类报错的记录，原判脚本未改。另在新目录复跑了该提交和一份已读回执提交，两者都与封存结果一致。[复跑命令](../../archive/v19/report/README.md)
 
 ## 今天怎么选
 
@@ -37,6 +37,6 @@
 
 - 限定修改包、签名已适配、可见替身和明确约定都缩小了搜索空间。两张预约工单属于同一项目，公开的合并内容可能已被模型见过。
 - 最高只观察到能完成这些具体工作，包括保留最近 50 个结束记录、乱序补报、分页输出与中途读失败。没有 L1、L2 样本，每个候选等级只有三题，不能据此说已稳定达到 L4。
-- 下一轮先固定机器生成物的处理规则，把交付目录规范和业务验收分列。保留这六张作历史回归，再选择未公开的跨包工单，要求定位根因、协调存量数据和新旧入口、验证失败后的恢复，用原始工程边界复测。让维护者在不知道模型的情况下记录能否合并和必须返工的分钟数。[正式样本设计](../../v19/report/sampling.md)
+- 下一轮先固定机器生成物的处理规则，把交付目录规范和业务验收分列。保留这六张作历史回归，再选择未公开的跨包工单，要求定位根因、协调存量数据和新旧入口、验证失败后的恢复，用原始工程边界复测。让维护者在不知道模型的情况下记录能否合并和必须返工的分钟数。[正式样本设计](../../archive/v19/report/sampling.md)
 
 [交互页](index.html) · [报告](README.md) · [逐份记录](trials.csv) · [原始判决](../../runs/field-190/anonymous.json) · [目录复核](../../runs/field-190/residue.json)

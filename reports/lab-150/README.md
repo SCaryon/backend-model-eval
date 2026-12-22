@@ -2,7 +2,7 @@
 
 v1.5.0 ｜ 2026-12-17 ｜ 本地合成工程，真实模型开发与验收 ｜ [返回项目](../../README.md)
 
-[下载离线交互报告](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/dashboard-v1.5.0.html)　[下载印刷版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/benchmark-v1.5.0.pdf)　[完整证据包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.5.0)　[工单](../../lab/desk/TASK.md)　[试跑协议](../../lab/protocol.md)　[离线复算](../../lab/README.md)
+[下载离线交互报告](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/dashboard-v1.5.0.html)　[下载印刷版](https://github.com/SCaryon/backend-model-eval/releases/download/v1.5.0/benchmark-v1.5.0.pdf)　[完整证据包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.5.0)　[工单](../../archive/lab/desk/TASK.md)　[试跑协议](../../archive/lab/protocol.md)　[离线复算](../../archive/lab/README.md)
 
 ## 跨模块排障，四档都交付了
 
@@ -47,7 +47,7 @@ v1.5.0 ｜ 2026-12-17 ｜ 本地合成工程，真实模型开发与验收 ｜ [
 | Gemini 4 Neon Low | 0/3 | 0/3 | 0/3 | 11/36 | 3 / 3 / 5 |
 | Gemini 4 Neon High | 3/3 | 0/3 | 0/3 | 21/36 | 7 / 7 / 7 |
 
-旧格式的相册栏是 null 时，6 份正确拒绝。新格式缺少 Base 时，3 份正确拒绝。两项都过的有 3 份。每种问题记录前后都夹有合法记录，所有实现均能继续读取合法记录。 [两项原始判定](cursors.csv)　[纠错与追加协议](../../lab/extra/README.md)
+旧格式的相册栏是 null 时，6 份正确拒绝。新格式缺少 Base 时，3 份正确拒绝。两项都过的有 3 份。每种问题记录前后都夹有合法记录，所有实现均能继续读取合法记录。 [两项原始判定](cursors.csv)　[纠错与追加协议](../../archive/lab/extra/README.md)
 
 | 相邻故障 | Astra Low | Astra High | Neon Low | Neon High | 稳定检出份数 |
 | --- | --- | --- | --- | --- | --- |
@@ -117,13 +117,13 @@ Neon High 第 3 份的[并发读取](https://github.com/SCaryon/backend-model-ev
 - **旧链接再现**覆盖 300 件作品、256 版历史和 32 个同时启动的读取方，复核撤回后再发布、成员进出、缓存、分页和导出。
 - **订阅切换**保留 15 代正在收尾的旧会话，继续注册第 16 代。另外分别核对 2,000 次投递和 64 个发送方与停止、退出的并发结果。
 
-[完整扩展规则](../../lab/extension.md)　[24 份原始摘要与复测](extension.csv)　[冻结记录](../../runs/lab-150/extension-plan.json)
+[完整扩展规则](../../archive/lab/extension.md)　[24 份原始摘要与复测](extension.csv)　[冻结记录](../../runs/lab-150/extension-plan.json)
 
 ## 这组证据能说明什么
 
 12 份提交都改了手写对照涉及的 5 个文件，另有 6 份修改了游标解析。现场记录逐一提到了六类症状。项目总行数增加后，故障位置仍然集中。
 
-- [起始工程](../../lab/desk)共 3260 行 Go，非测试代码 3054 行。其中 20 个文件的 1885 行实现可改。手写对照修改的 5 个既有文件共 495 行，另有观测计数代码。文件总长不能直接代表定位难度。
+- [起始工程](../../archive/lab/desk)共 3260 行 Go，非测试代码 3054 行。其中 20 个文件的 1885 行实现可改。手写对照修改的 5 个既有文件共 495 行，另有观测计数代码。文件总长不能直接代表定位难度。
 - 一份作答在三轮普通验收中各有 823 个检查点、1,133 个观测。并发组的一处检查点可包含多个响应。另跑一次竞态版。0 份报告了数据竞争。没有报告也不能排除其他调度下的问题。
 - 新工单使用 61 个容器做校准，312 个做正式验收。旧题分别 48 个和 96 个。补充诊断分别 70 个和 732 个。合计 1319 次独立容器运行。每份完整新提交包含一次自测、三轮普通、一次竞态和 21 次初次移植。追加 4 次格式验收和 57 次移植。计数按整套测试记录，定位到同一断言是支持性证据，不能单凭行号证明因果。
 - 暂未引入真实数据库、多实例、跨进程恢复或额外模型。下一轮可用同一项目设计多张相互独立的工单。把相邻场景和正常格式对照在开发前固定，保留完整产品约定，现场记录只给一条实际业务链路。

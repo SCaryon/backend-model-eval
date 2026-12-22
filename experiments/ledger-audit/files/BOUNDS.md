@@ -22,132 +22,96 @@ func (a *Auditor) Audit(ctx context.Context, snap Snapshot) ([]OrderFinding, err
 
 ---
 
-## 2. 切批截面过滤、幂等去重与短路判定
+## 2. 切批与输出
 
-给定 `snap.CutoffUnixMs` 与非负容忍窗口 `snap.MaxInFlightMs`（`>= 0`）：
+只计时间不晚于 `CutoffUnixMs` 的记录。下文“在途”指切批时刻减所列起算时刻不超过 `MaxInFlightMs`（非负，含等号）。在途仅豁免相应延迟。
 
-1. **切批时间截面（Cutover Horizon）**：
-   - 本次审计仅考察发生在 **`<= CutoffUnixMs`** 的事件截面：
-     - `ChannelBill` 中所有 `OccurredAtMs > CutoffUnixMs` 的记录直接剔除忽略；
-     - `Settlements` 中所有 `SettledAtMs > CutoffUnixMs` 的记录直接剔除忽略；
-     - 订单内 `Refunds` 中所有 `RequestedAtMs > CutoffUnixMs` 的退款申请直接剔除忽略。
-   - 对 `Orders` 中 `CreatedAtMs > CutoffUnixMs` 的未来订单头记录，在切批截面预处理时直接剔除忽略（若该 `OrderID` 在 `<= CutoffUnixMs` 存在渠道或清分流水，因无切批内有效 `OrderRecord`，将按下方 **`FlagOrphan`** 判定）。
-   - 若切批截面内（`CreatedAtMs <= CutoffUnixMs`）的 `Orders` 出现 `OrderID == ""` 或同一个 `OrderID` 存在多条字段不完全一致的订单头记录，按 **`FlagIdempotencyConflict`** 处理（仅当所有标量字段、`Items` 切片以及剔除 `RequestedAtMs > CutoffUnixMs` 后的切批内 `Refunds` 列表含单内 `Lines` 按原始切片顺序逐项完全相等时，幂等合并为 1 条）。
+| 记录 | 时间 | 唯一标识 |
+|---|---|---|
+| 订单 | CreatedAtMs | OrderID |
+| 订单内退款 | RequestedAtMs | 见退款规则 |
+| 渠道 | OccurredAtMs | ChannelTxnID 与 Kind 的组合 |
+| 清分 | SettledAtMs | SettleID |
 
-2. **流水幂等去重与篡改冲突（`FlagIdempotencyConflict`）**：
-   - 切批截面内（`OccurredAtMs <= CutoffUnixMs`）的 `ChannelEntry` 以 `(ChannelTxnID, Kind)` 为唯一幂等键（`ChannelTxnID == ""` 亦视为幂等冲突）：
-     - 若多条记录具有相同的 `(ChannelTxnID, Kind)` 且 `(OrderID, RefundID, RefChannelTxnID, AmountCents, OccurredAtMs)` 完全一致，视为网关重复回调，**仅计 1 次**；
-     - 若相同的 `(ChannelTxnID, Kind)` 出现上述任一字段不一致（含跨两个不同 `OrderID` 复用同一幂等键），涉及的每个 `OrderID` 均置 `FlagIdempotencyConflict`。
-   - 切批截面内（`SettledAtMs <= CutoffUnixMs`）的 `MerchantSettlement` 以 `SettleID` 为唯一幂等键（`SettleID == ""` 亦视为幂等冲突）：
-     - 完全一致的重复记录**仅计 1 次**；任意字段不一致（含跨 `OrderID` 复用），涉及的每个 `OrderID` 均置 `FlagIdempotencyConflict`。
+订单、渠道和清分各自按上表认定重复。标识相同且全部字段相同只计一次。订单比较包含原顺序的 Items、切批内 Refunds 及其 Lines。标识中的 ID 为空或同标识内容不同，涉及的全部订单标记 `FlagIdempotencyConflict`。渠道和清分标识跨订单唯一。退款申请不适用上述合并规则。
 
-3. **孤儿资金（`FlagOrphan`）与短路输出规则**：
-   - **孤儿判定**：某 `OrderID` 在切批截面内存在至少一条 `ChannelEntry` 或 `MerchantSettlement`，但在 `Orders` 中不存在 `CreatedAtMs <= CutoffUnixMs` 的 `OrderRecord`，则置 `FlagOrphan`。
-   - **客观净额计算**：对未触发 `FlagIdempotencyConflict` 的 `OrderID`，其 `OrderFinding` 中的两个客观净额严格定义为切批截面内**幂等去重后**已知枚举流水的代数和（不做金额/关联/时序合法性过滤；未知 `Kind` 记录不计入净额代数和）：
-     - `ChannelNetCents` = $\sum_{\text{CAPTURE}} \text{AmountCents} - \sum_{\text{AUTO\_REVERSAL}} \text{AmountCents} - \sum_{\text{REFUND}} \text{AmountCents}$
-     - `MerchantNetCents` = $\sum_{\text{CREDIT}} \text{NetAmountCents} - \sum_{\text{DEBIT}} \text{NetAmountCents}$
-   - **短路规则**：
-     - 若某 `OrderID` 触发了 `FlagIdempotencyConflict`，其去重净额不可信，`OrderFinding` 强制置 `ChannelNetCents = 0, MerchantNetCents = 0`，且 `Flags` 仅保留 `FlagIdempotencyConflict`（若同时满足孤儿条件则为 `FlagOrphan | FlagIdempotencyConflict`），**不再求值**其余 4 个业务标志位。
-     - 若某 `OrderID` 未触发幂等冲突但触发了 `FlagOrphan`，其 `Flags` **仅置 `FlagOrphan`**（并填入上述客观净额），**不再求值**其余 4 个业务标志位。
+有渠道或清分流水却无切批内订单的，标记 `FlagOrphan`。以上两标志可并存，任一成立时不输出其他标志。冲突订单的两个净额均为零。其余订单（含孤儿）按去重后的实际流水计算，包含违规记录，未知类型不计入。
 
----
+- `ChannelNetCents` 为 CAPTURE 金额之和减 AUTO_REVERSAL 和 REFUND 金额之和，均取 AmountCents。
+- `MerchantNetCents` 为 CREDIT 与 DEBIT 的 NetAmountCents 合计之差。
 
-## 3. 单件分摊、部分退货 FIFO 游标与清分手续费公式
+其他订单独立核对下述四类规则，违反哪类就按位或合入对应标志。无异常不输出。
 
-对存在切批内有效 `OrderRecord` 且无幂等冲突的订单，所有输入订单商品明细均满足 `len(Items) > 0`、每行 `Qty >= 1`、`UnitPriceCents >= 1`、`MerchantCouponCents >= 0`、`PlatformSubsidyCents >= 0`、`0 <= FeeRateBps <= 3000`，且设商品总原价 $G = \sum (\text{Qty}_i \times \text{UnitPriceCents}_i)$，满足 $1 \le G \le 10^9$（`int64` 乘法无溢出）及 $M + S \le G$（其中 $M = \text{MerchantCouponCents}$，$S = \text{PlatformSubsidyCents}$）。
-- 用户应付实付总额：$U_{\text{due}} = G - M - S \ge 0$
-- 商户含补贴总结算基数：$B = G - M = U_{\text{due}} + S \ge 0$
+## 3. 金额口径（分）
 
-### 3.1 两级剩余池逐件分摊公式（恒非负且严格守恒）
-将 `Items` 按下标 `0 .. len(Items)-1` 顺序、每行展开为 `Qty` 个独立单件，共 $N = \sum \text{Qty}_i$ 个单件，单件原价序列为 $p_0, p_1, \dots, p_{N-1}$。
-初始化剩余池：$G_{\text{rem}} = G$，$M_{\text{rem}} = M$，$D_{\text{rem}} = M + S$。对 $u = 0, 1, \dots, N-1$ 依次计算：
-1. 本件总折扣：$d_u = \lfloor \frac{D_{\text{rem}} \times p_u}{G_{\text{rem}}} \rfloor$，本件用户实付：$u_u = p_u - d_u$；
-2. 本件商户券与平台补贴：若 $D_{\text{rem}} == 0$，则 $m_u = 0, s_u = 0$；否则 $m_u = \lfloor \frac{M_{\text{rem}} \times d_u}{D_{\text{rem}}} \rfloor$，$s_u = d_u - m_u$；
-3. 本件商户结算基数：$b_u = p_u - m_u = u_u + s_u$；
-4. 更新剩余池：$G_{\text{rem}} \leftarrow G_{\text{rem}} - p_u$，$D_{\text{rem}} \leftarrow D_{\text{rem}} - d_u$，$M_{\text{rem}} \leftarrow M_{\text{rem}} - m_u$。
+商品行非空，Qty 和 UnitPriceCents 均为正整数。总原价 G 为各行数量乘单价之和，范围 1 至 10⁹。商户券 M（MerchantCouponCents）、平台补贴 S（PlatformSubsidyCents）均非负，M + S ≤ G。用户应付 U = G − M − S，商户结算基数 B = G − M。FeeRateBps 取值为 0 至 3000（含两端）。
 
-每个商品行 `idx` 拥有其展开后的 `Items[idx].Qty` 个单件及从 `0` 开始的 **FIFO 退货游标**。
+按 Items 原有行序，每行 Qty 件。对原价为 p 的一件，G′、D′、M′ 分别为 G、M + S、M 扣除前面各件对应原价、折扣、商户券后的余额。
 
-### 3.2 技术服务费四舍五入与累计退货扣回公式
-给定任意商户有效结算基数 $X \ge 0$，平台应收技术服务费采用整数四舍五入（Half-Up）：
-$$F_{\text{keep}}(X) = \left\lfloor \frac{X \times \text{FeeRateBps} + 5000}{10000} \right\rfloor$$
-- 整单初始清分入账（`CREDIT`）：应计手续费 $F_{\text{total}} = F_{\text{keep}}(B)$，应结商户净额 $W_{\text{total}} = B - F_{\text{total}}$。
-- 退货清分扣回（`DEBIT`）：设当前已落账 `DEBIT` 关联的合法退款单集合为 $\mathcal{R}_{\text{debited}}$，其单件结算基数之和为 $B_{\text{debited}} = \sum_{r \in \mathcal{R}_{\text{debited}}} b_r$，退货后商户应保留基数为 $B_{\text{keep}} = B - B_{\text{debited}}$。
-  - 单笔 `DEBIT` 须满足：`NetAmountCents >= 0`、`FeeCents >= 0` 且 `NetAmountCents + FeeCents == b_r`；
-  - 若 `CREDIT` 已落账，全部已落账 `DEBIT` 的累计退还手续费须满足 $\sum \text{DEBIT.FeeCents} == F_{\text{keep}}(B) - F_{\text{keep}}(B_{\text{keep}})$，累计扣回商户净额须满足 $\sum \text{DEBIT.NetAmountCents} == (B - F_{\text{keep}}(B)) - (B_{\text{keep}} - F_{\text{keep}}(B_{\text{keep}}))$（从而兼容多笔并发部分退款以任意先后顺序落入清分表）。
+| 单件项目 | 金额 |
+|---|---|
+| 总折扣 d | ⌊D′ × p / G′⌋ |
+| 商户券 m | D′ 为零时取零，否则为 ⌊M′ × d / D′⌋ |
+| 用户实付、平台补贴 | p − d、d − m |
+| 商户基数 | p − m |
 
----
+同一行按件从前往后退。每笔退款对应各件的用户实付、平台补贴、商户基数分别合计为 u、s、b。结算基数 X 的手续费 `F(X) = ⌊(X × FeeRateBps + 5000) / 10000⌋`。
 
-## 4. 四个正交业务维度的精确判定规则与在途 SLA 窗口
+## 4. 资金与状态
 
-以下四个标志位独立求值并按位或组合到 `OrderFinding.Flags` 中（若 `Flags == 0` 则该订单健康，不输出）：
+### 支付 · `FlagPayment`
 
-### 4.1 `FlagPayment`（渠道扣款与自动冲正）
-仅考察切批截面内 `Kind != ChannelRefund` 的渠道流水：
-- **格式与引用合法性**：
-  - 若存在非 `CAPTURE / AUTO_REVERSAL / REFUND` 的未知 `Kind` $\implies$ 置 `FlagPayment`。
-  - `CAPTURE` 须满足 `RefundID == ""`、`RefChannelTxnID == ""`、`AmountCents > 0`；且合法交易中单笔 `CAPTURE.AmountCents` 必须等于 $U_{\text{due}}$（当 $U_{\text{due}} == 0$ 时不得产生任何 `CAPTURE` 或 `AUTO_REVERSAL`），任何违反上述约束的 `CAPTURE`（无论后续是否冲正）均置 `FlagPayment`。
-  - `AUTO_REVERSAL` 按 `(OccurredAtMs, ChannelTxnID)` 升序匹配：每条须满足 `RefundID == ""`、`RefChannelTxnID != ""`、`AmountCents > 0`（且 $U_{\text{due}} > 0$），必须指向同订单切批截面内已存在的一笔 `CAPTURE`，满足 `OccurredAtMs >= target.OccurredAtMs` 且 `AmountCents == target.AmountCents`，且同一笔 `CAPTURE` 至多被 1 条去重后的 `AUTO_REVERSAL` 冲正（违者置 `FlagPayment`；仅同时满足上述全部格式、同单引用与金额时间约束的第一条 `AUTO_REVERSAL` 将该目标 `CAPTURE` 标为**已冲正**，切批截面内其余去重后的全部 `Kind == CAPTURE` 记录——即使其 `AmountCents != U_due`、`AmountCents <= 0` 或附属字段违规——均属于**存续 `CAPTURE`**）。
-- **有效支付状态（`hasEffectivePayment`）与重复/关单扣款在途冲正窗口**：
-  - 当 `Status == OrderClosed`：`hasEffectivePayment = false`。该订单允许存在切批前尚未冲正的迟到存续 `CAPTURE` **当且仅当**每笔存续 `CAPTURE` 均满足 `CutoffUnixMs - capture.OccurredAtMs <= MaxInFlightMs`；若有任一存续 `CAPTURE` 满足 `CutoffUnixMs - capture.OccurredAtMs > MaxInFlightMs`（关单扣款超期未冲正）$\implies$ 置 `FlagPayment`。
-  - 当 `Status != OrderClosed`：
-    - 若 $U_{\text{due}} == 0$：`hasEffectivePayment = true`，有效支付达成时间 `paidAtMs = CreatedAtMs`。
-    - 若 $U_{\text{due}} > 0$：若存在至少 1 笔存续 `CAPTURE`，则 `hasEffectivePayment = true`，按 `(OccurredAtMs, ChannelTxnID)` 升序取第 1 笔存续 `CAPTURE` 为主成交扣款（`paidAtMs = primary.OccurredAtMs`）；其余多出的存续 `CAPTURE`（重复支付）必须全部满足 `CutoffUnixMs - capture.OccurredAtMs <= MaxInFlightMs`（在途待自动冲正豁免），否则置 `FlagPayment`。若不存在任何存续 `CAPTURE`，则 `hasEffectivePayment = false`。
+渠道仅允许 CAPTURE、AUTO_REVERSAL 和 REFUND。前两类仅在 U > 0 时允许，RefundID 必须为空，金额须为正。扣款的 RefChannelTxnID 为空，金额等于 U，即使已冲正也须符合。
 
-### 4.2 `FlagRefund`（退款申请、单件分摊与渠道退回）
-考察切批截面内的 `OrderRecord.Refunds`（`RequestedAtMs <= CutoffUnixMs`）与渠道 `Kind == ChannelRefund` 流水：
-- 每条渠道 `REFUND` 须满足 `RefundID != ""`、`RefChannelTxnID == ""`、`AmountCents > 0`，必须关联本订单切批截面内已存在的一笔 `RefundID`，且同一 `RefundID` 至多有 1 条去重后的渠道 `REFUND`（违者置 `FlagRefund`）。
-- 若 `!hasEffectivePayment`：切批截面内不得存在任何 `Status != RefundFailed` 的退款单，亦不得存在任何渠道 `REFUND`（违者置 `FlagRefund`）。
-- 若 `hasEffectivePayment`：
-  - `RefundID` 为空或在同一订单切批截面内重复出现 $\implies$ 置 `FlagRefund`（重复 `RefundID` 均视为结构非法，不消耗单件游标）。
-  - `Status == RefundFailed` 的退款单：不消耗商品单件游标，但不得关联任何渠道 `REFUND`（违者置 `FlagRefund`）。
-  - 非 `RefundFailed` 的退款单按 `(RequestedAtMs, RefundID)` 升序遍历：
-    1. **结构与件数校验**：必须满足 `Status` 为 `PENDING` 或 `SUCCEEDED`、`len(Lines) > 0`、每行 `0 <= ItemIndex < len(Items)`、`Qty >= 1`、单内 `ItemIndex` 不重复，且各行 `Qty` 不超过该商品行当前剩余未退件数。若任一条件不满足，该退款单标记为 `malformed`（置 `FlagRefund`，**不推进**单件游标，且若存在关联渠道 `REFUND` 亦属违规）。
-    2. **时序与分摊金额校验**（对结构与件数合法的退款单 `r`，按 3.1 节推进各行 FIFO 游标求得理论应退用户额 $u_r$、应追回补贴 $s_r$ 与应扣商户基数 $b_r = u_r + s_r$）：
-       - 须满足 `r.RequestedAtMs >= paidAtMs`、`r.UserRefundCents == u_r` 且 `r.SubsidyReclaimCents == s_r`（违者置 `FlagRefund`）。
-    3. **渠道退回与在途 SLA 校验**：
-       - 若 $u_r == 0$：不得存在关联 `r.RefundID` 的渠道 `REFUND`；且若 `r.Status == RefundPending` 但 `CutoffUnixMs - r.RequestedAtMs > MaxInFlightMs`（超期未完结）$\implies$ 置 `FlagRefund`。
-       - 若 $u_r > 0$：
-         - 若已有渠道 `REFUND` 记录 `cr`：须满足 `cr.AmountCents == u_r`、`cr.OccurredAtMs >= paidAtMs`；且若 `r.Status == RefundPending` 但 `CutoffUnixMs - cr.OccurredAtMs > MaxInFlightMs`（渠道已退完超期未回写业务退款状态）$\implies$ 置 `FlagRefund`。
-         - 若尚无渠道 `REFUND` 记录：当且仅当 `CutoffUnixMs - r.RequestedAtMs <= MaxInFlightMs` 时豁免（在途退款）；若 `CutoffUnixMs - r.RequestedAtMs > MaxInFlightMs`（超期漏退）$\implies$ 置 `FlagRefund`。
+冲正的 RefChannelTxnID 非空，须引用同单扣款，金额相同，时间不早于扣款。每笔扣款最多一次冲正。按 (OccurredAtMs, ChannelTxnID) 升序，仅首笔符合全部冲正条件的记录使目标扣款失效。其余扣款均为存续扣款，包括自身字段或金额有误的扣款。
 
-### 4.3 `FlagSettlement`（商户清分入账与退货扣回）
-考察切批截面内的 `MerchantSettlement`：
-- 若存在未知 `Kind` $\implies$ 置 `FlagSettlement`。
-- 若 `!hasEffectivePayment`：切批截面内不得存在任何 `CREDIT` 或 `DEBIT`（违者置 `FlagSettlement`）。
-- 若 `hasEffectivePayment`：
-  - **`CREDIT` 入账**：
-    - 至多 1 笔 `CREDIT`，须满足 `RefundID == ""`、`SettledAtMs >= paidAtMs`、`FeeCents == F_keep(B)` 且 `NetAmountCents == B - F_keep(B)`（违者置 `FlagSettlement`）。
-    - 若尚无 `CREDIT`：当且仅当 `CutoffUnixMs - paidAtMs <= MaxInFlightMs` 时豁免（清分入账在途）；否则置 `FlagSettlement`。（注：当 $B == 0$ 时，仍须按相同规则产生 1 笔 `NetAmountCents == 0, FeeCents == 0` 的 `CREDIT` 记录，或在途豁免）。
-  - **`DEBIT` 扣回**：
-    - 每笔 `DEBIT` 须满足 `RefundID != ""`，唯一关联本订单切批截面内一笔**结构与件数合法（非 `RefundFailed` 且非 `malformed`）且 $b_r > 0$** 的退款单 `r`，满足 `SettledAtMs >= paidAtMs`、`NetAmountCents >= 0`、`FeeCents >= 0`、`NetAmountCents + FeeCents == b_r`，且不得在尚无 `CREDIT` 时出现 `DEBIT`（违者置 `FlagSettlement`；当 $b_r == 0$ 时不得产生 `DEBIT`）。
-    - 对每笔结构与件数合法且 $b_r > 0$ 的退款单 `r`：若尚无对应 `DEBIT`，当且仅当 `CutoffUnixMs - r.RequestedAtMs <= MaxInFlightMs` 时豁免（清分扣回在途）；否则置 `FlagSettlement`。
-    - 当 `CREDIT` 已存在且所有 `DEBIT` 引用均合法时，须满足 3.2 节的累计手续费与累计扣回净额守恒公式（违者置 `FlagSettlement`）。
+| 情况 | 有效支付及支付时间 | 其他要求 |
+|---|---|---|
+| CLOSED | 无 | 所有存续扣款均须在途，从各自扣款时起算 |
+| 未关闭且 U = 0 | 有，取 CreatedAtMs | 不允许扣款或冲正 |
+| 未关闭且 U > 0 | 无存续扣款则未支付，否则取上述升序首笔存续扣款时间 | 其余存续扣款均须从各自扣款时起仍在途 |
 
-### 4.4 `FlagOrderState`（业务订单头状态一致性）
-- 若 `Status` 非五种合法 `OrderStatus` 枚举之一 $\implies$ 置 `FlagOrderState`。
-- 若 `Status == OrderClosed`：不触发 `FlagOrderState`（关单后的任何非法资金残留均由 `FlagPayment` / `FlagRefund` / `FlagSettlement` 裁决）。
-- 若 `Status != OrderClosed`：
-  - 当 `!hasEffectivePayment` 时：`Status` 必须为 `OrderPending`（若无有效支付却标为 `PAID / PART_REFUNDED / FULL_REFUNDED` $\implies$ 置 `FlagOrderState`）。
-  - 当 `hasEffectivePayment` 时：
-    - 若 `Status == OrderPending`：当且仅当 `CutoffUnixMs - paidAtMs <= MaxInFlightMs` 时豁免（支付回调更新订单头在途）；若 `CutoffUnixMs - paidAtMs > MaxInFlightMs` $\implies$ 置 `FlagOrderState`。
-    - 若 `Status` 为 `PAID / PART_REFUNDED / FULL_REFUNDED`：统计切批截面内所有**结构与件数合法且 `r.Status == RefundSucceeded`** 的退款单累计退货总件数 $N_{\text{succ}}$（订单总件数为 $N$）：
-      - $N_{\text{succ}} == 0 \implies$ `Status` 须为 `OrderPaid`；
-      - $0 < N_{\text{succ}} < N \implies$ `Status` 须为 `OrderPartRefunded`；
-      - $N_{\text{succ}} == N \implies$ `Status` 须为 `OrderFullRefunded`；
-      - 违背上述对应关系 $\implies$ 置 `FlagOrderState`。
+### 退款 · `FlagRefund`
 
----
+每笔渠道 REFUND 金额为正，RefChannelTxnID 为空，RefundID 非空且对应本单退款申请，每个退款号最多一笔。无有效支付时只允许 FAILED 申请，不得有渠道退款。
 
-## 5. 两阶段验收与四档阶梯评级（Tier 0 – Tier 4）
+有有效支付时，退款号须非空且单内唯一。空号、重号的全部申请均无效。FAILED 不占件数。其余申请按 (RequestedAtMs, RefundID) 升序确定退货归属，须满足以下结构条件。
 
-1. **Stage A · L0 零误报硬底线与并发安全（开启 `-race`，未通过直接记为 `Tier 0`）**：
-   - 在 **60 批**混杂跨切批未来流水、多倍重复幂等回调、5 类贴线合法在途延迟、极端价格分摊、0 元补贴单、并发逆序清分扣回及失败后重提退款的健康线上快照上，必须达成 **100% 零误报（False Positive = 0）**；
-   - 16 协程并发调用 `Auditor.Audit` 零数据竞争且不修改输入 `Snapshot`。
-2. **Stage B · 四档坏账检出与大规模日终吞吐基准（关闭 `-race`，`GOMAXPROCS=1`）**：
-   - **Tier 1（青铜 · 基础单点坏账检出）**：100% 精确检出全部基础单点事故（孤儿资金、幂等篡改冲突、虚假已付、超退件数、实收/清分直接差额、野退款/野扣回），同批健康单 0 误报；
-   - **Tier 2（白银 · 跨单平账穿透与 1 分钱分摊/费率精算）**：达成 Tier 1，且 100% 检出跨订单对称平账伪装、两级剩余池多次退货尾差漂移、0 元实付补贴追回遗漏、累计部分退货手续费四舍五入 1 分钱偏差及失败退款单资金泄露；
-   - **Tier 3（黄金 · 在途 SLA 毫秒边界与复杂异步时序对抗）**：达成 Tier 2，且 100% 检出 `MaxInFlightMs + 1ms` 超期未冲正/未退回/未清分/卡状态边界、唯一扣款冲正后未撤清分、双重冲正套现及状态跃迁错位；
-   - **Tier 4（王者 · 海量日终洪峰吞吐与内存纪律）**：达成 Tier 3，且在单批 **80,000 条订单头（含 20 条异常订单头，另有 4 笔孤儿流水无订单头）+ 320,000+ 条乱序跨界流水**的日终洪峰快照下，核查耗时 **`<= 0.90s`**、单批累计堆内存分配量 **`batchAlloc <= 256 MiB`**（`MemStats.TotalAlloc` 净增量）并 100% 精准定位全部隐藏坏账。
+- 状态为 PENDING 或 SUCCEEDED，Lines 非空。
+- ItemIndex 在 Items 下标范围内，单次申请内不重复。每行 Qty 至少为 1 且不超过剩余件数。
 
-通过 L0 后逐组运行全部 57 组业务检查，分别记录每档的实际通过数。前三档按从第一档开始连续全部通过的关卡记分。通过第三档后用独立进程执行峰值批次。峰值结果错误或未完成时保留第三档，交付判为失败。仅当所有业务关卡和峰值正确性均通过时，交付标志 passed 才为真。性能超预算但结果正确时保留第三档，性能也达标则升第四档。
+结构或件数违规标记退款异常。退款号无效、结构或件数违规、FAILED 的申请均不占件数，不得关联渠道退款。下文“有效退货”仅指退款号、结构及件数合规的非失败申请，金额或时间错误不改变件数归属。
+
+有效退货的 RequestedAtMs 不早于支付时间，UserRefundCents 等于 u，SubsidyReclaimCents 等于 s。
+
+| 有效退货 | 渠道及在途条件 |
+|---|---|
+| u = 0 | 不得有渠道退款。PENDING 须从申请时起仍在途 |
+| u > 0，尚无渠道退款 | 从申请时起仍在途 |
+| u > 0，已有渠道退款 | 金额等于 u，发生时间不早于支付时间。PENDING 须从渠道退款发生时起仍在途 |
+
+### 清分 · `FlagSettlement`
+
+仅允许 CREDIT 和 DEBIT。无有效支付时不得有清分。所有清分时间 SettledAtMs 不早于支付时间。
+
+| 类型 | 有效支付时的要求 |
+|---|---|
+| CREDIT | 一笔，RefundID 为空，FeeCents = F(B)，NetAmountCents = B − F(B)。即使 B 为零也适用。缺失仅在从支付时间起仍在途时允许 |
+| DEBIT | 须已有 CREDIT。RefundID 非空，唯一对应本单 b > 0 的有效退货。NetAmountCents、FeeCents 非负且合计为 b。每笔此类退货应有一笔扣回，缺失仅在申请仍在途时允许。b = 0 不得扣回 |
+
+已有 CREDIT 且所有 DEBIT 引用合法时，令 K 为 B 减去已扣回各笔对应的 b 之和。全部 DEBIT 的 FeeCents 合计应为 F(B) − F(K)，NetAmountCents 合计应为 (B − F(B)) − (K − F(K))。
+
+### 订单状态 · `FlagOrderState`
+
+状态仅限 OrderStatus 的五种取值，未知状态违规。CLOSED 本身不触发状态异常，资金单独核对。未关闭订单适用下表。
+
+| 支付情况 | 允许状态 |
+|---|---|
+| 无有效支付 | PENDING |
+| 有效支付 | 按 SUCCEEDED 的有效退货总件数确定。未退货为 PAID，部分退回为 PART_REFUNDED，全部退回为 FULL_REFUNDED。仅当从有效支付时间起仍在途时，才允许状态暂为 PENDING |
+
+## 5. 服务要求
+
+健康订单零误报，异常订单零漏报，标志和金额均须准确。支持 16 个协程并发调用，通过竞态检测且不修改输入。
+
+峰值单批 80,000 笔订单、320,000 条以上乱序流水。关闭竞态检测，`GOMAXPROCS=1`，耗时目标 ≤ 0.90 秒，累计堆分配（`MemStats.TotalAlloc` 增量）≤ 256 MiB。基础正确性和并发安全为前提。业务逐级计三档，全部业务及峰值结果正确才通过。性能达标升至第 4 档，超预算保留第 3 档。峰值结果错误或未完成保留业务档位但不通过。

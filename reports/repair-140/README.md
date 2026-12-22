@@ -1,13 +1,13 @@
 # 后端排障实测 · v1.4.0
 
-2026-12-17　·　试跑后结项　·　[下载交互版、PDF 和完整包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.4.0)　·　[复核方法](../../repair/README.md)　·　[冻结协议](../../repair/protocol.md)
+2026-12-17　·　试跑后结项　·　[下载交互版、PDF 和完整包](https://github.com/SCaryon/backend-model-eval/releases/tag/v1.4.0)　·　[复核方法](../../archive/repair/README.md)　·　[冻结协议](../../archive/repair/protocol.md)
 
 **两道工单的主交付均已封顶。** 原计划最多覆盖 19 档，本轮实测 4 档，完成 24 次独立开发。两道题都按协议停止，未追加其余 15 档的 90 次开发。
 
 | 工单 | 参评档位 | 主交付 | 同时通过竞态验收 | 四种回归均检出 | 对照有效 / 全部 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [旧链接再现](../../repair/tasks/folio/TASK.md) | 4 | 12/12 | 12/12 | 11/12 | 12/12 |
-| [订阅切换](../../repair/tasks/stream/TASK.md) | 4 | 12/12 | 12/12 | 11/12 | 12/12 |
+| [旧链接再现](../../archive/repair/tasks/folio/TASK.md) | 4 | 12/12 | 12/12 | 11/12 | 12/12 |
+| [订阅切换](../../archive/repair/tasks/stream/TASK.md) | 4 | 12/12 | 12/12 | 11/12 | 12/12 |
 
 主交付要求合规提交、构建、自测和三轮业务检查均通过。竞态验收在独立程序中运行，发生数据竞争和业务不符分别记录。四种回归均检出只在正常移植对照有效的样本中计算，与主交付分开。
 

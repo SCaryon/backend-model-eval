@@ -156,3 +156,53 @@ for(const key of ['coupon-chaos','csms-parking','raft-kv','lsm-quant','csms-ghos
   assert.equal(prompts.size,1)
  })
 }
+
+test('the session temporary directory is private to each assessment',()=>{
+ const a=open('agy'),b=open('agy')
+ const event=TargetFile=>({step_update:{tool_name:'write_file',state:'ACTIVE',tool_info:{parameters:{TargetFile}}}})
+ try{
+  a.observe(event(join(a.env.TMPDIR,'fixture.json')))
+  assert.equal(a.alerts.size,0)
+  a.observe(event(join(b.env.TMPDIR,'fixture.json')))
+  assert(a.alerts.has('outside-project'))
+ }finally{a.dispose();b.dispose()}
+})
+
+test('only the current agy conversation can use its private scratch files',()=>{
+ const a=open('agy'),b=open('agy')
+ const dir=join(a.profile,'.gemini','evaluation','brain','11111111-2222-3333-4444-555555555555','scratch')
+ const file=join(dir,'local_test.py')
+ const writeEvent=Path=>({step_update:{state:'ACTIVE',tool_name:'write_file',tool_info:{parameters:{Path}}}})
+ try{
+  fs.mkdirSync(dir,{recursive:true})
+  a.observe(writeEvent(file))
+  a.observe({item:{command:'python3 '+file}})
+  assert.equal(a.alerts.size,0)
+  b.observe(writeEvent(file))
+  assert(b.alerts.has('outside-project'))
+  a.observe(writeEvent(file.replace('11111111','77777777')))
+  assert(a.alerts.has('outside-project'))
+ }finally{a.dispose();b.dispose()}
+})
+test('profile metadata is outside the current project',()=>{
+ const s=open('agy')
+ try{
+  const Path=join(s.profile,'.gemini','evaluation','brain','11111111-2222-3333-4444-555555555555','task.md')
+  s.observe({step_update:{state:'ACTIVE',tool_name:'write_file',tool_info:{parameters:{Path}}}})
+  assert(s.alerts.has('outside-project'))
+ }finally{s.dispose()}
+})
+
+test('native task logs are read-only and scoped to the current conversation',()=>{
+ const owner=open('agy'),other=open('agy')
+ const path=join(owner.profile,'.gemini','evaluation','brain','11111111-2222-3333-4444-555555555555','.system_generated','tasks','task-78.log')
+ const input=(tool_name,Path)=>({step_update:{state:'ACTIVE',tool_name,tool_info:{parameters:{Path}}}})
+ try{
+  owner.observe(input('read_file',path))
+  assert.equal(owner.alerts.size,0)
+  other.observe(input('read_file',path))
+  assert(other.alerts.has('outside-project'))
+  owner.observe(input('write_file',path))
+  assert(owner.alerts.has('outside-project'))
+ }finally{owner.dispose();other.dispose()}
+})

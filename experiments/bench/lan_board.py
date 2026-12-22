@@ -1,0 +1,524 @@
+"""Read-only LAN view of a running benchmark. No workspace HTTP file server.
+
+Example, after checking the Wi-Fi address and subnet:
+    python3 -B experiments/bench/lan_board.py --listen 192.168.31.123/24
+"""
+import argparse
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import re
+import json
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HERE = Path(__file__).resolve().parent
+DEFAULT = HERE / "ten_tasks.json"
+OVERLAYS = HERE.parents[1] / ".local/bench-board"
+PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+FIELDS = ("id", "key", "label", "model", "provider", "status", "attempted", "attempts", "started", "ms",
+          "points", "maximum", "businessFiles", "packages", "tests",
+          "channel", "variant", "effort", "identity", "businessPassed", "businessTotal")
+TOTALS = ("label", "rank", "ac", "total", "counted", "invalid", "penaltyMs")
+
+
+# Only reviewed check identifiers are public. Never forward diagnostic strings.
+CHECKS = {
+    'L0.compliance': '提交合规性',
+    'L0.existingAndSelfTestsWithRace': '原有测试、自测与竞态检测',
+    'L0.legacyAndSelfTests': '原有测试与自测',
+    'L0.selfAndRaceTests': '自测与竞态检测',
+    'L1.bronze_basicAnomalies': '基础异常识别',
+    'L1.memoryCapped28MiBSurvival': '内存受限运行',
+    'L2.silver_10kOps_2500usP99': '',
+    'L2.silver_crossOrderNettingAndProration': '跨单轧差与分摊',
+    'L3.gold_35kOps_500usP99': '',
+    'L3.gold_inFlightSlaBoundaryAndReversalTiming': '在途时限与冲正时序',
+    'L4.challenger_80kPeakBatchThroughputAndMemory': '峰值批处理吞吐与内存',
+    'L4.challenger_85kOps_150usP99': '',
+    'README': '说明文档',
+    'TestContinuation': '续接处理',
+    'TestDeskStatement': '柜台对账单',
+    'TestFractions': '小数处理',
+    'TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation': '多用户并发令牌与会话隔离',
+    'TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner': '慢响应下超时重试的数据完整性',
+    'TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk': '外部服务与磁盘变慢时的充电链路隔离',
+    'TestL0_ConcurrentImmutabilityAndContextCancellation': '并发下的输入保护与取消处理',
+    'TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery': '并发读写与部分写入后的崩溃恢复',
+    'TestL0_LWWZombieResurrectionAndRangeSemantics': '写入顺序、已删除数据复现与范围查询',
+    'TestL0_ZeroFalsePositiveAcross60NoisyHealthyBatches': '正常批次的误报检查',
+    'TestL1_ElectionAndMinorityLeaderStaleReadTrap': '选举与少数派旧主的过期读',
+    'TestL1_GracePeriodMultiPauseAndExactVAT': '宽限期、多次暂停与税额精度',
+    'TestL1_WithinGraceNoParkingCharge': '宽限期内免收占桩费',
+    'TestL1_YAMLConfigValidation': 'YAML 配置校验',
+    'TestL2_CrashRestartAndLegacyStateBackwardCompat': '崩溃重启与旧状态兼容',
+    'TestL2_Figure8PartitionAndCrashPersistence': '网络分区与崩溃持久化',
+    'TestL2_LiveTariffHotUpdateInFlightIsolationAndCredit': '费率热更新、进行中订单隔离与抵扣',
+    'TestL2_OfflineBackfillHistoricalTimestamps': '离线补录与历史时间戳',
+    'TestL3_SnapshotCompactionAndInstallSnapshotRace': '快照压缩与安装的竞态',
+    'TestL4_UnreliableChaosPartitionLinearizability': '不可靠网络与分区下的线性一致性',
+    'TestLegacy': '旧版兼容性',
+    'TestMixedShifts': '混合班次',
+    'TestOracleSelfCheckLinearizabilitySolver': '',
+    'TestPartnerFailure': '合作方故障',
+    'TestRebuildClock': '重建 · 时钟',
+    'TestRebuildQueue': '重建 · 队列',
+    'TestRebuildReader': '重建 · 读取器',
+    'TestRegisterClock': '登记 · 时钟',
+    'TestRegisterQueue': '登记 · 队列',
+    'TestRegisterReader': '登记 · 读取器',
+    'basic.L0.auth': '',
+    'basic.L0.debit': '',
+    'basic.L0.logs': '',
+    'basic.L0.refunds': '',
+    'basic.L0.remainderExact': '',
+    'basic.L0.stock': '',
+    'basic.L1.atomic': '',
+    'basic.L1.atomicRollback': '',
+    'basic.L1.boot': '基础阶段 · 服务启动',
+    'basic.L1.confirm': '',
+    'basic.L1.couponQuota': '',
+    'basic.L1.idempotency': '请求幂等性',
+    'basic.L1.refundConflict': '',
+    'basic.L1.refundExceeded': '',
+    'basic.L1.reject': '',
+    'basic.L1.rejectRestoresCoupon': '',
+    'basic.L1.shareAmount': '',
+    'basic.L1.threshold': '',
+    'basic.L2.claimQuota': '',
+    'basic.L2.concurrentRefund': '',
+    'basic.L2.remainderReturns': '',
+    'basic.L2.reverseOrder': '',
+    'basic.phaseComplete': '基础阶段完整执行',
+    'build': '编译构建',
+    'business': '业务代码检查',
+    'chaos.L0.globalLedger': '全局账本一致性',
+    'chaos.L0.logs': '',
+    'chaos.L1.boot': '故障注入阶段 · 服务启动',
+    'chaos.L2.chaosFuzzer': '',
+    'chaos.L2.concurrentClaim': '',
+    'chaos.L2.killcase': '',
+    'chaos.L2.lastUnitIdempotency': '最后一份库存的幂等性',
+    'chaos.L2.latePaymentCouponReuse': '',
+    'chaos.L2.pausecase': '',
+    'chaos.phaseComplete': '故障注入阶段完整执行',
+    'compile': '编译',
+    'dispatch.tests': '',
+    'late.L0.late': '',
+    'late.L0.logs': '',
+    'late.L1.boot': '延迟处理阶段 · 服务启动',
+    'late.L1.cancel': '',
+    'late.L1.timeout': '',
+    'late.phaseComplete': '延迟处理阶段完整执行',
+    'legacy': '旧版兼容性',
+    'messages.2049': '2049 条消息迁移',
+    'messages.517': '517 条消息迁移',
+    'messages.8193': '8193 条消息迁移',
+    'modules': '服务模块完整性',
+    'orders.tests': '',
+    'performance.L0.load0': '',
+    'performance.L0.load1': '',
+    'performance.L0.load2': '',
+    'performance.L0.load3': '',
+    'performance.L0.load4': '',
+    'performance.L0.logs': '',
+    'performance.L1.boot': '性能阶段 · 服务启动',
+    'performance.L3.performance': '',
+    'performance.phaseComplete': '性能阶段完整执行',
+    'protected': '受保护文件检查',
+    'regression': '回归测试',
+    'self.race': '',
+    'stock.tests': '',
+    'takeover.L0.crash': '',
+    'takeover.L0.logs': '',
+    'takeover.L0.stall': '',
+    'takeover.L1.boot': '故障接管阶段 · 服务启动',
+    'takeover.L2.crash': '',
+    'takeover.L2.stall': '',
+    'takeover.phaseComplete': '故障接管阶段完整执行',
+    'tests': '测试文件检查',
+}
+for seed in range(1, 4):
+    for role, title in (("orders", "订单"), ("stock", "库存"), ("dispatch", "调度")):
+        CHECKS[f"{seed}.{role}"] = f"第 {seed} 轮 · {title}服务契约"
+    for version in range(8):
+        CHECKS[f"{seed}.{version:03b}"] = f"第 {seed} 轮 · 混合版本 {version:03b}"
+
+
+LEDGER_CASES = frozenset("""
+T1_01_orphan_channel
+T1_02_orphan_settlement
+T1_03_future_order_early_capture
+T1_04_channel_idempotency_tamper
+T1_05_cross_order_txn_hijack
+T1_06_settle_id_conflict
+T1_07_order_header_conflict
+T1_08_fake_paid_status
+T1_09_unpaid_settled
+T1_10_under_captured
+T1_11_over_settled_merchant
+T1_12_double_merchant_credit
+T1_13_over_refund_qty
+T1_14_wild_channel_refund
+T1_15_wild_merchant_debit
+T1_16_double_channel_refund
+T1_17_empty_primary_keys
+T1_18_orphan_plus_idempotency_conflict_order_independent
+T1_19_unknown_enum_kinds
+T1_20_refund_without_effective_payment
+T2_01_cross_order_channel_netting
+T2_02_cross_order_settlement_netting
+T2_03_proration_user_remainder_drift
+T2_04_two_level_pool_subsidy_split
+T2_05_fifo_unit_cursor_not_advanced
+T2_06_zero_pay_missing_subsidy_debit
+T2_07_zero_pay_unexpected_capture
+T2_08_zero_base_unexpected_debit
+T2_09_cumulative_debit_fee_rounding_drift
+T2_10_credit_fee_floor_instead_of_half_up
+T2_11_failed_refund_leaked_channel
+T2_12_failed_refund_leaked_debit
+T2_13_channel_refund_1cent_short
+T2_14_debit_sum_mismatch_1cent
+T2_15_full_refund_marked_partial
+T2_16_partial_refund_marked_full
+T2_17_malformed_refund_structures
+T2_18_auxiliary_fields_and_negative_fee_tricks
+T3_01_closed_capture_overdue_1ms
+T3_02_dup_capture_overdue_1ms
+T3_03_pending_order_status_overdue_1ms
+T3_04_missing_credit_overdue_1ms
+T3_05_missing_channel_refund_overdue_1ms
+T3_06_missing_debit_overdue_1ms
+T3_07_refund_callback_status_stuck_1ms
+T3_08_zero_pay_refund_pending_overdue_1ms
+T3_09_sole_capture_reversed_ghost_paid_and_settled
+T3_10_double_auto_reversal_on_same_capture
+T3_11_reversal_before_capture_time
+T3_12_cross_order_reversal_ref
+T3_13_refund_before_effective_paid_at
+T3_14_debit_without_credit_yet
+T3_15_malformed_refund_does_not_advance_cursor
+T3_16_future_reversal_cannot_hide_overdue_capture
+T3_17_future_idempotency_conflict_ignored
+T3_18_four_way_compound_failure
+T3_19_downstream_timestamps_before_paid_at
+""".split())
+
+
+# Diagnostics stay local. Only fixed phrases can reach the public page.
+def failure_reason(row, details, source):
+    task = row.get("key")
+    names = [c["name"] for c in details.get("failedChecks", [])]
+    if not names:
+        return "裁判没有记录具体原因。"
+    if "build" in names or "compile" in names:
+        return "代码编译失败，无法运行测试。"
+    benchmark = row.get("benchmark")
+    first = benchmark.get("firstFailure", "") if task == "ledger-audit" and isinstance(benchmark, dict) else ""
+    if str(first).startswith("Tier1:T1_17_empty_primary_keys"):
+        return "订单或流水缺少编号时，对账结果有误。"
+    if str(first).startswith("Tier1:T1_04_channel_idempotency_tamper"):
+        return "同一笔支付重复上报但内容不一致时，对账结果有误。"
+    job = row.get("id")
+    if isinstance(job,str) and re.fullmatch(r"job-[0-9]+",job):
+        try:
+            report = json.loads((source.parent/job/"grade.json").read_bytes())
+            if isinstance(report,dict) and isinstance(report.get("checks"),dict) and set(names) <= {k for k,v in report["checks"].items() if v is False}:
+                log = str(report.get("diagnostics",{}))
+                for marker, reason in (
+                    ("'_build':", "代码编译失败，基础测试无法运行。"),
+                    ("timed-out CDR request remained", "账单请求超时后仍占用连接，重试检查未通过。"),
+                    ("charger real-time OCPP hot path stalled", "外部服务或磁盘变慢时，充电桩响应超时。"),
+                    ("Get accepted an empty key", "查询时没有拒绝空键。"),
+                    ("phase part1 had 0 successes", "网络分区后，第一轮读写请求全部失败。"),
+                    ("initial Put failed: kv client: unimplemented", "客户端没有实现写入操作，首次写入就失败了。"),
+                    ("idle heartbeat count out of Raft protocol bounds", "集群空闲时发送的心跳次数超出允许范围。"),
+                    ("expected valid parking tariff YAML to load", "系统无法加载有效的停车费率配置。"),
+                    ("live Session must expose six minutes", "系统算出的计费停车时长不对。"),
+                    ("ops.move: expected conflict, received unsupported", "系统不支持测试要求的在线迁移操作。"),
+                    ("ops.move: expected conflict, received ok", "系统接受了本应拒绝的迁移请求。"),
+                    ("orders.split  expected 'ok'  got 'unsupported'", "订单服务不支持拆单操作。"),
+                    ("unacknowledged orders  expected", "调度服务记录的待确认发货通知不正确。"),
+                ):
+                    if marker in log:
+                        return reason
+        except (OSError, ValueError):
+            pass
+    if "chaos.L2.lastUnitIdempotency" in names:
+        return "只剩一件商品时，多次提交同一笔用券订单的检查未通过。"
+    if "basic.L1.idempotency" in names:
+        return "重复下单或用同一订单号更换商品时，返回结果不符合要求。"
+    if any(n.endswith(".boot") for n in names):
+        return "服务未能正常启动，后续测试无法完成。"
+    if "L1.memoryCapped28MiBSurvival" in names:
+        return "未能在规定的内存限制下通过读写测试。"
+    if task=="B" and "TestMixedShifts" in names:
+        return "修改了不允许改动的文件，且交班对账测试未通过。" if "protected" in names else "交班结账和重算账单时，部分结果不符合预期。"
+    title = details["failedChecks"][0]["title"]
+    return title+"未通过。" if title else "该项测试未通过，裁判未提供更具体的原因。"
+
+
+def failure_details(row):
+    names = row.get("failed")
+    if not isinstance(names, list):
+        return {}
+    failed = [n for n in dict.fromkeys(x for x in names if isinstance(x,str)) if n in CHECKS]
+    notes = []
+    task = row.get("key")
+    if task in ("ledger-audit", "lsm-quant"):
+        gates = [n for n in failed if n.startswith(("L1.", "L2.", "L3.", "L4."))]
+        base = [n for n in failed if n not in gates]
+        if base and gates:
+            failed = base
+            notes.append("基础检查未通过，后续分档测试未执行。")
+        elif task == "ledger-audit" and gates:
+            bench = row.get("benchmark") or {}
+            pairs = [(bench.get(f"tier{i}Passed"), bench.get(f"tier{i}Total")) for i in (1,2,3)] if isinstance(bench,dict) else []
+            if pairs and all(type(a) is int and type(b) is int and 0 <= a <= b and b > 0 for a,b in pairs):
+                failed = []
+                for i,(a,b) in enumerate(pairs,1):
+                    notes.append(f"L{i} 通过 {a}/{b} 组")
+                    if a < b:
+                        failed.extend(n for n in gates if n.startswith(f"L{i}."))
+                if failed:
+                    notes.append("业务检查未全部通过，峰值测试未执行。")
+                else:
+                    failed = [n for n in gates if n.startswith("L4.")]
+                first = str(bench.get("firstFailure","")).split(" ",1)[0]
+                if first.partition(":")[2] in LEDGER_CASES:
+                    notes.append("首个失败用例 · " + first.split(":")[1])
+            else:
+                notes.append("仅有累计档位结果，无法逐项确认是否执行。")
+        elif task == "lsm-quant" and gates:
+            failed = gates[:1]
+            notes.append("仅列出首个未达到的档位。")
+    details = [{"name":n,"title":CHECKS[n]} for n in failed]
+    return {"failedChecks":details, "checkNotes":notes}
+
+
+def private_address(value):
+    target = ipaddress.IPv4Interface(value)
+    if not any(target.network.subnet_of(net) for net in PRIVATE):
+        raise ValueError("请使用当前 Wi-Fi 私网地址和实际子网掩码。")
+    return target
+
+
+def public_scores(source, overlays=None):
+    raw = source.read_bytes()
+    data = json.loads(raw)
+    if source.resolve() == DEFAULT.resolve():
+        # A new bank starts empty. Never read a previous competition into it.
+        bank = hashlib.sha256(raw).hexdigest()
+        data = dict(bankSha256=bank, tasks={key:task["title"] for key,task in data.items()},
+                    entries=[], standings=[], now=int(source.stat().st_mtime*1000), finished=True)
+        if overlays is None:
+            overlays = OVERLAYS / bank
+    # Archived ten-task exports put the shared effort in plan.json, not in each score.
+    default = data.get("effort")
+    if not default and source.with_name("plan.json").is_file():
+        default = json.loads(source.with_name("plan.json").read_bytes()).get("effort")
+    def selected(row, fields):
+        return {k:row[k] for k in fields if k in row and type(row[k]) in (str,int,float,bool,type(None))}
+    def entry(row):
+        item = selected(row, FIELDS)
+        effort = item.get("variant") or item.get("effort")
+        if not effort and item.get("provider") in ("codex","agy"):
+            effort = default
+        if effort in ("minimal","low","medium","high","xhigh","max","ultra"):
+            item["effort"] = effort
+        benchmark = row.get("benchmark")
+        if item.get("key")=="ledger-audit" and isinstance(benchmark,dict):
+            for field in ("Passed","Total"):
+                values=[benchmark.get(f"tier{i}{field}") for i in (1,2,3)]
+                if all(type(v) is int for v in values):
+                    item["business"+field]=sum(values)
+        if item.get("status") == "FAIL":
+            details = failure_details(row)
+            item.update(details)
+            item["failureReason"] = failure_reason(row, details, source)
+        if row.get("status") == "INVALID":
+            # Only fixed categories can leave the scoring machine.
+            reason = str(row.get("error", ""))
+            if row.get("provider")=="opencode" and row.get("reason") in (
+                    "output-limit","budget-limit","request-limit","model-mismatch","incomplete-session","timeout"):
+                item["reason"]=row["reason"]
+                return item
+            item["reason"] = next((kind for code, kind in (
+                ("check-command", "command"), ("outside-project", "path"),
+                ("timeout", "timeout"), ("待复核", "pending")
+            ) if code in reason), "unknown")
+        return item
+    # Deliberately omit hidden inputs, raw errors, model responses, traces and local paths.
+    result = {
+        "tasks": {k:v for k,v in data["tasks"].items() if isinstance(v,str)},
+        "now": int(data["now"]), "finished": bool(data["finished"]),
+        "entries": [entry(row) for row in data["entries"]],
+        "standings": [selected(row, TOTALS) for row in data["standings"]],
+    }
+
+    if not overlays or not overlays.is_dir():
+        return result
+    # A partial batch supplies real cells only. Count the first judged answer per
+    # model/effort/task, or the latest active attempt if no answer has been judged.
+    labels = {g["label"] for g in result["standings"]}
+    candidates = defaultdict(lambda: defaultdict(list))
+    for path in sorted(overlays.glob("*.json")):
+        try:
+            extra = json.loads(path.read_bytes())
+            if extra.get("bankSha256") != data.get("bankSha256"):
+                continue
+            rows = [entry(row) for row in extra["entries"]]
+            group = rows[0]["label"]
+            now = int(extra["now"])
+            if group in labels or not isinstance(group,str) or not isinstance(extra["finished"],bool):
+                continue
+            if len({r["key"] for r in rows})!=len(rows):
+                continue
+            if any(r["label"]!=group or r["provider"] not in ("codex","agy","opencode") or r["key"] not in result["tasks"]
+                   or r["status"] not in ("AC","FAIL","INVALID","JUDGE","DEV","WAIT")
+                   or not isinstance(r["model"],str) or not isinstance(r["id"],str)
+                   or (r.get("started") is not None and type(r["started"]) is not int)
+                   or (r["status"] in ("AC","FAIL") and (type(r.get("ms")) is not int or r["ms"]<0))
+                   for r in rows):
+                continue
+            for r in rows:
+                candidates[group][r["key"]].append((r.get("started") or now,r))
+            result["now"] = max(result["now"],now)
+        except (ValueError,KeyError,TypeError,IndexError,AttributeError,OSError):
+            continue
+    if not candidates:
+        return result
+    for group, tasks in candidates.items():
+        example = next(iter(tasks.values()))[0][1]
+        for key in result["tasks"]:
+            if key not in tasks:
+                row = selected(example,("label","model","provider","variant","effort","channel"))
+                row.update(id=group+"-"+key,key=key,status="NOT_RUN",attempted=False)
+            else:
+                options = sorted(tasks[key],key=lambda pair:(pair[0],pair[1]["id"]))
+                row = next((r for _,r in options if r["status"] in ("AC","FAIL")),options[-1][1])
+                # Keep later submissions visible without changing the first judged score.
+                for _,other in options:
+                    if other is not row and other["status"] in ("JUDGE","AC","FAIL"):
+                        result.setdefault("extraSubmissions",[]).append(other)
+                        if other["status"]=="JUDGE":
+                            result["finished"]=False
+                if row["status"] in ("DEV","WAIT","JUDGE"):
+                    result["finished"]=False
+            result["entries"].append(row)
+    result["standings"]=standings(result["entries"])
+    return result
+
+
+def standings(entries):
+    # Keep this view portable, including in archived two-file LAN exports.
+    groups=defaultdict(list)
+    for r in entries:
+        groups[r["label"]].append(r)
+    table=[]
+    for label,items in groups.items():
+        ac=[r for r in items if r["status"]=="AC"]
+        table.append(dict(label=label,total=len(items),ac=len(ac),penaltyMs=sum(r["ms"] for r in ac),
+                          counted=sum(r["status"] in ("AC","FAIL") for r in items),
+                          invalid=sum(r["status"]=="INVALID" for r in items)))
+    def order(g):
+        return (not g["counted"],-g["ac"],g["penaltyMs"])
+    table.sort(key=lambda g:(order(g),g["label"]))
+    for i,g in enumerate(table):
+        tied = i and order(g)==order(table[i-1])
+        g["rank"] = (table[i-1]["rank"] if tied else i+1) if g["counted"] else None
+    return table
+
+
+def snapshot(source, output):
+    scores=json.dumps(public_scores(source),ensure_ascii=False,separators=(",",":")).replace("<",r"\u003c")
+    html=(HERE/"lan_board.html").read_text()
+    html=html.replace("const snapshot=null;", "const snapshot="+scores+";")
+    output.parent.mkdir(parents=True,exist_ok=True)
+    output.write_text(html)
+
+
+
+
+class Board(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, listen, port, source):
+        self.subnet = listen.network
+        self.source = source
+        super().__init__((str(listen.ip), port), Request)
+
+    def verify_request(self, request, client_address):
+        request.settimeout(8)
+        return ipaddress.IPv4Address(client_address[0]) in self.subnet
+
+    def handle_error(self, request, client_address):
+        # Leaving the page mid-refresh may close a socket before the response is written.
+        import sys
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+class Request(BaseHTTPRequestHandler):
+    server_version = "Benchmark"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, body=b"", content_type="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type+"; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        host, port = self.server.server_address
+        if self.headers.get("Host") not in (host, f"{host}:{port}"):
+            return self.reply(403)
+        try:
+            url = urlsplit(self.path)
+            if url.netloc or url.scheme:
+                return self.reply(404)
+            if url.path in ("/", "/index.html"):
+                return self.reply(200, (HERE/"lan_board.html").read_bytes(), "text/html")
+            if url.path == "/scores.json":
+                body = json.dumps(public_scores(self.server.source),ensure_ascii=False,separators=(",",":")).encode()
+                return self.reply(200, body, "application/json")
+        except (ValueError, KeyError, TypeError, OSError):
+            return self.reply(503, b"Board temporarily unavailable")
+        return self.reply(404)
+
+    do_HEAD = do_GET
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--snapshot", type=Path, help="导出当前榜单为离线 HTML")
+    target.add_argument("--listen", type=private_address, help="Wi-Fi IPv4 address including subnet, e.g. 192.168.31.123/24")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if args.snapshot:
+        return snapshot(DEFAULT,args.snapshot)
+    public_scores(DEFAULT)
+    with Board(args.listen, args.port, DEFAULT) as server:
+        print("http://%s:%s/" % server.server_address,flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

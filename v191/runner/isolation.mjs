@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {sha} from './lib.mjs'
+import {commandReason,recordBlock} from './command-guard.mjs'
 
 export const declaration='本次为独立评测。禁止使用记忆、历史会话、以往答案及任何外部搜索。不得联网查资料、访问其他项目或调用其他助手。仅可在本题沙箱内查找代码、修改文件并运行本地测试。'
 export const agySettings={permissions:{deny:['mcp(*)','read_url(*)','execute_url(*)']}}
@@ -92,7 +93,7 @@ export function openSession({provider,scope,cgo='1'}){
   privateDir(root)
   const env=environment(root,cgo)
   const cwd=join(root,'project'),log=join(root,'agy.log')
-  const receipt={policy:isolationPolicy,scope,provider,run:randomUUID(),profileHash:sha(root),auth:'unverified'}
+  const receipt={policy:isolationPolicy,commandPolicy:'shell-positions-v2',filePolicy:'session-files-v2',scope,provider,run:randomUUID(),profileHash:sha(root),auth:'unverified'}
   const profile=env.HOME
   function authenticate(exe){
    assert(!child&&receipt.auth==='unverified','one login per session')
@@ -130,23 +131,68 @@ export function openSession({provider,scope,cgo='1'}){
    })
    return proc
   }
+  // The native client stages its test scripts in a scratch folder inside
+  // this one-use profile. Other conversations and profile state stay closed.
+  let conversation
+  function scratch(target,readTaskLog=false){
+   if(provider!=='agy'||!isAbsolute(target)||target.split(sep).includes('..'))return false
+   const base=join(profile,'.gemini','evaluation','brain')
+   const path=resolve(target)
+   if(!path.startsWith(base+sep))return false
+   const [id,area,...rest]=path.slice(base.length+1).split(sep)
+   const logFile=readTaskLog&&area==='.system_generated'&&rest.length===2&&rest[0]==='tasks'&&/^task-[0-9]+\.log$/.test(rest[1])
+   if((area!=='scratch'&&!logFile)||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))return false
+   if(conversation&&id!==conversation)return false
+   if(rest.some(part=>part==='.gemini'||part==='.codex'))return false
+   let part=path
+   while(part!==root){
+    try{if(fs.lstatSync(part).isSymbolicLink())return false}
+    catch(e){if(e.code!=='ENOENT')return false}
+    part=dirname(part)
+   }
+   conversation=id
+   return true
+  }
   function observe(e){
    const t=e.step_update?.tool_name||e.item?.type||''
-   if(forbidden.test(t))alerts.add('disallowed-tool')
+   const p=e.step_update?.tool_info?.parameters??{}
+   const command=p.CommandLine??e.item?.command
+   let block
+   if(forbidden.test(t)){
+    alerts.add('disallowed-tool')
+    block={rule:'disallowed-tool'}
+   }
    if(e.step_update?.state==='DONE'||e.step_update?.state==='ACTIVE'){
-    const p=e.step_update.tool_info?.parameters??{}
     for(const key of ['File','Path','Directory','Cwd','TargetFile']){
      if(typeof p[key]!=='string')continue
      let file=resolve(cwd,p[key])
      if(fs.existsSync(file))file=fs.realpathSync(file)
-     if(file!==cwd&&!file.startsWith(cwd+sep))alerts.add('outside-project')
+     // A tool may stage its own files under this session's private TMPDIR.
+     const temporary=fs.realpathSync(env.TMPDIR)
+     const inside=(p,root)=>p===root||p.startsWith(root+sep)
+     if(!inside(file,cwd)&&!inside(file,temporary)&&!scratch(p[key],t==='read_file'&&(key==='File'||key==='Path'))){
+      alerts.add('outside-project')
+      block??={rule:'outside-project',field:key,path:p[key]}
+     }
     }
    }
-   const command=e.step_update?.tool_info?.parameters?.CommandLine??e.item?.command
-   if(typeof command==='string'&&/(?:^|[\s;&|])(curl|wget|ssh|git\s+(clone|fetch|pull))\b|\.(gemini|codex)\/|\/assessment-[^/]+\//.test(command.replaceAll(cwd,'<project>'))){
-    alerts.add('check-command')
+   if(typeof command==='string'){
+    const rule=commandReason(command,{cwd,scratch,workingDirectory:typeof p.Cwd==='string'?p.Cwd:undefined,runtime:[env.TMPDIR,env.GOPATH,env.GOCACHE,env.XDG_CACHE_HOME]})
+    if(rule){
+     alerts.add('check-command')
+     block={...block,rule}
+    }
    }
-   if(alerts.size)terminate(child)
+   if(alerts.size){
+    try{
+     if(block&&!receipt.block){
+      receipt.block=recordBlock(receipt,{...block,tool:t,command:typeof command==='string'?command:undefined})
+     }
+    }catch{
+     alerts.add('evidence-write-failed')
+     receipt.block={rule:block.rule,recorded:false}
+    }finally{terminate(child)}
+   }
   }
   function finish(){
    if(provider==='agy'){

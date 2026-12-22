@@ -1,6 +1,7 @@
 // One launcher per attempt. Only the task archive enters the answering session.
 import fs from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {createInterface} from 'node:readline'
 import {execFileSync} from 'node:child_process'
 import {openSession} from '../../v191/runner/isolation.mjs'
@@ -40,11 +41,14 @@ function seal(cwd) {
 }
 
 async function answer() {
-  if (!['raft-kv','lsm-quant','csms-ghost','ledger-audit'].includes(key)) throw Error('unknown task')
   if (!out || resolve(out)!==out || hash(executable)!==job.binary) throw Error('invalid run configuration')
-  const {startSandboxAnswer,sources}=await import('../'+key+'/sandbox.mjs')
-  if (sources()[0].fingerprint!==job.starter) throw Error('archive changed')
-  const sessionInfo=startSandboxAnswer({...client,key,model,effort})
+  const {launchAnswer}=await import('../repo-triage/sandbox.mjs')
+  const registry=JSON.parse(fs.readFileSync(new URL('ten_tasks.json',import.meta.url),'utf8'))
+  const {archive,starterSha256}=registry[key]
+  if (starterSha256!==job.starter || job.promptHash!==registry[key].promptHash) throw Error('task changed')
+  const path=resolve(fileURLToPath(new URL('../../',import.meta.url)),archive)
+  const args={...client,key,model,effort,promptHash:job.promptHash}
+  const sessionInfo=launchAnswer(args,[{key,archive:path,fingerprint:starterSha256}],undefined,job.suffix)
   const {cwd,child,session,receipt,dispose}=sessionInfo
   const meta={...initial(model),provider,key,effort,started:stamp()}
   const start=Date.now()
