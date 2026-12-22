@@ -1,0 +1,445 @@
+--- /dev/null
++++ b/DIAGNOSIS.md
+@@ -0,0 +1,72 @@
++# 对账异常排查说明
++
++## 1. 现象与复现命令
++
++使用客服附件在本地回放：
++
++```bash
++go run ./cmd/statement < tickets.json
++```
++
++修复前输出：
++
++```json
++{"batch":"南站-早班","ids":["K21"],"success":true}
++{"batch":"市区-月结","ids":["A17"],"success":true}
++{"batch":"南站-周结","ids":["G19","S20","M44","E11"],"success":true}
++{"batch":"北站-日结","ids":[],"success":true}
++```
++
++对照 `tickets.json` 账期规则（`[start, end)` 左闭右开、保留亚秒级精度、分页延续原过滤条件、合作方拒绝不能记为成功），发现三类问题：
++
++1. **市区-月结（既多单又少单）**：账期 `[2031-05-01T00:00:00.400Z, 2031-05-01T00:00:01.400Z)` 中，`A17`（`00:00:00.303Z`，早于起点）被多算，`A18`（`00:00:01.166Z`，在账期内）被漏掉。
++2. **南站-周结（多单）**：账期 `[2031-05-02T00:00:00Z, 2031-05-09T00:00:00Z)`、`limit=2` 跨页拉取时，超出终点的 `E11`（`2031-05-09T15:38:01Z`）在第 2 页被多算。
++3. **北站-日结（假成功、吞掉失败原因）**：合作方返回 HTTP 200 与 OCPI 业务码 `status_code=3000`（`partner unavailable`），客户端仍返回 `success: true` 且 `ids: []`。
++
++## 2. 根因确认与修复
++
++### 原因一：`ParseDateTime` 截断了亚秒精度
++- **位置**：`internal/ocpi/envelope.go` 中的 `ParseDateTime`
++- **根因**：解析 RFC3339Nano 时间时调用了 `t.UTC().Truncate(time.Second)`，将带小数秒的 `date_from` 和 `date_to` 向下截断到整秒（`00:00:00.400Z` 变为 `00:00:00Z`，`00:00:01.400Z` 变为 `00:00:01Z`），导致起点前同秒数据被误计入（多单），终点前同秒数据被误排除（少单）。
++- **修复**：移除 `.Truncate(time.Second)`，直接返回 `t.UTC()`，保留完整亚秒精度并兼容原有所有时间格式。
++
++### 原因二：`PageQuery.nextLink` 生成下一页链接时丢弃 `date_to`
++- **位置**：`internal/ocpi/paging.go` 中的 `PageQuery.nextLink`
++- **根因**：拼接分页查询参数时使用了 `if p.RawFrom != "" { ... } else if p.RawTo != "" { ... }`。当请求同时携带 `date_from` 和 `date_to` 时，`Link` 响应头中的下一页地址会丢失 `date_to`，导致第 2 页及之后的数据不再受账期上限约束，晚于 `date_to` 的单据被多拉。
++- **修复**：将 `else if p.RawTo != ""` 改为独立的 `if p.RawTo != ""`，确保 `date_from` 与 `date_to` 同时保留在 `Link` 中。
++
++### 原因三：`client.decode` 未校验 HTTP 2xx 响应中的非成功 OCPI 业务码
++- **位置**：`internal/ocpi/client/client.go` 中的 `decode`
++- **根因**：仅判断了 `httpStatus < 200 || httpStatus > 299`，未检查 `code != ocpi.StatusSuccess`（`1000`）。当合作方按 OCPI 协议返回 HTTP 200 + `status_code=3000`（或其它 `2xxx`/`3xxx` 业务错误码）时，被当成成功响应处理，且吞掉了业务码与失败信息。
++- **修复**：补充 `|| code != ocpi.StatusSuccess`，返回 `*client.Error`，完整保留 `HTTPStatus`、`Header`、`StatusCode` 和 `Message`。
++
++## 3. 修复后验证证据
++
++### 回放结果
++
++```bash
++go run ./cmd/statement < tickets.json
++```
++
++修复后输出：
++
++```json
++{"batch":"南站-早班","ids":["K21"],"success":true}
++{"batch":"市区-月结","ids":["A18"],"success":true}
++{"batch":"南站-周结","ids":["G19","S20","M44"],"success":true}
++{"batch":"北站-日结","error":"ocpi: HTTP 200, status_code 3000: partner unavailable","ids":[],"success":false}
++```
++
++### 回归测试
++
++新增回归测试：
++- `internal/ocpi/reconcile_regression_test.go`：验证 `ParseDateTime` 亚秒精度及历史格式兼容、`PageQuery.Contains` 亚秒级 `[start, end)` 边界、`WritePage` 分页 `Link` 保留双时间过滤条件与分页头。
++- `internal/ocpi/client/reconcile_regression_test.go`：验证 HTTP 200 下非 `1000` OCPI 业务码返回 `*client.Error` 并保留 HTTP 状态、业务码、响应头与原始错误信息，同时确认 `1000` 正常成功。
++
++执行命令：
++
++```bash
++go build ./... && go test -count=1 -v ./...
++```
++
++全部编译通过且测试全部 `PASS`。
+--- a/internal/ocpi/client/client.go
++++ b/internal/ocpi/client/client.go
+@@ -310,7 +310,7 @@
+ 	}
+ 
+ 	code := ocpi.StatusCode(*env.StatusCode)
+-	if httpStatus < 200 || httpStatus > 299 {
++	if httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess {
+ 		return nil, &Error{HTTPStatus: httpStatus, Header: header, StatusCode: code, Message: env.StatusMessage}
+ 	}
+ 	// "null" is what an omitted data looks like once captured raw.
+--- /dev/null
++++ b/internal/ocpi/client/reconcile_regression_test.go
+@@ -0,0 +1,116 @@
++package client_test
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
++)
++
++type roundTripFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
++	return f(r)
++}
++
++func newTestClient(h http.HandlerFunc) *client.Client {
++	return client.New(client.Options{
++		HTTP: &http.Client{
++			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				rec := httptest.NewRecorder()
++				h(rec, r)
++				return rec.Result(), nil
++			}),
++		},
++	})
++}
++
++func TestClientRejectsNonSuccessOCPIStatusOnHTTP200(t *testing.T) {
++	tests := []struct {
++		name    string
++		code    ocpi.StatusCode
++		message string
++	}{
++		{
++			name:    "server_error_3000",
++			code:    ocpi.StatusServerError,
++			message: "partner unavailable",
++		},
++		{
++			name:    "invalid_parameters_2001",
++			code:    ocpi.StatusInvalidParameters,
++			message: "invalid date_from",
++		},
++		{
++			name:    "client_api_unusable_3001",
++			code:    ocpi.StatusClientAPIUnusable,
++			message: "upstream timeout",
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			c := newTestClient(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("X-Partner-Trace", "trace-123")
++				ocpi.WriteStatus(w, tc.code, tc.message, []any{})
++			})
++
++			resp, err := c.Get(context.Background(), "https://operator.example/ledger")
++			if err == nil {
++				t.Fatalf("Get() succeeded with resp=%+v, want *client.Error for status_code %d", resp, tc.code)
++			}
++			if resp != nil {
++				t.Fatalf("Get() returned non-nil Response on error: %+v", resp)
++			}
++
++			var ce *client.Error
++			if !errors.As(err, &ce) {
++				t.Fatalf("error type = %T, want *client.Error (%v)", err, err)
++			}
++			if ce.HTTPStatus != http.StatusOK {
++				t.Fatalf("HTTPStatus = %d, want %d", ce.HTTPStatus, http.StatusOK)
++			}
++			if ce.StatusCode != tc.code {
++				t.Fatalf("StatusCode = %d, want %d", ce.StatusCode, tc.code)
++			}
++			if ce.Message != tc.message {
++				t.Fatalf("Message = %q, want %q", ce.Message, tc.message)
++			}
++			if ce.Header.Get("X-Partner-Trace") != "trace-123" {
++				t.Fatalf("Header X-Partner-Trace = %q, want trace-123", ce.Header.Get("X-Partner-Trace"))
++			}
++			if !strings.Contains(ce.Error(), tc.message) {
++				t.Fatalf("Error() = %q, want to contain %q", ce.Error(), tc.message)
++			}
++			if desc := client.Describe(err); !strings.Contains(desc, "HTTP 200") {
++				t.Fatalf("Describe(err) = %q, want HTTP 200", desc)
++			}
++		})
++	}
++}
++
++func TestClientAcceptsSuccessOCPIStatusOnHTTP200(t *testing.T) {
++	c := newTestClient(func(w http.ResponseWriter, r *http.Request) {
++		ocpi.WriteOK(w, []string{"K21"})
++	})
++
++	resp, err := c.Get(context.Background(), "https://operator.example/ledger")
++	if err != nil {
++		t.Fatalf("Get() error = %v, want nil", err)
++	}
++	if resp.HTTPStatus != http.StatusOK || resp.StatusCode != ocpi.StatusSuccess {
++		t.Fatalf("resp status = (%d, %d), want (200, 1000)", resp.HTTPStatus, resp.StatusCode)
++	}
++	var ids []string
++	if err := resp.DecodeData(&ids); err != nil {
++		t.Fatalf("DecodeData error = %v", err)
++	}
++	if len(ids) != 1 || ids[0] != "K21" {
++		t.Fatalf("ids = %v, want [K21]", ids)
++	}
++}
+--- a/internal/ocpi/envelope.go
++++ b/internal/ocpi/envelope.go
+@@ -96,7 +96,7 @@
+ // ParseDateTime reads a partner timestamp.
+ func ParseDateTime(s string) (time.Time, error) {
+ 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+-		return t.UTC().Truncate(time.Second), nil
++		return t.UTC(), nil
+ 	}
+ 	return time.ParseInLocation("2006-01-02T15:04:05.999999999", s, time.UTC)
+ }
+--- a/internal/ocpi/paging.go
++++ b/internal/ocpi/paging.go
+@@ -85,7 +85,8 @@
+ 	q.Set("limit", strconv.Itoa(p.Limit))
+ 	if p.RawFrom != "" {
+ 		q.Set("date_from", p.RawFrom)
+-	} else if p.RawTo != "" {
++	}
++	if p.RawTo != "" {
+ 		q.Set("date_to", p.RawTo)
+ 	}
+ 	return fmt.Sprintf("<%s?%s>; rel=\"next\"", moduleURL, q.Encode())
+--- /dev/null
++++ b/internal/ocpi/reconcile_regression_test.go
+@@ -0,0 +1,214 @@
++package ocpi_test
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/wolffseb/cli-cpms/internal/ocpi"
++)
++
++func TestParseDateTimePreservesSubSecondPrecision(t *testing.T) {
++	tests := []struct {
++		name string
++		raw  string
++		want time.Time
++	}{
++		{
++			name: "rfc3339_utc_seconds",
++			raw:  "2031-05-02T08:00:00Z",
++			want: time.Date(2031, 5, 2, 8, 0, 0, 0, time.UTC),
++		},
++		{
++			name: "rfc3339_utc_millis",
++			raw:  "2031-05-01T00:00:00.400Z",
++			want: time.Date(2031, 5, 1, 0, 0, 0, 400_000_000, time.UTC),
++		},
++		{
++			name: "rfc3339_utc_nanos",
++			raw:  "2031-05-01T00:00:01.166123456Z",
++			want: time.Date(2031, 5, 1, 0, 0, 1, 166_123_456, time.UTC),
++		},
++		{
++			name: "rfc3339_offset_millis",
++			raw:  "2031-05-01T08:00:00.400+08:00",
++			want: time.Date(2031, 5, 1, 0, 0, 0, 400_000_000, time.UTC),
++		},
++		{
++			name: "no_zone_seconds",
++			raw:  "2031-05-01T00:00:00",
++			want: time.Date(2031, 5, 1, 0, 0, 0, 0, time.UTC),
++		},
++		{
++			name: "no_zone_millis",
++			raw:  "2031-05-01T00:00:00.400",
++			want: time.Date(2031, 5, 1, 0, 0, 0, 400_000_000, time.UTC),
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := ocpi.ParseDateTime(tc.raw)
++			if err != nil {
++				t.Fatalf("ParseDateTime(%q) error = %v", tc.raw, err)
++			}
++			if !got.Equal(tc.want) {
++				t.Fatalf("ParseDateTime(%q) = %s, want %s", tc.raw, got.Format(time.RFC3339Nano), tc.want.Format(time.RFC3339Nano))
++			}
++			if got.Location() != time.UTC {
++				t.Fatalf("ParseDateTime(%q) location = %v, want UTC", tc.raw, got.Location())
++			}
++		})
++	}
++}
++
++func TestPageQueryContainsSubSecondWindow(t *testing.T) {
++	q, err := ocpi.ParsePageQuery(url.Values{
++		"date_from": {"2031-05-01T00:00:00.400Z"},
++		"date_to":   {"2031-05-01T00:00:01.400Z"},
++		"limit":     {"8"},
++	}, 100)
++	if err != nil {
++		t.Fatalf("ParsePageQuery error = %v", err)
++	}
++
++	cases := []struct {
++		id   string
++		ts   string
++		want bool
++	}{
++		{"before_start_same_second", "2031-05-01T00:00:00.303Z", false},
++		{"exact_start_inclusive", "2031-05-01T00:00:00.400Z", true},
++		{"within_next_second", "2031-05-01T00:00:01.166Z", true},
++		{"exact_end_exclusive", "2031-05-01T00:00:01.400Z", false},
++		{"after_end", "2031-05-01T00:00:01.500Z", false},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.id, func(t *testing.T) {
++			ts, err := time.Parse(time.RFC3339Nano, tc.ts)
++			if err != nil {
++				t.Fatalf("time.Parse(%q): %v", tc.ts, err)
++			}
++			if got := q.Contains(ts); got != tc.want {
++				t.Fatalf("Contains(%s) = %v, want %v", tc.ts, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestWritePagePreservesBothDateFiltersInNextLink(t *testing.T) {
++	type row struct {
++		ID   string `json:"id"`
++		Time string `json:"time"`
++	}
++	all := []row{
++		{ID: "G19", Time: "2031-05-02T14:07:11Z"},
++		{ID: "S20", Time: "2031-05-02T17:23:37Z"},
++		{ID: "M44", Time: "2031-05-08T10:01:51Z"},
++		{ID: "E11", Time: "2031-05-09T15:38:01Z"},
++	}
++
++	const moduleURL = "https://operator.example/ledger"
++	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		pq, err := ocpi.ParsePageQuery(r.URL.Query(), 5)
++		if err != nil {
++			ocpi.WriteStatus(w, ocpi.StatusInvalidParameters, err.Error(), nil)
++			return
++		}
++		var matched []row
++		for _, item := range all {
++			ts, err := time.Parse(time.RFC3339Nano, item.Time)
++			if err != nil {
++				t.Fatalf("parse row time: %v", err)
++			}
++			if pq.Contains(ts) {
++				matched = append(matched, item)
++			}
++		}
++		ocpi.WritePage(w, moduleURL, pq, matched)
++	})
++
++	startURL := moduleURL + "?" + url.Values{
++		"date_from": {"2031-05-02T00:00:00Z"},
++		"date_to":   {"2031-05-09T00:00:00Z"},
++		"limit":     {"2"},
++	}.Encode()
++
++	var collected []string
++	nextURL := startURL
++	for pageNum := 1; pageNum <= 5; pageNum++ {
++		req := httptest.NewRequest(http.MethodGet, nextURL, nil)
++		rec := httptest.NewRecorder()
++		handler.ServeHTTP(rec, req)
++
++		if rec.Code != http.StatusOK {
++			t.Fatalf("page %d: HTTP %d", pageNum, rec.Code)
++		}
++		if got := rec.Header().Get("X-Total-Count"); got != "3" {
++			t.Fatalf("page %d: X-Total-Count = %q, want 3", pageNum, got)
++		}
++		if got := rec.Header().Get("X-Limit"); got != "2" {
++			t.Fatalf("page %d: X-Limit = %q, want 2", pageNum, got)
++		}
++
++		var env struct {
++			Data       []row           `json:"data"`
++			StatusCode ocpi.StatusCode `json:"status_code"`
++		}
++		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
++			t.Fatalf("page %d: decode envelope: %v", pageNum, err)
++		}
++		if env.StatusCode != ocpi.StatusSuccess {
++			t.Fatalf("page %d: status_code = %d, want 1000", pageNum, env.StatusCode)
++		}
++		for _, r := range env.Data {
++			collected = append(collected, r.ID)
++		}
++
++		link := rec.Header().Get("Link")
++		if pageNum == 1 {
++			if link == "" {
++				t.Fatalf("page 1: expected Link header")
++			}
++			rawNext, _, ok := strings.Cut(link, ">")
++			if !ok {
++				t.Fatalf("page 1: malformed Link %q", link)
++			}
++			nextURL = strings.TrimPrefix(rawNext, "<")
++			u, err := url.Parse(nextURL)
++			if err != nil {
++				t.Fatalf("page 1: parse Link URL %q: %v", nextURL, err)
++			}
++			q := u.Query()
++			if q.Get("date_from") != "2031-05-02T00:00:00Z" {
++				t.Fatalf("page 1 Link missing/wrong date_from: %q", q.Get("date_from"))
++			}
++			if q.Get("date_to") != "2031-05-09T00:00:00Z" {
++				t.Fatalf("page 1 Link missing/wrong date_to: %q", q.Get("date_to"))
++			}
++			if q.Get("offset") != "2" || q.Get("limit") != "2" {
++				t.Fatalf("page 1 Link offset/limit = (%q, %q), want (2, 2)", q.Get("offset"), q.Get("limit"))
++			}
++			continue
++		}
++		if link != "" {
++			t.Fatalf("page %d: expected no Link header on final page, got %q", pageNum, link)
++		}
++		break
++	}
++
++	want := []string{"G19", "S20", "M44"}
++	if len(collected) != len(want) {
++		t.Fatalf("collected = %v, want %v", collected, want)
++	}
++	for i := range want {
++		if collected[i] != want[i] {
++			t.Fatalf("collected[%d] = %q, want %q (all: %v)", i, collected[i], want[i], collected)
++		}
++	}
++}

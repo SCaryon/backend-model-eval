@@ -1,0 +1,293 @@
+
+===== field/lib.mjs =====
+import assert from 'node:assert/strict'
+import {createHash,randomUUID} from 'node:crypto'
+import fs from 'node:fs'
+import {join,dirname} from 'node:path'
+import {gzipSync,gunzipSync} from 'node:zlib'
+
+export const home='runs/field-130'
+export const tasks=['works','relay']
+export const profiles=JSON.parse(fs.readFileSync('compat/plan.json')).candidates
+export const anchors=['astra63-low','astra63-high','neon-low','neon-high']
+export const limits={develop:2700,build:130,test:120,process:140,works:30,relay:55,outputMiB:4,bytesPerFile:1048576,maxNew:24,ram:128,cpu:1,pids:96,repeats:5}
+export const sha=b=>createHash('sha256').update(b).digest('hex')
+export const hash=f=>sha(fs.readFileSync(f))
+export const read=f=>JSON.parse(f.endsWith('.gz')?gunzipSync(fs.readFileSync(f)):fs.readFileSync(f,'utf8'))
+export function write(f,v,update=false){
+ fs.mkdirSync(dirname(f),{recursive:true})
+ const bytes=f.endsWith('.gz')?gzipSync(JSON.stringify(v),{level:9}):JSON.stringify(v,null,2)+'\n'
+ const target=update?f+'.'+randomUUID()+'.tmp':f
+ fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600})
+ if(update)fs.renameSync(target,f)
+}
+export function tree(dir){
+ const paths=[]
+ const walk=base=>{
+  for(const d of fs.readdirSync(join(dir,base),{withFileTypes:true})){
+   if(d.name==='.DS_Store')continue
+   const p=join(base,d.name)
+   if(d.isDirectory())walk(p)
+   else{assert(d.isFile()&&fs.lstatSync(join(dir,p)).nlink===1,'requires an ordinary file '+p);paths.push(p)}
+  }
+ }
+ walk('')
+ return paths.sort()
+}
+export const hashes=dir=>Object.fromEntries(tree(dir).map(s=>[s,hash(join(dir,s))]))
+export const taskDir=task=>{assert(tasks.includes(task));return 'field/tasks/'+task}
+export const eligible=(task,path)=>new RegExp('^'+task+'/[A-Za-z][A-Za-z0-9_]{0,119}\\.go$').test(path)&&!path.endsWith('/history_test.go')&&path!=='relay/types.go'
+export const stamp=()=>new Date().toISOString()
+export const version='1.3.0'
+
+
+===== v19/controls/probes.mjs =====
+import fs from 'node:fs'
+import {join} from 'node:path'
+import assert from 'node:assert/strict'
+import {pathFor,packages} from '../catalog.mjs'
+// Transform only the merged reference, never a contestant. The alternate
+// expressions exercise equivalent behavior, not independent full solutions.
+export const alternatives={
+ im3:['read_drawing.go','currentMaxSeq - hasReadSeq','max(int64(0),currentMaxSeq - hasReadSeq)','currentMaxSeq - hasReadSeq + 1'],
+ im4:['history.go','list.window < list.nowFunc().Sub(wouldDiscard)','wouldDiscard.Before(list.nowFunc().Add(-list.window))','list.window <= list.nowFunc().Sub(wouldDiscard)'],
+ ord3:['transactions.go','events = append(events, s.endLocked(r, ReservationFailed))','dropped := s.endLocked(r, ReservationFailed); events = append(events, dropped)','events = append(events, s.endLocked(r, ReservationConsumed))'],
+ ord4:['reservations.go','s.ended = s.ended[len(s.ended)-endedKeep:]','s.ended = append([]Reservation(nil),s.ended[len(s.ended)-endedKeep:]...)','s.ended = s.ended[len(s.ended)-endedKeep-1:]'],
+ exp3:['pagination.go','seen == p.cursor.Skip','seen >= p.cursor.Skip','seen == 0'],
+ exp4:['backup_export.go','const contactPageSize = 100','const contactPageSize = 67','const contactPageSize = 101']
+}
+export function changes(task,kind){
+ if(kind==='before'||kind==='after')return {}
+ const [file,from,good,bad]=alternatives[task]
+ return Object.fromEntries(packages(task).map(dir=>{
+  const p=join(dir,file),s=fs.readFileSync(join(pathFor(task,'after'),p),'utf8')
+  assert.equal(s.split(from).length,2)
+  return [p,s.replace(from,kind==='variant'?good:bad)]
+ }))
+}
+export const expected={
+ im3:['Receipt','Rejected'],im4:['Window','Boundary','Readers'],ord3:['Occupation'],
+ ord4:['Offline'],exp3:['Preview','OldPage'],exp4:['Backup','Close']
+}
+export const tests=(r,tag)=>Array.from(r.stdout.matchAll(new RegExp('^--- '+tag+': (Test[^\\s/]+) ','gm')),m=>m[1])
+export function checkRun(x,full){
+ assert(!x.image.error&&x.image.id,'compilation failed')
+ const rounds=full?[1,2,3,4]:[1]
+ assert.deepEqual(x.results.map(r=>[r.folder,r.round,r.race]),packages(x.task).flatMap(f=>rounds.map(n=>[f,n,n===4])))
+ return x.results.every(r=>r.code===0&&!r.oom&&!r.timeout&&!r.stderr.includes('DATA RACE')&&/^PASS$/m.test(r.stdout)&&!tests(r,'FAIL').length&&(!x.exam||expected[x.task].every(k=>tests(r,'PASS').includes('TestV19'+k))))
+}
+export function checked(t,record){
+ assert.deepEqual(Object.keys(record),['before','after','variant','mutant'])
+ for(const [kind,x] of Object.entries(record)){
+  assert(x.task===t&&x.exam&&x.side===(kind==='before'?'before':'after'))
+  const ok=['after','variant'].includes(kind)
+  assert.equal(checkRun(x,kind==='after'),ok,t+kind)
+  if(!ok)for(const r of x.results){
+   assert.equal(r.code,1)
+   const fail=tests(r,'FAIL')
+   assert(fail.length&&fail.every(n=>n.startsWith('TestV19')),t+kind+JSON.stringify(fail))
+  }
+ }
+}
+
+
+===== v19/controls/run.mjs =====
+import {base,tasks,root} from '../catalog.mjs'
+import {probe} from '../runner/box.mjs'
+import {checked,changes,tests} from './probes.mjs'
+import {write} from '../../field/lib.mjs'
+import assert from 'node:assert/strict'
+for(const t of process.argv.length===2?tasks:process.argv.slice(2)){
+ assert(tasks.includes(t))
+ const record={}
+ for(const kind of ['before','after','variant','mutant']){
+  const x=probe(t,kind==='before'?kind:'after',changes(t,kind),true,kind==='after')
+  write(base+'/tmp/'+t+'-'+kind+'.json',x,true)
+  record[kind]=x
+  console.log(t,kind,x.image.error?.slice(-350)||x.results.map(r=>r.code?tests(r,'FAIL').join(',')||r.code:'OK').join(' '))
+ }
+ checked(t,record)
+ write(root+'/controls/'+t+'.json.gz',record)
+}
+
+
+===== v19/controls/try.mjs =====
+import {probe} from '../runner/box.mjs'
+import {base} from '../catalog.mjs'
+import {write} from '../../field/lib.mjs'
+for(const t of process.argv.slice(2)){
+ for(const side of ['after','before']){
+  console.log(t,side,new Date().toISOString())
+  const x=probe(t,side,{},true,false)
+  write(base+'/tmp/'+t+'-'+side+'.json',x,true)
+  if(x.image.error)console.log(x.image.error.slice(-840))
+  for(const r of x.results)console.log(r.code,(r.stdout+r.stderr).split('\n').filter(l=>/FAIL|panic|\.go:|does not exist/.test(l)).slice(0,10).join('\n').slice(0,750))
+ }
+}
+
+
+===== v19/runner/develop.json =====
+{
+  "profiles": [
+    {
+      "id": "astra62-medium",
+      "tool": "codex",
+      "name": "GPT-6.2 Astra",
+      "model": "gpt-6.2-astra",
+      "effort": "medium"
+    },
+    {
+      "id": "astra63-medium",
+      "tool": "codex",
+      "name": "GPT-6.3 Astra",
+      "model": "gpt-6.3-astra",
+      "effort": "medium"
+    },
+    {
+      "id": "astra62-high",
+      "tool": "codex",
+      "name": "GPT-6.2 Astra",
+      "model": "gpt-6.2-astra",
+      "effort": "high"
+    },
+    {
+      "id": "astra63-high",
+      "tool": "codex",
+      "name": "GPT-6.3 Astra",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    }
+  ],
+  "prompt": "请独立处理当前 Go 项目中的工单。阅读 TASK.md 和 BOUNDS.md，检查项目及产品约定，直接实现需求并补行为回归测试。执行本地验证，简短说明方案和验证结果。只在项目内操作，不联网，不访问父目录或其他项目，不调用其他模型，不提交 Git。以本工作目录中的文件交付。",
+  "flags": {
+    "codex": [
+      "--no-daemon",
+      "-a",
+      "never",
+      "exec",
+      "--ephemeral",
+      "--skip-git-repo-check",
+      "--ignore-user-config",
+      "--sandbox",
+      "workspace-write",
+      "--json",
+      "--color",
+      "never",
+      "-c",
+      "model_reasoning_effort=\"{effort}\"",
+      "-c",
+      "web_search=\"disabled\"",
+      "-c",
+      "agents.enabled=false",
+      "--disable",
+      "multi_agent",
+      "--disable",
+      "multi_agent_v2",
+      "--disable",
+      "apps",
+      "--disable",
+      "plugins",
+      "--disable",
+      "memories",
+      "--disable",
+      "hooks",
+      "--disable",
+      "browser_use",
+      "--disable",
+      "computer_use",
+      "-m",
+      "{model}"
+    ]
+  }
+}
+
+
+===== v19/runner/lib.mjs =====
+import {basename,dirname} from 'node:path'
+import {tasks,pathFor,packages,policy} from '../catalog.mjs'
+export {read,sha,hash,tree,write,stamp} from '../../field/lib.mjs'
+export const taskDir=t=>pathFor(t)
+export const limits={bytesPerFile:1048576,maxNew:24,develop:policy.minutes*60}
+export const external=k=>k.endsWith('_test.go')
+export const forbidden=s=>/^\s*\/\/\s*(?:go:|\+build\b)/m.test(s)||/\bfunc\s+(?:TestMain|TestV19\w*)\s*\(/.test(s)
+export const eligible=(t,k)=>tasks.includes(t)&&packages(t).includes(dirname(k))&&/^[a-zA-Z][A-Za-z0-9_]*\.go$/.test(basename(k))&&k!==dirname(k)+'/v19_private_test.go'
+
+
+===== v19/runner/plan.mjs =====
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {resolve,join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import fs from 'node:fs'
+import {base,pathFor,root,tasks,ids,pins,policy} from '../catalog.mjs'
+import {hashes,read,hash,sha,tree,write,stamp} from '../../field/lib.mjs'
+import {archive} from '../sources/bundle.mjs'
+import {checked} from '../controls/probes.mjs'
+export const configFile=root+'/inputs.json'
+export const privateTools=base+'/cli.json'
+export const dataDir=id=>join(root,'submissions',id)
+const cfg=read('v19/runner/develop.json')
+assert.deepEqual(cfg.profiles.map(p=>p.id),ids)
+export function assignments(){
+ const jobs=[]
+ for(let b=0;b<ids.length;b++)for(let n=0;n<tasks.length;n++){
+  const task=tasks[(n+4*b)%tasks.length]
+  const p=cfg.profiles[(tasks.indexOf(task)+b)%ids.length]
+  jobs.push({id:p.id+'-'+task+'-1',profile:p.id,tool:p.tool,effort:p.effort,model:p.model,n:1,phase:'pilot',task})
+ }
+ return jobs
+}
+export function permitted(f,phase){
+ assert.equal(phase,'pilot')
+ assert.deepEqual(f.jobs,assignments())
+ return f.jobs
+}
+const byTask=fn=>Object.fromEntries(tasks.map(t=>[t,fn(t)]))
+const digest=f=>Object.fromEntries(f.map(p=>[p,hash(p)]))
+export const programs=()=>digest(['field/lib.mjs','compat/plan.json',...tree('v19').filter(p=>!p.startsWith('report/')).map(p=>'v19/'+p)])
+export const controls=t=>root+'/controls/'+t+'.json.gz'
+export const signature=map=>sha(JSON.stringify(map))
+export function validate(live=false){
+ const f=read(configFile)
+ assert.equal(f.version,'1.9.0-pilot')
+ assert.deepEqual(f.programs,programs())
+ assert.equal(f.materials,hash(archive))
+ assert.deepEqual(f.policy,policy)
+ assert.deepEqual(f.pins,pins)
+ for(const [k,v] of Object.entries(cfg))assert.deepEqual(f[k],v)
+ for(const p of cfg.profiles)assert(f.choices.some(c=>c.model===p.model&&c.efforts.includes(p.effort)))
+ assert(Date.parse(f.preparedAt)>=Date.parse(f.seenAt)&&Date.parse(f.preparedAt)-Date.parse(f.seenAt)<3600000)
+ const jobs=permitted(f,'pilot')
+ assert.equal(new Set(jobs.map(j=>j.id)).size,24)
+ for(const t of tasks){
+  assert.deepEqual(jobs.filter(j=>j.task===t).map(j=>j.profile).sort(),ids.slice().sort())
+  assert.equal(hash(controls(t)),f.controls[t])
+  const checks=read(controls(t))
+  checked(t,checks)
+  assert(Object.values(checks).every(c=>Date.parse(c.end)<=Date.parse(f.preparedAt)))
+  if(live)assert.deepEqual(hashes(pathFor(t)),f.tasks[t])
+ }
+ if(live)assert.equal(hash(read(privateTools).codex),f.cli.codex.sha256,'CLI changed')
+ return f
+}
+function prepare(){
+ assert(!fs.existsSync(configFile)&&!fs.existsSync(root+'/submissions'))
+ const exe=read(privateTools).codex
+ const version=execFileSync(exe,['--version'],{encoding:'utf8',timeout:45000}).trim()
+ const c=read(base+'/models.json')
+ assert(Date.now()-Date.parse(c.checkedAt)<3600000&&c.cli===version)
+ const choices=c.models.filter(row=>cfg.profiles.some(p=>p.model===row.model))
+ const spec={materials:hash(archive),version:'1.9.0-pilot',primary:['astra62-high','astra63-high'],pins,policy,...cfg,
+  cli:{codex:{version,sha256:hash(exe)}},choices,seenAt:c.checkedAt,
+  jobs:assignments(),maxConcurrentPerCLI:policy.lanes,attemptsPerJob:policy.attempts,
+  tasks:byTask(t=>hashes(pathFor(t))),reference:byTask(t=>signature(hashes(pathFor(t,'after')))),
+  controls:byTask(t=>hash(controls(t))),programs:programs(),preparedAt:stamp()}
+ write(configFile,spec)
+ validate(true)
+ console.log('Frozen',spec.jobs.length,hash(configFile))
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ if(process.argv[2]==='prepare')prepare()
+ else if(process.argv[2]==='check')console.log(validate().jobs.length,hash(configFile))
+ else throw Error('use prepare or check')
+}

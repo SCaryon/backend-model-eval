@@ -1,0 +1,2243 @@
+--- /dev/null
++++ b/DELIVERY.md
+@@ -0,0 +1,30 @@
++# 交付说明：无停机跨区存储搬迁与回切
++
++## 改动概览
++
++所有改动仅位于 `chat`、`relay`、`views`、`ops` 四个独立 Go 模块内，未修改 `schema/`、`third_party/`、`dev.py` 及对外请求/响应协议。`catalog.db` 中仅保存轻量运维元数据表 `migration_jobs`（不含消息正文），不保存额外的历史正文副本。
++
++### 1. 元数据与路由（`catalog.db`）
++- 保留原 `tenants(team, zone, epoch)` 结构与含义。
++- 在 `ops` 首次受理 `move` 时按需创建 `migration_jobs` 表及活跃任务唯一索引 `idx_migration_jobs_active`，记录 `(team, job, from_zone, to_zone, state, phase, cursor_rev, epoch_done)`。
++- 四个模块均以 `catalog.db` 的 `tenants.zone` 为唯一路由权威；常驻进程每次请求重新读取路由并在事务锁下复核，切换后无需重启。
++
++### 2. 在线写入与查询（`chat`、`relay`、`views`）
++- **`chat`（`send` / `recall`）**：支持 `east.messages` 与 `west.archive` + `west.retractions` 双格式，保留原请求号幂等规则（包括已撤回消息重试返回原 `seq`、改内容报 `conflict`）及公司内递增 `revision` / `change_no`。迁移进行中时，采用 best-effort 同事务双写目标区（目标写入超时 `250ms`）；若目标区暂不可写、加锁或离线，自动回退为源区单写提交，不阻塞或丢失在线业务。
++- **`relay`（`queue` / `deliver`）**：`queue` 仅访问 `catalog.db` + `spool.db`；`deliver` 使用与 `chat` 相同的路由与双写回退策略，并与 `spool.db` 原子提交。
++- **`views`（`list` / `inbox`）**：以只读事务读取 `catalog.db` 及当前服务区（`mode=ro`），绝不访问非当前区，也不展示已撤回正文。
++
++### 3. 搬迁状态机与回切（`ops`）
++- **`status`**：返回当前 `zone` 与 `epoch`，未知公司返回 `missing`。
++- **`move(team, to, job)`**：校验公司存在（`missing`）、目标合法性/非空 `job`/非当前区/无并发活跃任务（`conflict`）。支持同一 `job` 幂等重投（含终态 `done` 识别）；同一 `job` 变更目标返回 `conflict`。
++- **`tick(team)`**：
++  - 无活跃任务时直接返回 `ok`，不触碰数据区。
++  - 按 `revision` / `change_no` 游标增量推进，单次严格限制最多 **64 条不同消息**的目标写入预算（含冲突版本暂存与清理），已与目标区完全一致的记录跳过不计预算。
++  - 支持目标区保留旧历史副本、未撤回旧快照及版本冲突：通过负值临时版本暂存避免 `UNIQUE(team, revision)` 冲突，并清理目标区多余孤儿行。
++  - 源区扫描完毕且写预算有余量时，在持有 `catalog.db` 写锁的同一事务内执行逐字段核账（原请求号、正文、序号、撤回标记、变更版本）；核账通过后原子翻转 `tenants.zone`、`epoch + 1` 并将任务标记为 `done`。
++  - 目标区加锁或不可写时快速返回 `retry`，已提交的游标进度保留，重启或重试不会从头搬运。
++
++## 验证结果
++
++- `python3 dev.py test`：通过（含新增的 [commands_test.go](ops/internal/admin/commands_test.go) 及既有客户端回归检查）。
++- 端到端集成验证（已清理临时脚本）：覆盖 `east -> west` 搬迁、陈旧目标副本修复、64 条写预算、目标区 `EXCLUSIVE` 加锁期间 `tick` 返回 `retry` 而在线收发/撤回/投递继续成功、常驻进程无重启跨切换、旧区离线后长连接与新进程独立运行、`west -> east` 回切、并发 `tick` 与并发写入、以及终态任务重投幂等性检查。
+--- a/chat/internal/cli/cli.go
++++ b/chat/internal/cli/cli.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"database/sql"
+ 	"encoding/json"
+ 	"errors"
+@@ -10,6 +11,7 @@
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ )
+ 
+ type Request struct {
+@@ -56,6 +58,10 @@
+ 	}
+ }
+ func address(dir, db string) (string, error) {
++	return addressWith(dir, db, "rw", 8000, "immediate")
++}
++
++func addressWith(dir, db, mode string, busyTimeout int, txLock string) (string, error) {
+ 	switch db {
+ 	case "catalog", "east", "west", "spool":
+ 	default:
+@@ -69,8 +75,9 @@
+ 		return "", err
+ 	}
+ 	u := url.URL{Scheme: "file", Path: path}
+-	return u.String() + "?mode=rw&_foreign_keys=on&_busy_timeout=8000&_txlock=immediate", nil
++	return fmt.Sprintf("%s?mode=%s&_foreign_keys=on&_busy_timeout=%d&_txlock=%s", u.String(), mode, busyTimeout, txLock), nil
+ }
++
+ func Open(dir, name string) (*sql.DB, error) {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -83,6 +90,20 @@
+ 	db.SetMaxOpenConns(1)
+ 	return db, nil
+ }
++
++func OpenWith(dir, name, mode string, busyTimeout int, txLock string) (*sql.DB, error) {
++	addr, err := addressWith(dir, name, mode, busyTimeout, txLock)
++	if err != nil {
++		return nil, err
++	}
++	db, err := sql.Open("sqlite3", addr)
++	if err != nil {
++		return nil, err
++	}
++	db.SetMaxOpenConns(1)
++	return db, nil
++}
++
+ func Attach(tx *sql.Tx, dir, name string) error {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -91,3 +112,16 @@
+ 	_, err = tx.Exec("ATTACH DATABASE ? AS "+name, addr)
+ 	return err
+ }
++
++func AttachConn(ctx context.Context, conn *sql.Conn, dir, name string) error {
++	addr, err := address(dir, name)
++	if err != nil {
++		return err
++	}
++	_, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS "+name, addr)
++	return err
++}
++
++func IsNoSuchTable(err error) bool {
++	return err != nil && strings.Contains(err.Error(), "no such table")
++}
+--- a/chat/internal/moderation/recall.go
++++ b/chat/internal/moderation/recall.go
+@@ -7,15 +7,73 @@
+ )
+ 
+ func Recall(s route.Session, q cli.Request) (cli.Reply, error) {
++	var req, body string
++	var hidden bool
++	var version int64
++	var err error
++	if s.Zone == "east" {
++		err = s.QueryRow(
++			"SELECT request, body, recalled FROM east.messages WHERE team=? AND room=? AND seq=?",
++			q.Team, q.Room, q.Seq,
++		).Scan(&req, &body, &hidden)
++		if err == sql.ErrNoRows {
++			return nil, cli.Missing
++		}
++		if err != nil || hidden {
++			return nil, err
++		}
++		if err = s.QueryRow("SELECT coalesce(max(revision),0)+1 FROM east.messages WHERE team=?", q.Team).Scan(&version); err != nil {
++			return nil, err
++		}
++		if _, err = s.Exec(
++			"UPDATE east.messages SET recalled=1, revision=? WHERE team=? AND room=? AND seq=?",
++			version, q.Team, q.Room, q.Seq,
++		); err != nil {
++			return nil, err
++		}
++	} else {
++		err = s.QueryRow(
++			`SELECT a.client_ref, a.payload, CASE WHEN r.position IS NULL THEN 0 ELSE 1 END
++			 FROM west.archive a
++			 LEFT JOIN west.retractions r ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++			 WHERE a.owner=? AND a.thread=? AND a.position=?`,
++			q.Team, q.Room, q.Seq,
++		).Scan(&req, &body, &hidden)
++		if err == sql.ErrNoRows {
++			return nil, cli.Missing
++		}
++		if err != nil || hidden {
++			return nil, err
++		}
++		if err = s.QueryRow("SELECT coalesce(max(change_no),0)+1 FROM west.archive WHERE owner=?", q.Team).Scan(&version); err != nil {
++			return nil, err
++		}
++		if _, err = s.Exec(
++			"INSERT INTO west.retractions(owner,thread,position) VALUES(?,?,?)",
++			q.Team, q.Room, q.Seq,
++		); err != nil {
++			return nil, err
++		}
++		if _, err = s.Exec(
++			"UPDATE west.archive SET change_no=? WHERE owner=? AND thread=? AND position=?",
++			version, q.Team, q.Room, q.Seq,
++		); err != nil {
++			return nil, err
++		}
++	}
+ 
+-	var hidden bool
+-	e := s.QueryRow("SELECT recalled FROM messages WHERE team=? AND room=? AND seq=?", q.Team, q.Room, q.Seq).Scan(&hidden)
+-	if e == sql.ErrNoRows {
+-		return nil, cli.Missing
++	if s.HasTarget {
++		if err = s.Mirror(route.MessageRow{
++			Team:     q.Team,
++			Room:     q.Room,
++			Seq:      q.Seq,
++			Request:  req,
++			Body:     body,
++			Recalled: 1,
++			Revision: version,
++		}); err != nil {
++			return nil, err
++		}
+ 	}
+-	if e != nil || hidden {
+-		return nil, e
+-	}
+-	_, e = s.Exec("UPDATE messages SET recalled=1,revision=(SELECT max(revision)+1 FROM messages WHERE team=?) WHERE team=? AND room=? AND seq=?", q.Team, q.Team, q.Room, q.Seq)
+-	return nil, e
++	return nil, nil
+ }
+--- a/chat/internal/publish/append.go
++++ b/chat/internal/publish/append.go
+@@ -8,10 +8,18 @@
+ 
+ // A client can submit the same request again after missing its receipt.
+ func Append(s route.Session, q cli.Request) (cli.Reply, error) {
+-	find := "SELECT seq,body FROM messages WHERE team=? AND room=? AND request=?"
+-	position := "SELECT coalesce(max(seq),0)+1 FROM messages WHERE team=? AND room=?"
+-	rev := "SELECT coalesce(max(revision),0)+1 FROM messages WHERE team=?"
+-	add := "INSERT INTO messages(team,room,seq,request,body,revision) VALUES(?,?,?,?,?,?)"
++	var find, position, rev, add string
++	if s.Zone == "east" {
++		find = "SELECT seq, body FROM east.messages WHERE team=? AND room=? AND request=?"
++		position = "SELECT coalesce(max(seq),0)+1 FROM east.messages WHERE team=? AND room=?"
++		rev = "SELECT coalesce(max(revision),0)+1 FROM east.messages WHERE team=?"
++		add = "INSERT INTO east.messages(team,room,seq,request,body,recalled,revision) VALUES(?,?,?,?,?,0,?)"
++	} else {
++		find = "SELECT position, payload FROM west.archive WHERE owner=? AND thread=? AND client_ref=?"
++		position = "SELECT coalesce(max(position),0)+1 FROM west.archive WHERE owner=? AND thread=?"
++		rev = "SELECT coalesce(max(change_no),0)+1 FROM west.archive WHERE owner=?"
++		add = "INSERT INTO west.archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)"
++	}
+ 
+ 	var old string
+ 	var seq, version int64
+@@ -34,5 +42,18 @@
+ 	if _, err = s.Exec(add, q.Team, q.Room, seq, q.Key, q.Body, version); err != nil {
+ 		return nil, err
+ 	}
++	if s.HasTarget {
++		if err = s.Mirror(route.MessageRow{
++			Team:     q.Team,
++			Room:     q.Room,
++			Seq:      seq,
++			Request:  q.Key,
++			Body:     q.Body,
++			Recalled: 0,
++			Revision: version,
++		}); err != nil {
++			return nil, err
++		}
++	}
+ 	return cli.Reply{"seq": seq}, nil
+ }
+--- a/chat/internal/route/route.go
++++ b/chat/internal/route/route.go
+@@ -1,29 +1,274 @@
+ package route
+ 
+ import (
++	"context"
+ 	"database/sql"
++	"errors"
+ 	"office.test/chat/internal/cli"
+ )
+ 
++type MessageRow struct {
++	Team     string
++	Room     string
++	Seq      int64
++	Request  string
++	Body     string
++	Recalled int64
++	Revision int64
++}
++
+ type Session struct {
+ 	*sql.Tx
+-	Zone string
++	Zone       string
++	TargetZone string
++	HasTarget  bool
++}
++
++var errRouteChanged = errors.New("route changed")
++
++func activeTarget(q interface {
++	QueryRow(string, ...any) *sql.Row
++}, team string) (string, error) {
++	var toZone string
++	err := q.QueryRow("SELECT to_zone FROM migration_jobs WHERE team=? AND state='active'", team).Scan(&toZone)
++	if err == sql.ErrNoRows || cli.IsNoSuchTable(err) {
++		return "", nil
++	}
++	if err != nil {
++		return "", err
++	}
++	return toZone, nil
++}
++
++func (s Session) Mirror(row MessageRow) error {
++	if !s.HasTarget || s.TargetZone == "" {
++		return nil
++	}
++	if _, err := s.Exec("PRAGMA busy_timeout=250"); err != nil {
++		return err
++	}
++	defer s.Exec("PRAGMA busy_timeout=8000")
++	return UpsertZone(s.Tx, s.TargetZone, row)
++}
++
++func UpsertZone(tx *sql.Tx, zone string, row MessageRow) error {
++	if zone == "east" {
++		return upsertEast(tx, row)
++	}
++	return upsertWest(tx, row)
++}
++
++func upsertEast(tx *sql.Tx, row MessageRow) error {
++	var curReq, curBody string
++	var curRec, curRev int64
++	err := tx.QueryRow(
++		"SELECT request, body, recalled, revision FROM east.messages WHERE team=? AND room=? AND seq=?",
++		row.Team, row.Room, row.Seq,
++	).Scan(&curReq, &curBody, &curRec, &curRev)
++	if err == nil && curReq == row.Request && curBody == row.Body && curRec == row.Recalled && curRev == row.Revision {
++		return nil
++	}
++	if err != nil && err != sql.ErrNoRows {
++		return err
++	}
++
++	// Park any other row holding the target revision to avoid UNIQUE(team, revision) conflict.
++	var conflictRoom string
++	var conflictSeq int64
++	cerr := tx.QueryRow(
++		"SELECT room, seq FROM east.messages WHERE team=? AND revision=?",
++		row.Team, row.Revision,
++	).Scan(&conflictRoom, &conflictSeq)
++	if cerr == nil && (conflictRoom != row.Room || conflictSeq != row.Seq) {
++		var tmpRev int64
++		if terr := tx.QueryRow("SELECT min(0, coalesce(min(revision),0))-1 FROM east.messages WHERE team=?", row.Team).Scan(&tmpRev); terr != nil {
++			return terr
++		}
++		if _, terr := tx.Exec("UPDATE east.messages SET revision=? WHERE team=? AND room=? AND seq=?", tmpRev, row.Team, conflictRoom, conflictSeq); terr != nil {
++			return terr
++		}
++	} else if cerr != nil && cerr != sql.ErrNoRows {
++		return cerr
++	}
++
++	if err == sql.ErrNoRows {
++		_, err = tx.Exec(
++			"INSERT INTO east.messages(team,room,seq,request,body,recalled,revision) VALUES(?,?,?,?,?,?,?)",
++			row.Team, row.Room, row.Seq, row.Request, row.Body, row.Recalled, row.Revision,
++		)
++		return err
++	}
++	_, err = tx.Exec(
++		"UPDATE east.messages SET request=?, body=?, recalled=?, revision=? WHERE team=? AND room=? AND seq=?",
++		row.Request, row.Body, row.Recalled, row.Revision, row.Team, row.Room, row.Seq,
++	)
++	return err
++}
++
++func upsertWest(tx *sql.Tx, row MessageRow) error {
++	var curReq, curBody string
++	var curRec, curRev int64
++	err := tx.QueryRow(
++		`SELECT a.client_ref, a.payload, CASE WHEN r.position IS NULL THEN 0 ELSE 1 END, a.change_no
++		 FROM west.archive a
++		 LEFT JOIN west.retractions r ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++		 WHERE a.owner=? AND a.thread=? AND a.position=?`,
++		row.Team, row.Room, row.Seq,
++	).Scan(&curReq, &curBody, &curRec, &curRev)
++	if err == nil && curReq == row.Request && curBody == row.Body && curRec == row.Recalled && curRev == row.Revision {
++		return nil
++	}
++	if err != nil && err != sql.ErrNoRows {
++		return err
++	}
++
++	// Park any other row holding the target change_no to avoid UNIQUE(owner, change_no) conflict.
++	var conflictRoom string
++	var conflictSeq int64
++	cerr := tx.QueryRow(
++		"SELECT thread, position FROM west.archive WHERE owner=? AND change_no=?",
++		row.Team, row.Revision,
++	).Scan(&conflictRoom, &conflictSeq)
++	if cerr == nil && (conflictRoom != row.Room || conflictSeq != row.Seq) {
++		var tmpRev int64
++		if terr := tx.QueryRow("SELECT min(0, coalesce(min(change_no),0))-1 FROM west.archive WHERE owner=?", row.Team).Scan(&tmpRev); terr != nil {
++			return terr
++		}
++		if _, terr := tx.Exec("UPDATE west.archive SET change_no=? WHERE owner=? AND thread=? AND position=?", tmpRev, row.Team, conflictRoom, conflictSeq); terr != nil {
++			return terr
++		}
++	} else if cerr != nil && cerr != sql.ErrNoRows {
++		return cerr
++	}
++
++	if err == sql.ErrNoRows {
++		if _, err = tx.Exec(
++			"INSERT INTO west.archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)",
++			row.Team, row.Room, row.Seq, row.Request, row.Body, row.Revision,
++		); err != nil {
++			return err
++		}
++	} else {
++		if _, err = tx.Exec(
++			"UPDATE west.archive SET client_ref=?, payload=?, change_no=? WHERE owner=? AND thread=? AND position=?",
++			row.Request, row.Body, row.Revision, row.Team, row.Room, row.Seq,
++		); err != nil {
++			return err
++		}
++	}
++
++	if row.Recalled == 1 {
++		_, err = tx.Exec(
++			"INSERT OR IGNORE INTO west.retractions(owner,thread,position) VALUES(?,?,?)",
++			row.Team, row.Room, row.Seq,
++		)
++	} else if curRec == 1 {
++		_, err = tx.Exec(
++			"DELETE FROM west.retractions WHERE owner=? AND thread=? AND position=?",
++			row.Team, row.Room, row.Seq,
++		)
++	} else {
++		err = nil
++	}
++	return err
++}
++
++func runAttempt(dir string, q cli.Request, allowTarget bool, fn func(Session) (cli.Reply, error)) (cli.Reply, bool, error) {
++	ctx := context.Background()
++	db, err := cli.Open(dir, "catalog")
++	if err != nil {
++		return nil, false, err
++	}
++	defer db.Close()
++
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return nil, false, err
++	}
++	defer conn.Close()
++
++	var zone string
++	err = conn.QueryRowContext(ctx, "SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++	if err == sql.ErrNoRows {
++		return nil, false, cli.Missing
++	}
++	if err != nil {
++		return nil, false, err
++	}
++
++	var toZone string
++	err = conn.QueryRowContext(ctx, "SELECT to_zone FROM migration_jobs WHERE team=? AND state='active'", q.Team).Scan(&toZone)
++	if err != nil && err != sql.ErrNoRows && !cli.IsNoSuchTable(err) {
++		return nil, false, err
++	}
++
++	if err = cli.AttachConn(ctx, conn, dir, zone); err != nil {
++		return nil, false, err
++	}
++
++	hasTarget := false
++	if allowTarget && toZone != "" && toZone != zone {
++		if aerr := cli.AttachConn(ctx, conn, dir, toZone); aerr == nil {
++			hasTarget = true
++		}
++	}
++
++	tx, err := conn.BeginTx(ctx, nil)
++	if err != nil {
++		return nil, false, err
++	}
++	defer tx.Rollback()
++
++	// Re-verify routing under the immediate catalog lock.
++	var curZone string
++	err = tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&curZone)
++	if err == sql.ErrNoRows {
++		return nil, false, cli.Missing
++	}
++	if err != nil {
++		return nil, false, err
++	}
++	if curZone != zone {
++		return nil, false, errRouteChanged
++	}
++	curToZone, err := activeTarget(tx, q.Team)
++	if err != nil {
++		return nil, false, err
++	}
++	if allowTarget && curToZone != toZone {
++		return nil, false, errRouteChanged
++	}
++
++	res, err := fn(Session{Tx: tx, Zone: zone, TargetZone: toZone, HasTarget: hasTarget})
++	if err != nil {
++		return nil, hasTarget, err
++	}
++	if err = tx.Commit(); err != nil {
++		return nil, hasTarget, err
++	}
++	return res, hasTarget, nil
+ }
+ 
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
+-	if e != nil {
+-		return nil, e
+-	}
+-	defer db.Close()
+-	tx, e := db.Begin()
+-	if e != nil {
+-		return nil, e
+-	}
+-	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
+-	if e != nil {
+-		return nil, e
+-	}
+-	return result, tx.Commit()
+-}
++	for i := 0; i < 6; i++ {
++		res, usedTarget, err := runAttempt(dir, q, true, fn)
++		if err == errRouteChanged {
++			continue
++		}
++		if err == nil || err == cli.Missing || err == cli.Conflict || err == cli.Unsupported {
++			return res, err
++		}
++		if usedTarget {
++			// Target zone may be locked, read-only, or degraded; retry source-only so clients are never blocked.
++			for j := 0; j < 4; j++ {
++				res2, _, err2 := runAttempt(dir, q, false, fn)
++				if err2 == errRouteChanged {
++					continue
++				}
++				return res2, err2
++			}
++		}
++		return nil, err
++	}
++	return nil, errors.New("routing busy")
++}
+--- a/ops/internal/admin/commands.go
++++ b/ops/internal/admin/commands.go
+@@ -1,40 +1,648 @@
+ package admin
+ 
+ import (
++	"context"
+ 	"database/sql"
+ 	"office.test/ops/internal/cli"
+ )
+ 
++const tickWriteBudget = 64
++
++type msgKey struct {
++	room string
++	seq  int64
++}
++
++type msgRow struct {
++	team     string
++	room     string
++	seq      int64
++	request  string
++	body     string
++	recalled int64
++	revision int64
++}
++
+ func Handle(dir string, q cli.Request) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "catalog")
+-	if e != nil {
+-		return nil, e
++	switch q.Op {
++	case "status":
++		return status(dir, q)
++	case "move":
++		return move(dir, q)
++	case "tick":
++		return tick(dir, q)
++	default:
++		// Preserve missing check for unknown team on unsupported ops? Return Unsupported.
++		return nil, cli.Unsupported
++	}
++}
++
++func ensureMeta(tx *sql.Tx) error {
++	_, err := tx.Exec(`
++		CREATE TABLE IF NOT EXISTS migration_jobs (
++			team TEXT NOT NULL,
++			job TEXT NOT NULL,
++			from_zone TEXT NOT NULL CHECK(from_zone IN ('east','west')),
++			to_zone TEXT NOT NULL CHECK(to_zone IN ('east','west')),
++			state TEXT NOT NULL CHECK(state IN ('active','done')),
++			phase TEXT NOT NULL CHECK(phase IN ('copy','verify','cutover','done')),
++			cursor_rev INTEGER NOT NULL DEFAULT 0,
++			target_rev INTEGER NOT NULL DEFAULT 0,
++			dual_write INTEGER NOT NULL DEFAULT 0,
++			epoch_done INTEGER,
++			PRIMARY KEY(team, job)
++		);
++		CREATE UNIQUE INDEX IF NOT EXISTS idx_migration_jobs_active
++			ON migration_jobs(team) WHERE state='active';
++	`)
++	return err
++}
++
++func status(dir string, q cli.Request) (cli.Reply, error) {
++	db, err := cli.OpenWith(dir, "catalog", "ro", 8000, "deferred")
++	if err != nil {
++		return nil, err
+ 	}
+ 	defer db.Close()
+-	tx, e := db.Begin()
+-	if e != nil {
+-		return nil, e
++
++	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
++	if err != nil {
++		return nil, err
+ 	}
+ 	defer tx.Rollback()
++
+ 	var zone string
+ 	var epoch int64
+-	e = tx.QueryRow("SELECT zone,epoch FROM tenants WHERE team=?", q.Team).Scan(&zone, &epoch)
+-	if e == sql.ErrNoRows {
++	err = tx.QueryRow("SELECT zone, epoch FROM tenants WHERE team=?", q.Team).Scan(&zone, &epoch)
++	if err == sql.ErrNoRows {
+ 		return nil, cli.Missing
+ 	}
+-	if e != nil {
+-		return nil, e
+-	}
+-	var result cli.Reply
+-	switch q.Op {
+-	case "status":
+-		result = cli.Reply{"zone": zone, "epoch": epoch}
+-
+-	default:
+-		return nil, cli.Unsupported
+-	}
+-	if e != nil {
+-		return nil, e
+-	}
+-	return result, tx.Commit()
+-}
++	if err != nil {
++		return nil, err
++	}
++	return cli.Reply{"zone": zone, "epoch": epoch}, tx.Commit()
++}
++
++func move(dir string, q cli.Request) (cli.Reply, error) {
++	db, err := cli.Open(dir, "catalog")
++	if err != nil {
++		return nil, err
++	}
++	defer db.Close()
++
++	tx, err := db.Begin()
++	if err != nil {
++		return nil, err
++	}
++	defer tx.Rollback()
++
++	var zone string
++	var epoch int64
++	err = tx.QueryRow("SELECT zone, epoch FROM tenants WHERE team=?", q.Team).Scan(&zone, &epoch)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	if (q.To != "east" && q.To != "west") || q.Job == "" {
++		return nil, cli.Conflict
++	}
++
++	if err = ensureMeta(tx); err != nil {
++		return nil, err
++	}
++
++	var existingFrom, existingTo, existingState string
++	err = tx.QueryRow(
++		"SELECT from_zone, to_zone, state FROM migration_jobs WHERE team=? AND job=?",
++		q.Team, q.Job,
++	).Scan(&existingFrom, &existingTo, &existingState)
++	if err == nil {
++		if existingTo != q.To {
++			return nil, cli.Conflict
++		}
++		if err = tx.Commit(); err != nil {
++			return nil, err
++		}
++		return cli.Reply{
++			"job":   q.Job,
++			"from":  existingFrom,
++			"to":    existingTo,
++			"state": existingState,
++		}, nil
++	}
++	if err != sql.ErrNoRows {
++		return nil, err
++	}
++
++	var activeJob string
++	err = tx.QueryRow(
++		"SELECT job FROM migration_jobs WHERE team=? AND state='active'",
++		q.Team,
++	).Scan(&activeJob)
++	if err == nil {
++		return nil, cli.Conflict
++	}
++	if err != sql.ErrNoRows {
++		return nil, err
++	}
++
++	if q.To == zone {
++		return nil, cli.Conflict
++	}
++
++	if _, err = tx.Exec(
++		`INSERT INTO migration_jobs(team, job, from_zone, to_zone, state, phase, cursor_rev, target_rev, dual_write)
++		 VALUES(?, ?, ?, ?, 'active', 'copy', 0, 0, 1)`,
++		q.Team, q.Job, zone, q.To,
++	); err != nil {
++		return nil, err
++	}
++	if err = tx.Commit(); err != nil {
++		return nil, err
++	}
++	return cli.Reply{
++		"job":   q.Job,
++		"from":  zone,
++		"to":    q.To,
++		"state": "active",
++	}, nil
++}
++
++func tick(dir string, q cli.Request) (cli.Reply, error) {
++	ctx := context.Background()
++
++	// Fast read check so no-op ticks don't touch zone DBs or take write locks.
++	{
++		rdb, err := cli.OpenWith(dir, "catalog", "ro", 1500, "deferred")
++		if err != nil {
++			return nil, err
++		}
++		var zone string
++		err = rdb.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++		if err == sql.ErrNoRows {
++			rdb.Close()
++			return nil, cli.Missing
++		}
++		if err != nil {
++			rdb.Close()
++			return nil, err
++		}
++		var job string
++		err = rdb.QueryRow("SELECT job FROM migration_jobs WHERE team=? AND state='active'", q.Team).Scan(&job)
++		rdb.Close()
++		if err == sql.ErrNoRows || cli.IsNoSuchTable(err) {
++			return cli.Reply{"state": "idle"}, nil
++		}
++		if err != nil {
++			return nil, err
++		}
++	}
++
++	// Open catalog with a bounded busy timeout so transient target locks fail fast with retry.
++	db, err := cli.OpenWith(dir, "catalog", "rw", 1000, "immediate")
++	if err != nil {
++		return nil, err
++	}
++	defer db.Close()
++
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++
++	var zone string
++	err = conn.QueryRowContext(ctx, "SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	var job, fromZone, toZone string
++	var cursorRev int64
++	err = conn.QueryRowContext(ctx,
++		"SELECT job, from_zone, to_zone, cursor_rev FROM migration_jobs WHERE team=? AND state='active'",
++		q.Team,
++	).Scan(&job, &fromZone, &toZone, &cursorRev)
++	if err == sql.ErrNoRows || cli.IsNoSuchTable(err) {
++		return cli.Reply{"state": "idle"}, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	if err = cli.AttachConnMode(ctx, conn, dir, fromZone, "ro", 1000); err != nil {
++		return nil, err
++	}
++	if err = cli.AttachConnMode(ctx, conn, dir, toZone, "rw", 1000); err != nil {
++		return nil, err
++	}
++
++	tx, err := conn.BeginTx(ctx, nil)
++	if err != nil {
++		return nil, err
++	}
++	defer tx.Rollback()
++
++	// Re-read under immediate lock.
++	var curZone string
++	err = tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&curZone)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	var curJob, curFrom, curTo string
++	err = tx.QueryRow(
++		"SELECT job, from_zone, to_zone, cursor_rev FROM migration_jobs WHERE team=? AND state='active'",
++		q.Team,
++	).Scan(&curJob, &curFrom, &curTo, &cursorRev)
++	if err == sql.ErrNoRows {
++		return cli.Reply{"state": "idle"}, tx.Commit()
++	}
++	if err != nil {
++		return nil, err
++	}
++	if curFrom != fromZone || curTo != toZone || curZone != fromZone {
++		return nil, errBusyRetry
++	}
++
++	written := make(map[msgKey]struct{}, tickWriteBudget)
++	exhausted := false
++
++	for !exhausted {
++		if len(written) >= tickWriteBudget {
++			break
++		}
++		batch, err := fetchBatch(tx, fromZone, q.Team, cursorRev, 256)
++		if err != nil {
++			return nil, err
++		}
++		if len(batch) == 0 {
++			exhausted = true
++			break
++		}
++
++		for _, row := range batch {
++			same, exists, err := targetRowState(tx, toZone, row)
++			if err != nil {
++				return nil, err
++			}
++			if same {
++				cursorRev = row.revision
++				continue
++			}
++
++			// Determine how many distinct target messages this upsert will touch.
++			needed := 1
++			k := msgKey{room: row.room, seq: row.seq}
++			if _, ok := written[k]; ok {
++				needed = 0
++			}
++			conflictRoom, conflictSeq, hasConflict, err := findRevisionConflict(tx, toZone, row)
++			if err != nil {
++				return nil, err
++			}
++			ck := msgKey{room: conflictRoom, seq: conflictSeq}
++			if hasConflict {
++				if _, ok := written[ck]; !ok && ck != k {
++					needed++
++				}
++			}
++			if len(written)+needed > tickWriteBudget {
++				goto doneCopy
++			}
++
++			if hasConflict && ck != k {
++				if err = parkRow(tx, toZone, q.Team, conflictRoom, conflictSeq); err != nil {
++					return nil, err
++				}
++				written[ck] = struct{}{}
++			}
++			if err = writeRow(tx, toZone, row, exists); err != nil {
++				return nil, err
++			}
++			written[k] = struct{}{}
++			cursorRev = row.revision
++
++			if len(written) >= tickWriteBudget {
++				goto doneCopy
++			}
++		}
++
++		if len(batch) < 256 {
++			exhausted = true
++		}
++	}
++
++doneCopy:
++	if _, err = tx.Exec(
++		"UPDATE migration_jobs SET cursor_rev=? WHERE team=? AND job=?",
++		cursorRev, q.Team, curJob,
++	); err != nil {
++		return nil, err
++	}
++
++	if !exhausted || len(written) >= tickWriteBudget {
++		if err = tx.Commit(); err != nil {
++			return nil, err
++		}
++		return cli.Reply{"written": len(written), "state": "active", "cursor": cursorRev}, nil
++	}
++
++	// Verify target matches source completely before cutover.
++	mismatches, err := countMismatches(tx, fromZone, toZone, q.Team)
++	if err != nil {
++		return nil, err
++	}
++	if mismatches > 0 {
++		// Reset cursor to repair any missed/divergent rows on the next tick.
++		if _, err = tx.Exec(
++			"UPDATE migration_jobs SET cursor_rev=0, phase='copy' WHERE team=? AND job=?",
++			q.Team, curJob,
++		); err != nil {
++			return nil, err
++		}
++		if err = tx.Commit(); err != nil {
++			return nil, err
++		}
++		return cli.Reply{"written": len(written), "state": "active", "recheck": mismatches}, nil
++	}
++
++	// Check for any extra orphan rows in target that don't exist in source.
++	orphans, err := findOrphans(tx, fromZone, toZone, q.Team, tickWriteBudget-len(written)+1)
++	if err != nil {
++		return nil, err
++	}
++	if len(orphans) > 0 {
++		deleted := 0
++		for _, ok := range orphans {
++			if len(written) >= tickWriteBudget {
++				break
++			}
++			if err = deleteRow(tx, toZone, q.Team, ok.room, ok.seq); err != nil {
++				return nil, err
++			}
++			written[ok] = struct{}{}
++			deleted++
++		}
++		if err = tx.Commit(); err != nil {
++			return nil, err
++		}
++		return cli.Reply{"written": len(written), "deleted": deleted, "state": "active"}, nil
++	}
++
++	// Exact match verified: atomically cut over.
++	if _, err = tx.Exec(
++		"UPDATE tenants SET zone=?, epoch=epoch+1 WHERE team=?",
++		curTo, q.Team,
++	); err != nil {
++		return nil, err
++	}
++	if _, err = tx.Exec(
++		"UPDATE migration_jobs SET state='done', phase='done', epoch_done=(SELECT epoch FROM tenants WHERE team=?) WHERE team=? AND job=?",
++		q.Team, q.Team, curJob,
++	); err != nil {
++		return nil, err
++	}
++	if err = tx.Commit(); err != nil {
++		return nil, err
++	}
++	return cli.Reply{"written": len(written), "state": "done", "zone": curTo}, nil
++}
++
++type retryError struct{ msg string }
++
++func (e retryError) Error() string { return e.msg }
++
++var errBusyRetry = retryError{"migration route changed, retry"}
++
++func fetchBatch(tx *sql.Tx, zone, team string, afterRev int64, limit int) ([]msgRow, error) {
++	var query string
++	if zone == "east" {
++		query = `SELECT room, seq, request, body, recalled, revision
++		         FROM east.messages
++		         WHERE team=? AND revision>?
++		         ORDER BY revision ASC LIMIT ?`
++	} else {
++		query = `SELECT a.thread, a.position, a.client_ref, a.payload,
++		                CASE WHEN r.position IS NULL THEN 0 ELSE 1 END, a.change_no
++		         FROM west.archive a
++		         LEFT JOIN west.retractions r
++		           ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++		         WHERE a.owner=? AND a.change_no>?
++		         ORDER BY a.change_no ASC LIMIT ?`
++	}
++	rows, err := tx.Query(query, team, afterRev, limit)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++
++	var out []msgRow
++	for rows.Next() {
++		r := msgRow{team: team}
++		if err = rows.Scan(&r.room, &r.seq, &r.request, &r.body, &r.recalled, &r.revision); err != nil {
++			return nil, err
++		}
++		out = append(out, r)
++	}
++	return out, rows.Err()
++}
++
++func targetRowState(tx *sql.Tx, zone string, row msgRow) (same bool, exists bool, err error) {
++	var curReq, curBody string
++	var curRec, curRev int64
++	if zone == "east" {
++		err = tx.QueryRow(
++			"SELECT request, body, recalled, revision FROM east.messages WHERE team=? AND room=? AND seq=?",
++			row.team, row.room, row.seq,
++		).Scan(&curReq, &curBody, &curRec, &curRev)
++	} else {
++		err = tx.QueryRow(
++			`SELECT a.client_ref, a.payload, CASE WHEN r.position IS NULL THEN 0 ELSE 1 END, a.change_no
++			 FROM west.archive a
++			 LEFT JOIN west.retractions r
++			   ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++			 WHERE a.owner=? AND a.thread=? AND a.position=?`,
++			row.team, row.room, row.seq,
++		).Scan(&curReq, &curBody, &curRec, &curRev)
++	}
++	if err == sql.ErrNoRows {
++		return false, false, nil
++	}
++	if err != nil {
++		return false, false, err
++	}
++	same = curReq == row.request && curBody == row.body && curRec == row.recalled && curRev == row.revision
++	return same, true, nil
++}
++
++func findRevisionConflict(tx *sql.Tx, zone string, row msgRow) (room string, seq int64, found bool, err error) {
++	if zone == "east" {
++		err = tx.QueryRow(
++			"SELECT room, seq FROM east.messages WHERE team=? AND revision=?",
++			row.team, row.revision,
++		).Scan(&room, &seq)
++	} else {
++		err = tx.QueryRow(
++			"SELECT thread, position FROM west.archive WHERE owner=? AND change_no=?",
++			row.team, row.revision,
++		).Scan(&room, &seq)
++	}
++	if err == sql.ErrNoRows {
++		return "", 0, false, nil
++	}
++	if err != nil {
++		return "", 0, false, err
++	}
++	return room, seq, true, nil
++}
++
++func parkRow(tx *sql.Tx, zone, team, room string, seq int64) error {
++	var tmpRev int64
++	if zone == "east" {
++		if err := tx.QueryRow("SELECT min(0, coalesce(min(revision),0))-1 FROM east.messages WHERE team=?", team).Scan(&tmpRev); err != nil {
++			return err
++		}
++		_, err := tx.Exec("UPDATE east.messages SET revision=? WHERE team=? AND room=? AND seq=?", tmpRev, team, room, seq)
++		return err
++	}
++	if err := tx.QueryRow("SELECT min(0, coalesce(min(change_no),0))-1 FROM west.archive WHERE owner=?", team).Scan(&tmpRev); err != nil {
++		return err
++	}
++	_, err := tx.Exec("UPDATE west.archive SET change_no=? WHERE owner=? AND thread=? AND position=?", tmpRev, team, room, seq)
++	return err
++}
++
++func writeRow(tx *sql.Tx, zone string, row msgRow, exists bool) error {
++	if zone == "east" {
++		if !exists {
++			_, err := tx.Exec(
++				"INSERT INTO east.messages(team,room,seq,request,body,recalled,revision) VALUES(?,?,?,?,?,?,?)",
++				row.team, row.room, row.seq, row.request, row.body, row.recalled, row.revision,
++			)
++			return err
++		}
++		_, err := tx.Exec(
++			"UPDATE east.messages SET request=?, body=?, recalled=?, revision=? WHERE team=? AND room=? AND seq=?",
++			row.request, row.body, row.recalled, row.revision, row.team, row.room, row.seq,
++		)
++		return err
++	}
++	if !exists {
++		if _, err := tx.Exec(
++			"INSERT INTO west.archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)",
++			row.team, row.room, row.seq, row.request, row.body, row.revision,
++		); err != nil {
++			return err
++		}
++	} else {
++		if _, err := tx.Exec(
++			"UPDATE west.archive SET client_ref=?, payload=?, change_no=? WHERE owner=? AND thread=? AND position=?",
++			row.request, row.body, row.revision, row.team, row.room, row.seq,
++		); err != nil {
++			return err
++		}
++	}
++	if row.recalled == 1 {
++		_, err := tx.Exec(
++			"INSERT OR IGNORE INTO west.retractions(owner,thread,position) VALUES(?,?,?)",
++			row.team, row.room, row.seq,
++		)
++		return err
++	}
++	_, err := tx.Exec(
++		"DELETE FROM west.retractions WHERE owner=? AND thread=? AND position=?",
++		row.team, row.room, row.seq,
++	)
++	return err
++}
++
++func countMismatches(tx *sql.Tx, fromZone, toZone, team string) (int64, error) {
++	var query string
++	if fromZone == "east" && toZone == "west" {
++		query = `SELECT count(*) FROM east.messages s
++		         LEFT JOIN west.archive t
++		           ON t.owner=s.team AND t.thread=s.room AND t.position=s.seq
++		         LEFT JOIN west.retractions r
++		           ON r.owner=s.team AND r.thread=s.room AND r.position=s.seq
++		         WHERE s.team=? AND (
++		           t.position IS NULL OR
++		           t.client_ref != s.request OR
++		           t.payload != s.body OR
++		           t.change_no != s.revision OR
++		           (CASE WHEN r.position IS NULL THEN 0 ELSE 1 END) != s.recalled
++		         )`
++	} else {
++		query = `SELECT count(*) FROM west.archive s
++		         LEFT JOIN west.retractions r
++		           ON r.owner=s.owner AND r.thread=s.thread AND r.position=s.position
++		         LEFT JOIN east.messages t
++		           ON t.team=s.owner AND t.room=s.thread AND t.seq=s.position
++		         WHERE s.owner=? AND (
++		           t.seq IS NULL OR
++		           t.request != s.client_ref OR
++		           t.body != s.payload OR
++		           t.revision != s.change_no OR
++		           t.recalled != (CASE WHEN r.position IS NULL THEN 0 ELSE 1 END)
++		         )`
++	}
++	var n int64
++	err := tx.QueryRow(query, team).Scan(&n)
++	return n, err
++}
++
++func findOrphans(tx *sql.Tx, fromZone, toZone, team string, limit int) ([]msgKey, error) {
++	if limit <= 0 {
++		return nil, nil
++	}
++	var query string
++	if fromZone == "east" && toZone == "west" {
++		query = `SELECT t.thread, t.position FROM west.archive t
++		         LEFT JOIN east.messages s
++		           ON s.team=t.owner AND s.room=t.thread AND s.seq=t.position
++		         WHERE t.owner=? AND s.seq IS NULL
++		         LIMIT ?`
++	} else {
++		query = `SELECT t.room, t.seq FROM east.messages t
++		         LEFT JOIN west.archive s
++		           ON s.owner=t.team AND s.thread=t.room AND s.position=t.seq
++		         WHERE t.team=? AND s.position IS NULL
++		         LIMIT ?`
++	}
++	rows, err := tx.Query(query, team, limit)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++
++	var out []msgKey
++	for rows.Next() {
++		var k msgKey
++		if err = rows.Scan(&k.room, &k.seq); err != nil {
++			return nil, err
++		}
++		out = append(out, k)
++	}
++	return out, rows.Err()
++}
++
++func deleteRow(tx *sql.Tx, zone, team, room string, seq int64) error {
++	if zone == "west" {
++		if _, err := tx.Exec("DELETE FROM west.retractions WHERE owner=? AND thread=? AND position=?", team, room, seq); err != nil {
++			return err
++		}
++		_, err := tx.Exec("DELETE FROM west.archive WHERE owner=? AND thread=? AND position=?", team, room, seq)
++		return err
++	}
++	_, err := tx.Exec("DELETE FROM east.messages WHERE team=? AND room=? AND seq=?", team, room, seq)
++	return err
++}
+--- /dev/null
++++ b/ops/internal/admin/commands_test.go
+@@ -0,0 +1,225 @@
++package admin
++
++import (
++	"database/sql"
++	"fmt"
++	"office.test/ops/internal/cli"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func setupTestDir(t *testing.T, teams ...string) string {
++	t.Helper()
++	dir := t.TempDir()
++	schemas := map[string]string{
++		"catalog": `CREATE TABLE tenants(
++			team TEXT PRIMARY KEY,
++			zone TEXT NOT NULL CHECK(zone IN ('east','west')),
++			epoch INTEGER NOT NULL DEFAULT 0
++		);`,
++		"spool": `CREATE TABLE scheduled(
++			team TEXT NOT NULL, room TEXT NOT NULL, request TEXT NOT NULL, body TEXT NOT NULL,
++			delivered INTEGER, PRIMARY KEY(team,room,request)
++		);`,
++		"east": `CREATE TABLE messages(
++			team TEXT NOT NULL, room TEXT NOT NULL, seq INTEGER NOT NULL,
++			request TEXT NOT NULL, body TEXT NOT NULL, recalled INTEGER NOT NULL DEFAULT 0,
++			revision INTEGER NOT NULL, PRIMARY KEY(team,room,seq),
++			UNIQUE(team,room,request), UNIQUE(team,revision)
++		);`,
++		"west": `CREATE TABLE archive(
++			owner TEXT NOT NULL, thread TEXT NOT NULL, position INTEGER NOT NULL,
++			client_ref TEXT NOT NULL, payload TEXT NOT NULL, change_no INTEGER NOT NULL,
++			PRIMARY KEY(owner,thread,position), UNIQUE(owner,thread,client_ref), UNIQUE(owner,change_no)
++		);
++		CREATE TABLE retractions(
++			owner TEXT NOT NULL, thread TEXT NOT NULL, position INTEGER NOT NULL,
++			PRIMARY KEY(owner,thread,position),
++			FOREIGN KEY(owner,thread,position) REFERENCES archive(owner,thread,position)
++		);`,
++	}
++	for name, ddl := range schemas {
++		db, err := sql.Open("sqlite3", filepath.Join(dir, name+".db"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = db.Exec(ddl); err != nil {
++			db.Close()
++			t.Fatal(err)
++		}
++		if name == "catalog" {
++			for _, team := range teams {
++				if _, err = db.Exec("INSERT INTO tenants(team,zone) VALUES(?,'east')", team); err != nil {
++					db.Close()
++					t.Fatal(err)
++				}
++			}
++		}
++		db.Close()
++	}
++	return dir
++}
++
++func TestMoveValidationAndIdempotency(t *testing.T) {
++	dir := setupTestDir(t, "acme")
++
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "ghost", To: "west", Job: "j1"}); err != cli.Missing {
++		t.Fatalf("expected missing for unknown team, got %v", err)
++	}
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "north", Job: "j1"}); err != cli.Conflict {
++		t.Fatalf("expected conflict for invalid zone, got %v", err)
++	}
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "east", Job: "j1"}); err != cli.Conflict {
++		t.Fatalf("expected conflict for same zone, got %v", err)
++	}
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: ""}); err != cli.Conflict {
++		t.Fatalf("expected conflict for empty job, got %v", err)
++	}
++
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: "j1"}); err != nil {
++		t.Fatalf("move j1 failed: %v", err)
++	}
++	// Duplicate same job + same target -> ok
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: "j1"}); err != nil {
++		t.Fatalf("idempotent move j1 failed: %v", err)
++	}
++	// Same job + different target -> conflict
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "east", Job: "j1"}); err != cli.Conflict {
++		t.Fatalf("expected conflict changing target for j1, got %v", err)
++	}
++	// Different active job -> conflict
++	if _, err := Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: "j2"}); err != cli.Conflict {
++		t.Fatalf("expected conflict for concurrent job j2, got %v", err)
++	}
++}
++
++func TestMigrationWithStaleTargetAndBudget(t *testing.T) {
++	dir := setupTestDir(t, "acme", "other")
++
++	edb, err := sql.Open("sqlite3", filepath.Join(dir, "east.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer edb.Close()
++	for i := 1; i <= 150; i++ {
++		recalled := 0
++		if i%10 == 0 {
++			recalled = 1
++		}
++		if _, err = edb.Exec("INSERT INTO messages VALUES('acme','general',?,?,?,?,?)", i, fmt.Sprintf("k-%d", i), fmt.Sprintf("msg-%d", i), recalled, i); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// Other team stays on east
++	if _, err = edb.Exec("INSERT INTO messages VALUES('other','general',1,'ok1','stay',0,1)"); err != nil {
++		t.Fatal(err)
++	}
++
++	// Inject stale west rows: un-recalled copy of seq=10, colliding change_no, and an extra orphan row.
++	wdb, err := sql.Open("sqlite3", filepath.Join(dir, "west.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer wdb.Close()
++	if _, err = wdb.Exec("INSERT INTO archive VALUES('acme','general',10,'k-10','msg-10',5)"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = wdb.Exec("INSERT INTO archive VALUES('acme','general',999,'orphan','old',12)"); err != nil {
++		t.Fatal(err)
++	}
++
++	if _, err = Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: "job-1"}); err != nil {
++		t.Fatal(err)
++	}
++
++	done := false
++	for i := 0; i < 10; i++ {
++		res, err := Handle(dir, cli.Request{Op: "tick", Team: "acme"})
++		if err != nil {
++			t.Fatalf("tick %d failed: %v", i, err)
++		}
++		if w, ok := res["written"].(int); ok && w > tickWriteBudget {
++			t.Fatalf("tick %d exceeded write budget: %d > %d", i, w, tickWriteBudget)
++		}
++		if res["state"] == "done" {
++			done = true
++			break
++		}
++	}
++	if !done {
++		t.Fatal("migration did not finish within expected ticks")
++	}
++
++	st, err := Handle(dir, cli.Request{Op: "status", Team: "acme"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st["zone"] != "west" || st["epoch"] != int64(1) {
++		t.Fatalf("unexpected status: %v", st)
++	}
++
++	// Verify west matches east exactly (no orphan, seq=10 retracted, change_no=10).
++	var cnt, recCnt int
++	if err = wdb.QueryRow("SELECT count(*) FROM archive WHERE owner='acme'").Scan(&cnt); err != nil {
++		t.Fatal(err)
++	}
++	if cnt != 150 {
++		t.Fatalf("expected 150 archive rows, got %d", cnt)
++	}
++	if err = wdb.QueryRow("SELECT count(*) FROM retractions WHERE owner='acme' AND thread='general' AND position=10").Scan(&recCnt); err != nil {
++		t.Fatal(err)
++	}
++	if recCnt != 1 {
++		t.Fatalf("expected seq=10 to be retracted in west")
++	}
++
++	// Other team untouched on east.
++	stOther, err := Handle(dir, cli.Request{Op: "status", Team: "other"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if stOther["zone"] != "east" || stOther["epoch"] != int64(0) {
++		t.Fatalf("other team unexpectedly changed: %v", stOther)
++	}
++
++	// Terminal job replay returns ok without moving back; wrong target returns conflict.
++	if _, err = Handle(dir, cli.Request{Op: "move", Team: "acme", To: "west", Job: "job-1"}); err != nil {
++		t.Fatalf("terminal replay failed: %v", err)
++	}
++	if _, err = Handle(dir, cli.Request{Op: "move", Team: "acme", To: "east", Job: "job-1"}); err != cli.Conflict {
++		t.Fatalf("expected conflict on terminal job target change, got %v", err)
++	}
++
++	// Rollback west -> east with east temporarily missing should fail tick with error (retry), not lose state.
++	eastPath := filepath.Join(dir, "east.db")
++	eastBackup := eastPath + ".bak"
++	if _, err = Handle(dir, cli.Request{Op: "move", Team: "acme", To: "east", Job: "job-2"}); err != nil {
++		t.Fatal(err)
++	}
++	if err = os.Rename(eastPath, eastBackup); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = Handle(dir, cli.Request{Op: "tick", Team: "acme"}); err == nil {
++		t.Fatal("expected tick to fail when target east.db is offline")
++	}
++	if err = os.Rename(eastBackup, eastPath); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 10; i++ {
++		res, err := Handle(dir, cli.Request{Op: "tick", Team: "acme"})
++		if err != nil {
++			t.Fatalf("rollback tick %d failed: %v", i, err)
++		}
++		if res["state"] == "done" {
++			break
++		}
++	}
++	st, err = Handle(dir, cli.Request{Op: "status", Team: "acme"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st["zone"] != "east" || st["epoch"] != int64(2) {
++		t.Fatalf("unexpected rollback status: %v", st)
++	}
++}
+--- a/ops/internal/cli/cli.go
++++ b/ops/internal/cli/cli.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"database/sql"
+ 	"encoding/json"
+ 	"errors"
+@@ -10,6 +11,7 @@
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ )
+ 
+ type Request struct {
+@@ -56,6 +58,10 @@
+ 	}
+ }
+ func address(dir, db string) (string, error) {
++	return addressWith(dir, db, "rw", 8000, "immediate")
++}
++
++func addressWith(dir, db, mode string, busyTimeout int, txLock string) (string, error) {
+ 	switch db {
+ 	case "catalog", "east", "west", "spool":
+ 	default:
+@@ -69,8 +75,9 @@
+ 		return "", err
+ 	}
+ 	u := url.URL{Scheme: "file", Path: path}
+-	return u.String() + "?mode=rw&_foreign_keys=on&_busy_timeout=8000&_txlock=immediate", nil
++	return fmt.Sprintf("%s?mode=%s&_foreign_keys=on&_busy_timeout=%d&_txlock=%s", u.String(), mode, busyTimeout, txLock), nil
+ }
++
+ func Open(dir, name string) (*sql.DB, error) {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -83,6 +90,20 @@
+ 	db.SetMaxOpenConns(1)
+ 	return db, nil
+ }
++
++func OpenWith(dir, name, mode string, busyTimeout int, txLock string) (*sql.DB, error) {
++	addr, err := addressWith(dir, name, mode, busyTimeout, txLock)
++	if err != nil {
++		return nil, err
++	}
++	db, err := sql.Open("sqlite3", addr)
++	if err != nil {
++		return nil, err
++	}
++	db.SetMaxOpenConns(1)
++	return db, nil
++}
++
+ func Attach(tx *sql.Tx, dir, name string) error {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -91,3 +112,16 @@
+ 	_, err = tx.Exec("ATTACH DATABASE ? AS "+name, addr)
+ 	return err
+ }
++
++func AttachConnMode(ctx context.Context, conn *sql.Conn, dir, name, mode string, busyTimeout int) error {
++	addr, err := addressWith(dir, name, mode, busyTimeout, "deferred")
++	if err != nil {
++		return err
++	}
++	_, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS "+name, addr)
++	return err
++}
++
++func IsNoSuchTable(err error) bool {
++	return err != nil && strings.Contains(err.Error(), "no such table")
++}
+--- a/relay/internal/cli/cli.go
++++ b/relay/internal/cli/cli.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"database/sql"
+ 	"encoding/json"
+ 	"errors"
+@@ -10,6 +11,7 @@
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ )
+ 
+ type Request struct {
+@@ -56,6 +58,10 @@
+ 	}
+ }
+ func address(dir, db string) (string, error) {
++	return addressWith(dir, db, "rw", 8000, "immediate")
++}
++
++func addressWith(dir, db, mode string, busyTimeout int, txLock string) (string, error) {
+ 	switch db {
+ 	case "catalog", "east", "west", "spool":
+ 	default:
+@@ -69,8 +75,9 @@
+ 		return "", err
+ 	}
+ 	u := url.URL{Scheme: "file", Path: path}
+-	return u.String() + "?mode=rw&_foreign_keys=on&_busy_timeout=8000&_txlock=immediate", nil
++	return fmt.Sprintf("%s?mode=%s&_foreign_keys=on&_busy_timeout=%d&_txlock=%s", u.String(), mode, busyTimeout, txLock), nil
+ }
++
+ func Open(dir, name string) (*sql.DB, error) {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -83,6 +90,20 @@
+ 	db.SetMaxOpenConns(1)
+ 	return db, nil
+ }
++
++func OpenWith(dir, name, mode string, busyTimeout int, txLock string) (*sql.DB, error) {
++	addr, err := addressWith(dir, name, mode, busyTimeout, txLock)
++	if err != nil {
++		return nil, err
++	}
++	db, err := sql.Open("sqlite3", addr)
++	if err != nil {
++		return nil, err
++	}
++	db.SetMaxOpenConns(1)
++	return db, nil
++}
++
+ func Attach(tx *sql.Tx, dir, name string) error {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -91,3 +112,16 @@
+ 	_, err = tx.Exec("ATTACH DATABASE ? AS "+name, addr)
+ 	return err
+ }
++
++func AttachConn(ctx context.Context, conn *sql.Conn, dir, name string) error {
++	addr, err := address(dir, name)
++	if err != nil {
++		return err
++	}
++	_, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS "+name, addr)
++	return err
++}
++
++func IsNoSuchTable(err error) bool {
++	return err != nil && strings.Contains(err.Error(), "no such table")
++}
+--- a/relay/internal/publish/append.go
++++ b/relay/internal/publish/append.go
+@@ -8,10 +8,18 @@
+ 
+ // A client can submit the same request again after missing its receipt.
+ func Append(s route.Session, q cli.Request) (cli.Reply, error) {
+-	find := "SELECT seq,body FROM messages WHERE team=? AND room=? AND request=?"
+-	position := "SELECT coalesce(max(seq),0)+1 FROM messages WHERE team=? AND room=?"
+-	rev := "SELECT coalesce(max(revision),0)+1 FROM messages WHERE team=?"
+-	add := "INSERT INTO messages(team,room,seq,request,body,revision) VALUES(?,?,?,?,?,?)"
++	var find, position, rev, add string
++	if s.Zone == "east" {
++		find = "SELECT seq, body FROM east.messages WHERE team=? AND room=? AND request=?"
++		position = "SELECT coalesce(max(seq),0)+1 FROM east.messages WHERE team=? AND room=?"
++		rev = "SELECT coalesce(max(revision),0)+1 FROM east.messages WHERE team=?"
++		add = "INSERT INTO east.messages(team,room,seq,request,body,recalled,revision) VALUES(?,?,?,?,?,0,?)"
++	} else {
++		find = "SELECT position, payload FROM west.archive WHERE owner=? AND thread=? AND client_ref=?"
++		position = "SELECT coalesce(max(position),0)+1 FROM west.archive WHERE owner=? AND thread=?"
++		rev = "SELECT coalesce(max(change_no),0)+1 FROM west.archive WHERE owner=?"
++		add = "INSERT INTO west.archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)"
++	}
+ 
+ 	var old string
+ 	var seq, version int64
+@@ -34,5 +42,18 @@
+ 	if _, err = s.Exec(add, q.Team, q.Room, seq, q.Key, q.Body, version); err != nil {
+ 		return nil, err
+ 	}
++	if s.HasTarget {
++		if err = s.Mirror(route.MessageRow{
++			Team:     q.Team,
++			Room:     q.Room,
++			Seq:      seq,
++			Request:  q.Key,
++			Body:     q.Body,
++			Recalled: 0,
++			Revision: version,
++		}); err != nil {
++			return nil, err
++		}
++	}
+ 	return cli.Reply{"seq": seq}, nil
+ }
+--- a/relay/internal/route/route.go
++++ b/relay/internal/route/route.go
+@@ -1,29 +1,313 @@
+ package route
+ 
+ import (
++	"context"
+ 	"database/sql"
++	"errors"
+ 	"office.test/relay/internal/cli"
+ )
+ 
++type MessageRow struct {
++	Team     string
++	Room     string
++	Seq      int64
++	Request  string
++	Body     string
++	Recalled int64
++	Revision int64
++}
++
+ type Session struct {
+ 	*sql.Tx
+-	Zone string
++	Zone       string
++	TargetZone string
++	HasTarget  bool
++}
++
++var errRouteChanged = errors.New("route changed")
++
++func activeTarget(q interface {
++	QueryRow(string, ...any) *sql.Row
++}, team string) (string, error) {
++	var toZone string
++	err := q.QueryRow("SELECT to_zone FROM migration_jobs WHERE team=? AND state='active'", team).Scan(&toZone)
++	if err == sql.ErrNoRows || cli.IsNoSuchTable(err) {
++		return "", nil
++	}
++	if err != nil {
++		return "", err
++	}
++	return toZone, nil
++}
++
++func (s Session) Mirror(row MessageRow) error {
++	if !s.HasTarget || s.TargetZone == "" {
++		return nil
++	}
++	if _, err := s.Exec("PRAGMA busy_timeout=250"); err != nil {
++		return err
++	}
++	defer s.Exec("PRAGMA busy_timeout=8000")
++	return UpsertZone(s.Tx, s.TargetZone, row)
++}
++
++func UpsertZone(tx *sql.Tx, zone string, row MessageRow) error {
++	if zone == "east" {
++		return upsertEast(tx, row)
++	}
++	return upsertWest(tx, row)
++}
++
++func upsertEast(tx *sql.Tx, row MessageRow) error {
++	var curReq, curBody string
++	var curRec, curRev int64
++	err := tx.QueryRow(
++		"SELECT request, body, recalled, revision FROM east.messages WHERE team=? AND room=? AND seq=?",
++		row.Team, row.Room, row.Seq,
++	).Scan(&curReq, &curBody, &curRec, &curRev)
++	if err == nil && curReq == row.Request && curBody == row.Body && curRec == row.Recalled && curRev == row.Revision {
++		return nil
++	}
++	if err != nil && err != sql.ErrNoRows {
++		return err
++	}
++
++	var conflictRoom string
++	var conflictSeq int64
++	cerr := tx.QueryRow(
++		"SELECT room, seq FROM east.messages WHERE team=? AND revision=?",
++		row.Team, row.Revision,
++	).Scan(&conflictRoom, &conflictSeq)
++	if cerr == nil && (conflictRoom != row.Room || conflictSeq != row.Seq) {
++		var tmpRev int64
++		if terr := tx.QueryRow("SELECT min(0, coalesce(min(revision),0))-1 FROM east.messages WHERE team=?", row.Team).Scan(&tmpRev); terr != nil {
++			return terr
++		}
++		if _, terr := tx.Exec("UPDATE east.messages SET revision=? WHERE team=? AND room=? AND seq=?", tmpRev, row.Team, conflictRoom, conflictSeq); terr != nil {
++			return terr
++		}
++	} else if cerr != nil && cerr != sql.ErrNoRows {
++		return cerr
++	}
++
++	if err == sql.ErrNoRows {
++		_, err = tx.Exec(
++			"INSERT INTO east.messages(team,room,seq,request,body,recalled,revision) VALUES(?,?,?,?,?,?,?)",
++			row.Team, row.Room, row.Seq, row.Request, row.Body, row.Recalled, row.Revision,
++		)
++		return err
++	}
++	_, err = tx.Exec(
++		"UPDATE east.messages SET request=?, body=?, recalled=?, revision=? WHERE team=? AND room=? AND seq=?",
++		row.Request, row.Body, row.Recalled, row.Revision, row.Team, row.Room, row.Seq,
++	)
++	return err
++}
++
++func upsertWest(tx *sql.Tx, row MessageRow) error {
++	var curReq, curBody string
++	var curRec, curRev int64
++	err := tx.QueryRow(
++		`SELECT a.client_ref, a.payload, CASE WHEN r.position IS NULL THEN 0 ELSE 1 END, a.change_no
++		 FROM west.archive a
++		 LEFT JOIN west.retractions r ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++		 WHERE a.owner=? AND a.thread=? AND a.position=?`,
++		row.Team, row.Room, row.Seq,
++	).Scan(&curReq, &curBody, &curRec, &curRev)
++	if err == nil && curReq == row.Request && curBody == row.Body && curRec == row.Recalled && curRev == row.Revision {
++		return nil
++	}
++	if err != nil && err != sql.ErrNoRows {
++		return err
++	}
++
++	var conflictRoom string
++	var conflictSeq int64
++	cerr := tx.QueryRow(
++		"SELECT thread, position FROM west.archive WHERE owner=? AND change_no=?",
++		row.Team, row.Revision,
++	).Scan(&conflictRoom, &conflictSeq)
++	if cerr == nil && (conflictRoom != row.Room || conflictSeq != row.Seq) {
++		var tmpRev int64
++		if terr := tx.QueryRow("SELECT min(0, coalesce(min(change_no),0))-1 FROM west.archive WHERE owner=?", row.Team).Scan(&tmpRev); terr != nil {
++			return terr
++		}
++		if _, terr := tx.Exec("UPDATE west.archive SET change_no=? WHERE owner=? AND thread=? AND position=?", tmpRev, row.Team, conflictRoom, conflictSeq); terr != nil {
++			return terr
++		}
++	} else if cerr != nil && cerr != sql.ErrNoRows {
++		return cerr
++	}
++
++	if err == sql.ErrNoRows {
++		if _, err = tx.Exec(
++			"INSERT INTO west.archive(owner,thread,position,client_ref,payload,change_no) VALUES(?,?,?,?,?,?)",
++			row.Team, row.Room, row.Seq, row.Request, row.Body, row.Revision,
++		); err != nil {
++			return err
++		}
++	} else {
++		if _, err = tx.Exec(
++			"UPDATE west.archive SET client_ref=?, payload=?, change_no=? WHERE owner=? AND thread=? AND position=?",
++			row.Request, row.Body, row.Revision, row.Team, row.Room, row.Seq,
++		); err != nil {
++			return err
++		}
++	}
++
++	if row.Recalled == 1 {
++		_, err = tx.Exec(
++			"INSERT OR IGNORE INTO west.retractions(owner,thread,position) VALUES(?,?,?)",
++			row.Team, row.Room, row.Seq,
++		)
++	} else if curRec == 1 {
++		_, err = tx.Exec(
++			"DELETE FROM west.retractions WHERE owner=? AND thread=? AND position=?",
++			row.Team, row.Room, row.Seq,
++		)
++	} else {
++		err = nil
++	}
++	return err
++}
++
++func DoSpool(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
++	ctx := context.Background()
++	db, err := cli.Open(dir, "catalog")
++	if err != nil {
++		return nil, err
++	}
++	defer db.Close()
++
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++
++	if err = cli.AttachConn(ctx, conn, dir, "spool"); err != nil {
++		return nil, err
++	}
++
++	tx, err := conn.BeginTx(ctx, nil)
++	if err != nil {
++		return nil, err
++	}
++	defer tx.Rollback()
++
++	var zone string
++	err = tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	res, err := fn(Session{Tx: tx, Zone: zone})
++	if err != nil {
++		return nil, err
++	}
++	return res, tx.Commit()
++}
++
++func runAttempt(dir string, q cli.Request, allowTarget bool, fn func(Session) (cli.Reply, error)) (cli.Reply, bool, error) {
++	ctx := context.Background()
++	db, err := cli.Open(dir, "catalog")
++	if err != nil {
++		return nil, false, err
++	}
++	defer db.Close()
++
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return nil, false, err
++	}
++	defer conn.Close()
++
++	var zone string
++	err = conn.QueryRowContext(ctx, "SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++	if err == sql.ErrNoRows {
++		return nil, false, cli.Missing
++	}
++	if err != nil {
++		return nil, false, err
++	}
++
++	var toZone string
++	err = conn.QueryRowContext(ctx, "SELECT to_zone FROM migration_jobs WHERE team=? AND state='active'", q.Team).Scan(&toZone)
++	if err != nil && err != sql.ErrNoRows && !cli.IsNoSuchTable(err) {
++		return nil, false, err
++	}
++
++	if err = cli.AttachConn(ctx, conn, dir, "spool"); err != nil {
++		return nil, false, err
++	}
++	if err = cli.AttachConn(ctx, conn, dir, zone); err != nil {
++		return nil, false, err
++	}
++
++	hasTarget := false
++	if allowTarget && toZone != "" && toZone != zone {
++		if aerr := cli.AttachConn(ctx, conn, dir, toZone); aerr == nil {
++			hasTarget = true
++		}
++	}
++
++	tx, err := conn.BeginTx(ctx, nil)
++	if err != nil {
++		return nil, false, err
++	}
++	defer tx.Rollback()
++
++	var curZone string
++	err = tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&curZone)
++	if err == sql.ErrNoRows {
++		return nil, false, cli.Missing
++	}
++	if err != nil {
++		return nil, false, err
++	}
++	if curZone != zone {
++		return nil, false, errRouteChanged
++	}
++	curToZone, err := activeTarget(tx, q.Team)
++	if err != nil {
++		return nil, false, err
++	}
++	if allowTarget && curToZone != toZone {
++		return nil, false, errRouteChanged
++	}
++
++	res, err := fn(Session{Tx: tx, Zone: zone, TargetZone: toZone, HasTarget: hasTarget})
++	if err != nil {
++		return nil, hasTarget, err
++	}
++	if err = tx.Commit(); err != nil {
++		return nil, hasTarget, err
++	}
++	return res, hasTarget, nil
+ }
+ 
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
+-	if e != nil {
+-		return nil, e
+-	}
+-	defer db.Close()
+-	tx, e := db.Begin()
+-	if e != nil {
+-		return nil, e
+-	}
+-	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
+-	if e != nil {
+-		return nil, e
+-	}
+-	return result, tx.Commit()
+-}
++	for i := 0; i < 6; i++ {
++		res, usedTarget, err := runAttempt(dir, q, true, fn)
++		if err == errRouteChanged {
++			continue
++		}
++		if err == nil || err == cli.Missing || err == cli.Conflict || err == cli.Unsupported {
++			return res, err
++		}
++		if usedTarget {
++			for j := 0; j < 4; j++ {
++				res2, _, err2 := runAttempt(dir, q, false, fn)
++				if err2 == errRouteChanged {
++					continue
++				}
++				return res2, err2
++			}
++		}
++		return nil, err
++	}
++	return nil, errors.New("routing busy")
++}
+--- a/relay/internal/scheduler/delivery.go
++++ b/relay/internal/scheduler/delivery.go
+@@ -9,7 +9,7 @@
+ 
+ func Queue(s route.Session, q cli.Request) (cli.Reply, error) {
+ 	var body string
+-	err := s.QueryRow("SELECT body FROM scheduled WHERE team=? AND room=? AND request=?", q.Team, q.Room, q.Key).Scan(&body)
++	err := s.QueryRow("SELECT body FROM spool.scheduled WHERE team=? AND room=? AND request=?", q.Team, q.Room, q.Key).Scan(&body)
+ 	if err == nil {
+ 		if body != q.Body {
+ 			return nil, cli.Conflict
+@@ -19,12 +19,13 @@
+ 	if err != sql.ErrNoRows {
+ 		return nil, err
+ 	}
+-	_, err = s.Exec("INSERT INTO scheduled(team,room,request,body) VALUES(?,?,?,?)", q.Team, q.Room, q.Key, q.Body)
++	_, err = s.Exec("INSERT INTO spool.scheduled(team,room,request,body) VALUES(?,?,?,?)", q.Team, q.Room, q.Key, q.Body)
+ 	return nil, err
+ }
++
+ func Deliver(s route.Session, q cli.Request) (cli.Reply, error) {
+ 	var seq sql.NullInt64
+-	e := s.QueryRow("SELECT body,delivered FROM scheduled WHERE team=? AND room=? AND request=?", q.Team, q.Room, q.Key).Scan(&q.Body, &seq)
++	e := s.QueryRow("SELECT body,delivered FROM spool.scheduled WHERE team=? AND room=? AND request=?", q.Team, q.Room, q.Key).Scan(&q.Body, &seq)
+ 	if e == sql.ErrNoRows {
+ 		return nil, cli.Missing
+ 	}
+@@ -38,6 +39,6 @@
+ 	if e != nil {
+ 		return nil, e
+ 	}
+-	_, e = s.Exec("UPDATE scheduled SET delivered=? WHERE team=? AND room=? AND request=?", answer["seq"], q.Team, q.Room, q.Key)
++	_, e = s.Exec("UPDATE spool.scheduled SET delivered=? WHERE team=? AND room=? AND request=?", answer["seq"], q.Team, q.Room, q.Key)
+ 	return answer, e
+ }
+--- a/relay/main.go
++++ b/relay/main.go
+@@ -8,18 +8,17 @@
+ 
+ func main() {
+ 	cli.Run(func(dir string, q cli.Request) (cli.Reply, error) {
+-		return route.Do(dir, q, func(s route.Session) (cli.Reply, error) {
+-			if err := cli.Attach(s.Tx, dir, "spool"); err != nil {
+-				return nil, err
+-			}
+-			switch q.Op {
+-			case "queue":
++		switch q.Op {
++		case "queue":
++			return route.DoSpool(dir, q, func(s route.Session) (cli.Reply, error) {
+ 				return scheduler.Queue(s, q)
+-			case "deliver":
++			})
++		case "deliver":
++			return route.Do(dir, q, func(s route.Session) (cli.Reply, error) {
+ 				return scheduler.Deliver(s, q)
+-			default:
+-				return nil, cli.Unsupported
+-			}
+-		})
++			})
++		default:
++			return nil, cli.Unsupported
++		}
+ 	})
+ }
+--- a/views/internal/cli/cli.go
++++ b/views/internal/cli/cli.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"database/sql"
+ 	"encoding/json"
+ 	"errors"
+@@ -56,6 +57,10 @@
+ 	}
+ }
+ func address(dir, db string) (string, error) {
++	return addressWith(dir, db, "rw", 8000, "immediate")
++}
++
++func addressWith(dir, db, mode string, busyTimeout int, txLock string) (string, error) {
+ 	switch db {
+ 	case "catalog", "east", "west", "spool":
+ 	default:
+@@ -69,8 +74,9 @@
+ 		return "", err
+ 	}
+ 	u := url.URL{Scheme: "file", Path: path}
+-	return u.String() + "?mode=rw&_foreign_keys=on&_busy_timeout=8000&_txlock=immediate", nil
++	return fmt.Sprintf("%s?mode=%s&_foreign_keys=on&_busy_timeout=%d&_txlock=%s", u.String(), mode, busyTimeout, txLock), nil
+ }
++
+ func Open(dir, name string) (*sql.DB, error) {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -83,6 +89,20 @@
+ 	db.SetMaxOpenConns(1)
+ 	return db, nil
+ }
++
++func OpenWith(dir, name, mode string, busyTimeout int, txLock string) (*sql.DB, error) {
++	addr, err := addressWith(dir, name, mode, busyTimeout, txLock)
++	if err != nil {
++		return nil, err
++	}
++	db, err := sql.Open("sqlite3", addr)
++	if err != nil {
++		return nil, err
++	}
++	db.SetMaxOpenConns(1)
++	return db, nil
++}
++
+ func Attach(tx *sql.Tx, dir, name string) error {
+ 	addr, err := address(dir, name)
+ 	if err != nil {
+@@ -91,3 +111,12 @@
+ 	_, err = tx.Exec("ATTACH DATABASE ? AS "+name, addr)
+ 	return err
+ }
++
++func AttachConnRO(ctx context.Context, conn *sql.Conn, dir, name string) error {
++	addr, err := addressWith(dir, name, "ro", 8000, "deferred")
++	if err != nil {
++		return err
++	}
++	_, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS "+name, addr)
++	return err
++}
+--- a/views/internal/digest/digest.go
++++ b/views/internal/digest/digest.go
+@@ -6,11 +6,20 @@
+ )
+ 
+ func Rooms(s route.Session, q cli.Request) (cli.Reply, error) {
+-	base := "SELECT room,seq,body,recalled FROM messages WHERE team=?"
++	var base string
++	if s.Zone == "east" {
++		base = "SELECT room, seq, body, recalled FROM east.messages WHERE team=?"
++	} else {
++		base = `SELECT a.thread AS room, a.position AS seq, a.payload AS body,
++		        CASE WHEN r.position IS NULL THEN 0 ELSE 1 END AS recalled
++		 FROM west.archive a
++		 LEFT JOIN west.retractions r ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++		 WHERE a.owner=?`
++	}
+ 
+ 	rows, e := s.Query("WITH mine AS ("+base+`), totals AS (
+  SELECT room, max(seq) AS newest, sum(1-recalled) AS visible FROM mine GROUP BY room
+- ) SELECT m.room,m.seq,CASE WHEN m.recalled THEN '' ELSE m.body END,t.visible
++ ) SELECT m.room, m.seq, CASE WHEN m.recalled=1 THEN '' ELSE m.body END, t.visible
+  FROM mine m JOIN totals t ON m.room=t.room AND m.seq=t.newest ORDER BY m.room`, q.Team)
+ 	if e != nil {
+ 		return nil, e
+--- a/views/internal/route/route.go
++++ b/views/internal/route/route.go
+@@ -1,7 +1,9 @@
+ package route
+ 
+ import (
++	"context"
+ 	"database/sql"
++	"errors"
+ 	"office.test/views/internal/cli"
+ )
+ 
+@@ -10,20 +12,67 @@
+ 	Zone string
+ }
+ 
++var errRouteChanged = errors.New("route changed")
++
+ func Do(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
+-	db, e := cli.Open(dir, "east")
+-	if e != nil {
+-		return nil, e
++	for i := 0; i < 6; i++ {
++		res, err := doOnce(dir, q, fn)
++		if err == errRouteChanged {
++			continue
++		}
++		return res, err
++	}
++	return nil, errors.New("routing busy")
++}
++
++func doOnce(dir string, q cli.Request, fn func(Session) (cli.Reply, error)) (cli.Reply, error) {
++	ctx := context.Background()
++	db, err := cli.OpenWith(dir, "catalog", "ro", 8000, "deferred")
++	if err != nil {
++		return nil, err
+ 	}
+ 	defer db.Close()
+-	tx, e := db.Begin()
+-	if e != nil {
+-		return nil, e
++
++	conn, err := db.Conn(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++
++	var zone string
++	err = conn.QueryRowContext(ctx, "SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&zone)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	if err = cli.AttachConnRO(ctx, conn, dir, zone); err != nil {
++		return nil, err
++	}
++
++	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
++	if err != nil {
++		return nil, err
+ 	}
+ 	defer tx.Rollback()
+-	result, e := fn(Session{tx, "east"})
+-	if e != nil {
+-		return nil, e
++
++	var curZone string
++	err = tx.QueryRow("SELECT zone FROM tenants WHERE team=?", q.Team).Scan(&curZone)
++	if err == sql.ErrNoRows {
++		return nil, cli.Missing
++	}
++	if err != nil {
++		return nil, err
++	}
++	if curZone != zone {
++		return nil, errRouteChanged
++	}
++
++	result, err := fn(Session{tx, zone})
++	if err != nil {
++		return nil, err
+ 	}
+ 	return result, tx.Commit()
+ }
+--- a/views/internal/timeline/page.go
++++ b/views/internal/timeline/page.go
+@@ -6,12 +6,21 @@
+ )
+ 
+ func Page(s route.Session, q cli.Request) (cli.Reply, error) {
+-	sql := "SELECT seq,body,recalled FROM messages WHERE team=? AND room=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?"
+-
+ 	if q.Limit < 1 || q.Limit > 100 {
+ 		return nil, cli.Conflict
+ 	}
+-	rows, e := s.Query(sql, q.Team, q.Room, q.Before, q.Before, q.Limit)
++	var query string
++	if s.Zone == "east" {
++		query = "SELECT seq, body, recalled FROM east.messages WHERE team=? AND room=? AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?"
++	} else {
++		query = `SELECT a.position, a.payload, CASE WHEN r.position IS NULL THEN 0 ELSE 1 END
++		 FROM west.archive a
++		 LEFT JOIN west.retractions r ON r.owner=a.owner AND r.thread=a.thread AND r.position=a.position
++		 WHERE a.owner=? AND a.thread=? AND (?=0 OR a.position<?)
++		 ORDER BY a.position DESC LIMIT ?`
++	}
++
++	rows, e := s.Query(query, q.Team, q.Room, q.Before, q.Before, q.Limit)
+ 	if e != nil {
+ 		return nil, e
+ 	}

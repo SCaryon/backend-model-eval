@@ -1,0 +1,45 @@
+"""Test dispatch and hand-off in an independent copy. Fake client cannot call any model."""
+from pack import *
+from checkin import fingerprint
+temp=Path(tempfile.mkdtemp(prefix='mock-local-',dir=LAB))
+dest=temp/OUT.relative_to(ROOT)
+shutil.copytree(SRC,dest/'starters')
+shutil.copy2(OUT/'catalog.json',dest)
+(temp/'v191').symlink_to(ROOT/'v191',target_is_directory=True)
+for file in [HERE/'batch.mjs',HERE.parent/'repo-triage/sandbox.mjs']:
+    put(temp/file.relative_to(ROOT),file.read_bytes())
+fake=temp/'local.cjs'
+put(fake,r'''#!/usr/bin/env node
+const a=process.argv.slice(2),fs=require('node:fs'),assert=require('node:assert/strict')
+if(a[0]==='--version'){console.log('mock-local');process.exit()}
+assert(a.includes('--sandbox')&&a.includes('--no-server')&&a.includes('--disable-slash-commands'))
+assert(a.at(-1).includes('禁止使用记忆')&&a.at(-1).endsWith(fs.readFileSync('TASK.md','utf-8').trim()))
+const report=x=>console.log(JSON.stringify(x))
+report({event:'init',init:{model:a[a.indexOf('--model')+1]}})
+report({event:'step_update',step_update:{tool_name:'read_file',state:'DONE'}})
+report({event:'result',result:{status:'SUCCESS',conversation_id:require('node:crypto').randomUUID()}})
+''')
+fake.chmod(0o700)
+work=temp/'.local/field-r2'
+work.mkdir(parents=True)
+save(temp/'.local/repair-140-tools.json',{'agy':str(fake)})
+save(dest/'gate.json',dict(approved=True,hashes={},checked=['mock']*3,unresolved=[]))
+for mode in ['freeze','start']:
+    x=subprocess.run(['node','experiments/field-r2/batch.mjs',mode],cwd=temp,capture_output=True,text=True,timeout=175)
+    assert x.returncode==0,(x.stderr[-530:],x.stdout[-420:])
+plan=load(dest/'plan.json')
+assert load(work/'closed.json')['sealed']==24
+seen=set()
+for job in plan['jobs']:
+    d=work/'jobs'/job['id'];m=load(d/'attempt.json')
+    receipt=load(d/'receipt.json')
+    assert m['usable'] and not m['policyAlerts'] and m['receipt']==fingerprint(receipt)
+    assert m['plan']==fingerprint(plan) and m['sessionHash'] not in seen
+    seen.add(m['sessionHash'])
+    assert receipt['files']=={n:sha(v) for n,v in readzip(dest/'starters'/(job['key']+'.zip')).items()}
+    cwd=Path((d/'location').read_text())
+    assert cwd.name.startswith('assessment-') and cwd.parent.resolve()==Path(tempfile.gettempdir()).resolve()
+    shutil.rmtree(cwd)
+record=dict(simulated=True,modelCalls=0,independentJobs=len(seen),identicalArchives=len(plan['jobs']),runner=sha((HERE/'batch.mjs').read_bytes()))
+print(record)
+save(OUT/'controls/mock-run.json',record)

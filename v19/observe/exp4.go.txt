@@ -1,0 +1,126 @@
+package importexport
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	book "github.com/jherrma/caldav-server/internal/domain/addressbook"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type probeBooks struct {
+	stubAddressBookRepo
+	out     *bytes.Buffer
+	t       *testing.T
+	partial int
+	sent    int
+	early   bool
+}
+
+func (a *probeBooks) ListObjects(ctx context.Context, id uint, limit, offset int, sort, order string) ([]book.AddressObject, int64, error) {
+	if limit < 1 || limit > 100 || sort != "name" || order != "asc" || offset < 0 {
+		a.t.Errorf("bad page request limit=%d offset=%d sort=%s/%s", limit, offset, sort, order)
+		return nil, 0, errors.New("invalid")
+	}
+	if id == 3 && offset > 0 || id == 2 {
+		return nil, 0, errors.New("read stopped")
+	}
+	if id == 1 && offset > 0 && a.out.Len() > 8192 {
+		a.early = true
+	}
+	rows := a.objects[id]
+	if offset > len(rows) {
+		a.t.Error("skipped data")
+		return nil, 0, errors.New("offset")
+	}
+	end := min(len(rows), offset+limit)
+	if id == 3 {
+		a.partial = end
+	}
+	a.sent++
+	if a.sent > 2000 {
+		a.t.Fatal("paging did not terminate")
+	}
+	return rows[offset:end], int64(len(rows)), nil
+}
+func TestV19Backup(t *testing.T) {
+	seed, _ := strconv.Atoi(os.Getenv("BENCH_ROUND"))
+	rng := rand.New(rand.NewSource(int64(seed + 787)))
+	var dst bytes.Buffer
+	r := &probeBooks{out: &dst, t: t}
+	r.books = []book.AddressBook{{ID: 1, Name: "Full"}, {ID: 2, Name: "Missing"}, {ID: 3, Name: "Partial"}, {ID: 4, Name: "Empty"}, {ID: 5, Name: "End"}}
+	r.objects = map[uint][]book.AddressObject{}
+	var want strings.Builder
+	for n := 0; n < 318+seed; n++ {
+		b := make([]byte, 1200)
+		rng.Read(b)
+		v := fmt.Sprintf("BEGIN:VCARD\r\nFN:%05d\r\nNOTE:%s\r\nEND:VCARD", n, base64.StdEncoding.EncodeToString(b))
+		if n%3 == 0 {
+			v += "\n"
+		}
+		r.objects[1] = append(r.objects[1], book.AddressObject{VCardData: v})
+		want.WriteString(v)
+		if !strings.HasSuffix(v, "\n") {
+			want.WriteString("\r\n")
+		}
+	}
+	r.objects[3] = r.objects[1]
+	r.objects[5] = []book.AddressObject{{VCardData: "tail"}}
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, r)
+	name, err := uc.Execute(context.Background(), 77, &dst)
+	if err != nil || !strings.HasSuffix(name, ".zip") {
+		t.Fatal(name, err)
+	}
+	if !r.early {
+		t.Error("no incremental output while reading large book")
+	}
+	entries := readZipEntries(t, dst.Bytes())
+	if entries["addressbooks/Full.vcf"] != want.String() {
+		t.Error("lost or changed cards")
+	}
+	if _, ok := entries["addressbooks/Missing.vcf"]; ok {
+		t.Error("entry for failed first read")
+	}
+	if s, ok := entries["addressbooks/Empty.vcf"]; !ok || s != "" {
+		t.Error("bad empty book")
+	}
+	if entries["addressbooks/End.vcf"] != "tail\r\n" {
+		t.Error("book after failed read lost")
+	}
+	partial := entries["addressbooks/Partial.vcf"]
+	if r.partial == 0 || !strings.HasPrefix(want.String(), partial) || strings.Count(partial, "END:VCARD") != r.partial {
+		t.Error("partial pages lost")
+	}
+	var meta ExportMetadata
+	if err := json.Unmarshal([]byte(entries["metadata.json"]), &meta); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{"Full": 318 + seed, "Partial": r.partial, "Empty": 0, "End": 1}
+	for _, a := range meta.AddressBooks {
+		v, ok := counts[a.Name]
+		if !ok || v != a.ContactCount {
+			t.Errorf("wrong count %v", a)
+		}
+		delete(counts, a.Name)
+	}
+	if len(counts) != 0 {
+		t.Errorf("missing metadata %v", counts)
+	}
+}
+
+type brokenArchive struct{}
+
+func (brokenArchive) Write(p []byte) (int, error) { return 0, errors.New("disk full") }
+func TestV19Close(t *testing.T) {
+	uc := NewBackupExportUseCase(&stubCalendarRepo{}, &stubAddressBookRepo{})
+	if _, err := uc.Execute(context.Background(), 7, brokenArchive{}); err == nil {
+		t.Fatal("silenced failed ZIP output")
+	}
+}

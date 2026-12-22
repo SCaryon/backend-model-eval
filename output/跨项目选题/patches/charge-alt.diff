@@ -1,0 +1,263 @@
+--- a/internal/core/reservations.go
++++ b/internal/core/reservations.go
+@@ -362,6 +362,7 @@
+ func (s *Service) endLocked(r *reservation, reason string) []Event {
+ 	r.stopTimer()
+ 	delete(s.reservations, r.ID)
++	s.rememberEndedLocked(r.Reservation, reason)
+ 	e := Event{
+ 		Kind: EventReservationEnded, At: s.now(), ChargePointID: r.ChargePointID,
+ 		EVSEUID: r.EVSEUID, ReservationID: r.ID, IDTag: r.IDTag, Detail: reason,
+@@ -373,6 +374,44 @@
+ 		events = append(events, s.endReservationSessionLocked(r, reason)...)
+ 	}
+ 	return events
++}
++
++// endedKeep is how many ended reservations core remembers for a late
++// redemption.
++const endedKeep = 50
++
++// rememberEndedLocked keeps a reservation that ended while the station may
++// still hold it, with the eMSP token and authorization_reference it came with.
++// A station that was offline redeems it all the same, and its StartTransaction
++// names the reservation: the Session that follows is an ordinary new one (the
++// reservation's own is COMPLETED, and a completed Session does not come back),
++// but it belongs to the eMSP's token and carries the reference of the command,
++// or it would never reach the partner and have no CDR (#44, gap 4). A
++// reservation the station refused, or that a transaction consumed, is not held.
++func (s *Service) rememberEndedLocked(r Reservation, reason string) {
++	if r.Token == nil || reason == ReservationConsumed || reason == ReservationRejected {
++		return
++	}
++	s.ended = append(s.ended, r)
++	if len(s.ended) > endedKeep {
++		s.ended = s.ended[len(s.ended)-endedKeep:]
++	}
++}
++
++// endedReservationLocked finds the reservation a starting transaction says it
++// redeems among those that ended, newest first: it must be the one named, on
++// this charge point and EVSE, for the tag it was made for.
++func (s *Service) endedReservationLocked(cpID, evseUID string, t TransactionStart) *Reservation {
++	if t.ReservationID == 0 {
++		return nil
++	}
++	for i := len(s.ended) - 1; i >= 0; i-- {
++		r := s.ended[i]
++		if r.ID == t.ReservationID && r.ChargePointID == cpID && r.EVSEUID == evseUID && strings.EqualFold(r.IDTag, t.IDTag) {
++			return &r
++		}
++	}
++	return nil
+ }
+ 
+ // armLocked schedules a reservation's expiry.
+--- a/internal/core/service.go
++++ b/internal/core/service.go
+@@ -206,6 +206,10 @@
+ 	mu           sync.RWMutex
+ 	cps          map[string]*chargePointState
+ 	reservations map[int]*reservation
++	// ended are the newest reservations that ended while the station may still
++	// hold them, for a session that redeems one late (see rememberEndedLocked).
++	// In memory only.
++	ended []Reservation
+ 	// profiles are the charging profiles the station accepted, as sent.
+ 	profiles []ChargingProfile
+ 	txSeq    uint64
+--- a/internal/core/transactions.go
++++ b/internal/core/transactions.go
+@@ -57,6 +57,41 @@
+ 	return id, nil
+ }
+ 
++// DuplicateStart finds the transaction a station's StartTransaction is a
++// second delivery of.
++//
++// If the connection drops after cpms processed a StartTransaction but before
++// its answer arrived, the station sends the same bytes again once it is back
++// (OCPP 1.6 §3.7: a message is retried until it is answered). Treating that as
++// a new session would hand out a second id, end the first transaction as
++// superseded, and leave the partner with a bogus completed Session and CDR
++// besides the real one (#44, gap 5). So a start for the same connector, tag,
++// meterStart and station timestamp as a transaction cpms already holds
++// (running, ended, or refused) is that transaction. t.At must be the
++// station's own timestamp: without one nothing identifies the message, and
++// found is false.
++func (s *Service) DuplicateStart(cpID string, t TransactionStart) (tx Transaction, found bool) {
++	if t.At.IsZero() {
++		return Transaction{}, false
++	}
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	cp, ok := s.cps[cpID]
++	if !ok {
++		return Transaction{}, false
++	}
++	for _, old := range cp.transactions {
++		if !old.Active() && !old.Refused {
++			continue
++		}
++		if old.ConnectorID == t.ConnectorID && old.MeterStart == t.MeterStart &&
++			old.StartedAt.Equal(t.At) && strings.EqualFold(old.IDTag, t.IDTag) {
++			return *old, true
++		}
++	}
++	return Transaction{}, false
++}
++
+ // StartTransaction records a session the station has started.
+ //
+ // If the session redeems a reservation, the reservation ends as consumed.
+@@ -120,6 +155,13 @@
+ 		res := r.Reservation
+ 		redeemed = &res
+ 		events = append(events, s.endLocked(r, ReservationConsumed)...)
++	} else if r := s.endedReservationLocked(cpID, uid, t); r != nil {
++		// A reservation cpms had already ended (its expiry passed, or its
++		// ReserveNow timed out) that the station held after all, and redeemed
++		// while offline. The session is the eMSP's: it carries the token.
++		s.log.Warn("a session redeems a reservation cpms had already ended",
++			"charge_point", cpID, "evse", uid, "reservation_id", r.ID)
++		redeemed = r
+ 	} else if r := s.reservationOnEVSELocked(cpID, uid); r != nil {
+ 		s.log.Warn("a session started on a reserved EVSE with a tag other than the reserved one; the station has dropped or consumed the reservation, dropping it",
+ 			"charge_point", cpID, "evse", uid, "reservation_id", r.ID,
+--- a/internal/ocpp/v16/handler.go
++++ b/internal/ocpp/v16/handler.go
+@@ -11,6 +11,7 @@
+ 	"encoding/json"
+ 	"fmt"
+ 	"log/slog"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -150,6 +151,45 @@
+ 		return nil, rpcErr
+ 	}
+ 
++	// The station's own timestamp is what identifies a message it sends again.
++	at, stamped := h.now(), false
++	if t, err := time.Parse(time.RFC3339, req.Timestamp); err == nil {
++		at, stamped = t, true
++	}
++	start := core.TransactionStart{
++		ConnectorID: req.ConnectorID,
++		IDTag:       req.IDTag,
++		MeterStart:  req.MeterStart,
++		At:          at,
++	}
++	if req.ReservationID != nil {
++		start.ReservationID = *req.ReservationID
++	}
++
++	// The same StartTransaction again, because the answer to the first never
++	// reached the station: it gets the first one's id and answer, and nothing
++	// is recorded twice.
++	if stamped {
++		if dup, found := h.core.DuplicateStart(cpID, start); found {
++			h.core.Seen(cpID)
++			h.log.Warn("the station sent a StartTransaction again; answering with the transaction it already has",
++				"charge_point", cpID, "transaction_id", dup.ID, "id_tag", req.IDTag, "timestamp", req.Timestamp)
++			txID, _ := strconv.Atoi(dup.ID)
++			if dup.Refused {
++				return StartTransactionConf{TransactionID: txID, IDTagInfo: IDTagInfo{Status: AuthInvalid}}, nil
++			}
++			// What the first answer said cannot be said again exactly: the
++			// tag's end may have moved. A tag that is no longer vouched for
++			// is Accepted until now, which the station's cache lets lapse at
++			// once: the transaction exists, so the answer cannot be no.
++			ok, until := h.core.TagAuthorisation(req.IDTag)
++			if !ok {
++				until = h.now()
++			}
++			return StartTransactionConf{TransactionID: txID, IDTagInfo: acceptedUntil(until)}, nil
++		}
++	}
++
+ 	// A tag nobody vouches for, and the partner does not allow, is refused
+ 	// with an Invalid idTagInfo rather than a CALLERROR: the message was
+ 	// perfectly well formed, the answer is just no.
+@@ -164,22 +204,13 @@
+ 	// one replayed after an outage) names it. So a refusal gets an id too,
+ 	// and is recorded as a transaction that never ran.
+ 	txID := h.core.NextTransactionID()
+-	start := core.TransactionStart{
+-		ID:          strconv.Itoa(txID),
+-		ConnectorID: req.ConnectorID,
+-		IDTag:       req.IDTag,
+-		MeterStart:  req.MeterStart,
+-		At:          parseTime(req.Timestamp, h.now()),
+-	}
++	start.ID = strconv.Itoa(txID)
+ 	if !ok {
+ 		h.core.Seen(cpID)
+ 		h.core.RefuseTransaction(cpID, start)
+ 		h.log.Warn("refusing transaction for unknown id tag", "charge_point", cpID, "id_tag", req.IDTag,
+ 			"transaction_id", txID)
+ 		return StartTransactionConf{TransactionID: txID, IDTagInfo: IDTagInfo{Status: AuthInvalid}}, nil
+-	}
+-	if req.ReservationID != nil {
+-		start.ReservationID = *req.ReservationID
+ 	}
+ 	h.core.StartTransaction(cpID, start)
+ 
+@@ -215,9 +246,15 @@
+ 	}
+ 	if !ok {
+ 		// The spec has no way to say "no such transaction" here, and refusing
+-		// the message would make the charger retry forever. Log and accept.
+-		h.log.Warn("stop for unknown transaction",
+-			"charge_point", cpID, "transaction_id", req.TransactionID)
++		// the message would make the charger retry forever, so it is
++		// accepted. Nothing is recorded: cpms never saw the transaction start
++		// (it ran while cpms had no state, or the start was never delivered),
++		// so there is no Session to complete, and a Session or CDR made from a
++		// stop alone would have no start time, token or EVSE: made-up data.
++		// What the station reported is only in this log line (#44, gap 3).
++		h.log.Warn("stop for unknown transaction; accepted, and nothing recorded",
++			"charge_point", cpID, "transaction_id", req.TransactionID,
++			"meter_stop", req.MeterStop, "timestamp", req.Timestamp, "reason", req.Reason, "id_tag", req.IDTag)
+ 	}
+ 	return StopTransactionConf{}, nil
+ }
+@@ -228,16 +265,31 @@
+ 		return nil, rpcErr
+ 	}
+ 
+-	reading, skipped := meterReading(req.MeterValue, h.now())
+-	for _, why := range skipped {
+-		h.log.Warn("skipping a meter value cpms cannot read",
+-			"charge_point", cpID, "connector_id", req.ConnectorID, "value", why)
+-	}
+ 	var txID string
+ 	if req.TransactionID != nil {
+ 		txID = strconv.Itoa(*req.TransactionID)
+ 	}
+-	h.core.RecordMeterValues(cpID, req.ConnectorID, txID, reading)
++	// meterValue is a list: a station that was offline may batch what it
++	// sampled. Each entry is a reading with its own time, which closes a
++	// charging period of its own, so every one is recorded, oldest first (the
++	// specification does not order them, and a period starts where the
++	// previous one ended).
++	values := slices.Clone(req.MeterValue)
++	now := h.now()
++	slices.SortStableFunc(values, func(a, b MeterValue) int {
++		return parseTime(a.Timestamp, now).Compare(parseTime(b.Timestamp, now))
++	})
++	if len(values) == 0 {
++		values = []MeterValue{{}}
++	}
++	for _, mv := range values {
++		reading, skipped := meterReading([]MeterValue{mv}, now)
++		for _, why := range skipped {
++			h.log.Warn("skipping a meter value cpms cannot read",
++				"charge_point", cpID, "connector_id", req.ConnectorID, "value", why)
++		}
++		h.core.RecordMeterValues(cpID, req.ConnectorID, txID, reading)
++	}
+ 	return emptyConf{}, nil
+ }
+ 

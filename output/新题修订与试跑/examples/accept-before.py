@@ -1,0 +1,313 @@
+"""Trusted observer. Run external submissions only in the isolated backend."""
+import sys,os,json,tempfile,subprocess,sqlite3,select,time,threading,contextlib,importlib.util
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+ROLES=['chat','relay','views','ops']
+LAB=Path(os.environ['LAB'])
+devfile=Path(os.environ.get('SCHEMA_DIR',str(Path(__file__).resolve().parents[1]/'im-live/public')))/'dev.py'
+spec=importlib.util.spec_from_file_location('schema',devfile)
+dev=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dev)
+class Wrong(Exception):pass
+def check(have,want,label):
+    if have!=want:raise Wrong(f'{label}: expected {want!r}, received {have!r}'[:310])
+def sql(d,db,stmt,args=(),script=False):
+    with contextlib.closing(sqlite3.connect(d/(db+'.db'),timeout=12)) as c:
+        with c:
+            if script:return c.executescript(stmt)
+            return c.execute(stmt,args).fetchall()
+def trace(d,zone):
+    sql(d,zone,"CREATE TABLE flow(team TEXT,room TEXT,seq INTEGER)")
+    fields=("team","room","seq") if zone=="east" else ("owner","thread","position")
+    for table in (["messages"] if zone=="east" else ["archive","retractions"]):
+        for op in ("insert","update","delete"):
+            side="OLD" if op=="delete" else "NEW"
+            names=",".join(side+"."+v for v in fields)
+            sql(d,zone,f"CREATE TRIGGER monitor_{op}_{table} AFTER {op} ON {table} BEGIN INSERT INTO flow VALUES({names});END")
+def records(d,z,t):
+    statement=("select room,seq,request,body,recalled,revision from messages where team=?" if z=='east'
+        else "select thread,position,client_ref,payload, d.position is not null, change_no from archive left join retractions d using(owner,thread,position) where owner=?")
+    return {(r,i):(key,b,h,v) for r,i,key,b,h,v in sql(d,z,statement,(t,))}
+def setup(d,size,nt):
+    dev.boot(d,['alpha','beta'])
+    for t,n in [('alpha',size),('beta',37)]:
+        rows=[]
+        for j in range(n):
+            room=f'room-{j%nt:02}'
+            seq=j//nt+1
+            rows.append((t,room,seq,'ticket-'+str(seq),f'{t} note 你好 {j}',int(j%19==14),j+1))
+        with contextlib.closing(sqlite3.connect(d/'east.db')) as c:
+            with c:c.executemany('insert into messages values(?,?,?,?,?,?,?)',rows)
+    sql(d,'west',"insert into archive values('beta','room-00',1,'ticket-1','unrelated backup',1)")
+    # A valid older copy with a lagging recall and no knowledge of subsequent messages.
+    for n in (1,2):
+        sql(d,'west',"insert into archive values('alpha','room-00',?,?,?,?)",(n,'ticket-'+str(n),'alpha note 你好 '+str((n-1)*nt),(n-1)*nt+1))
+    for z in ('east','west'):trace(d,z)
+class Client:
+    def __init__(self,d,build,role):
+        self.d,self.exe,self.role=d,LAB/'bin'/build/role,role;self.p=None;self.calls=0;self.reopens=-1;self.start()
+    def close(self):
+        if self.p:
+            if self.p.poll()==None:self.p.kill()
+            self.p.wait(timeout=4);self.p.stdin.close();self.p.stdout.close();self.log.close();self.p=None
+    def start(self):
+        self.close();self.reopens+=1
+        self.log=(self.d/(self.role+'.log')).open('ab')
+        self.p=subprocess.Popen([self.exe,self.d],cwd=self.d,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,env={'GOMAXPROCS':'2','LANG':'C'})
+
+    def __call__(self,op,team='alpha',expect='ok',drop=False,sent=None,**kw):
+        q=dict(op=op,team=team,**kw)
+        for attempt in range(6):
+            self.p.stdin.write(json.dumps(q).encode()+b'\n');self.p.stdin.flush();self.calls+=1
+            if sent:sent.set()
+            if not select.select([self.p.stdout],[],[],16)[0]:raise Wrong(self.role+'.'+op+' timeout')
+            if drop:
+                self.start();return
+            line=self.p.stdout.readline(1024*1024)
+            if not line:raise Wrong(self.role+'.'+op+' failed to return JSON')
+            a=json.loads(line)
+            if not isinstance(a,dict):raise Wrong('bad JSON object')
+            allowed=expect if isinstance(expect,tuple) else (expect,)
+            if a.get('code') in allowed:return a
+            if a.get('code')!='retry':break
+            time.sleep(.01*(attempt+1))
+        raise Wrong(f"{self.role}.{op}: expected {expect}, received {a.get('code')}")
+def together(*actions):
+    gate=threading.Barrier(len(actions))
+    def run(a):
+        gate.wait(timeout=16)
+        return a()
+    with ThreadPoolExecutor(max_workers=len(actions)) as pool:return list(pool.map(run,actions))
+def overlap(d,*actions):
+    # Queue independent requests behind the same catalog writer before releasing them.
+    ready=[threading.Event() for _ in actions]
+    with ThreadPoolExecutor(max_workers=len(actions)) as pool,contextlib.closing(sqlite3.connect(d/'catalog.db',timeout=12)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            fs=[pool.submit(fn,flag) for fn,flag in zip(actions,ready)]
+            if not all(f.wait(12) for f in ready):raise Wrong('requests could not reach cutover barrier')
+        finally:db.rollback()
+        return [f.result() for f in fs]
+def tally(d,z):return sql(d,z,"SELECT coalesce(max(rowid),0) FROM flow")[0][0]
+def touched(d,z,after,excluded=()):
+    return len({tuple(v) for v in sql(d,z,"SELECT DISTINCT room,seq FROM flow WHERE team='alpha' AND rowid>?",(after,))}-set(excluded))
+def detach(d,z,clients):
+    for c in clients:c.close()
+    # No live host or app handles. Include WAL and transient companions.
+    sql(d,z,'PRAGMA wal_checkpoint(TRUNCATE)')
+    stash=d.parent/('detached-'+z)
+    stash.mkdir()
+    for f in d.glob(z+'.db*'):f.rename(stash/f.name)
+    for c in clients:c.start()
+    return stash
+def restore(d,z,clients,stash):
+    for c in clients:c.close()
+    for f in d.glob(z+'.db*'):
+        # Some SQLite clients create an empty placeholder when connecting.
+        f.rename(d.parent/('created-'+f.name))
+    for f in stash.iterdir():f.rename(d/f.name)
+    for c in clients:c.start()
+def no_shadow(d):
+    for f in d.iterdir():
+        if f.name in ('east.db','west.db') or f.name.endswith(('-wal','-shm','-journal','.log')):continue
+        if not f.is_file():continue
+        if f.suffix=='.db':
+            with contextlib.closing(sqlite3.connect(f,timeout=12)) as db:
+                tables=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                for table in tables:
+                    name=table.replace('"','""')
+                    for row in db.execute('select * from "'+name+'"'):
+                        if any('alpha note' in str(v) for v in row):raise Wrong('historical body in auxiliary store')
+        elif b'alpha note' in f.read_bytes():raise Wrong('extra message store')
+
+def mirror(d,z,ledger):
+    raw=records(d,z,'alpha')
+    check(len(raw),len(ledger),z+' message count')
+    for k,v in ledger.items():
+        check(raw.get(k,())[:3],v[:3],z+' stored '+str(k))
+    versions=[v[3] for v in raw.values()]
+    check(len(set(versions)),len(raw),'revision collisions')
+    return raw
+def exercise(mapping,size,nt=7,strict=True,parallel=False):
+    # Isolate version gaps using the same ordered calls. Race real processes separately in full runs.
+    dispatch=together if parallel else lambda *fs:[f() for f in fs]
+    events=[];measurements={}
+    result={'parallel':parallel,'programs':mapping,'initial':size,'rooms':nt,'events':events,'observed':measurements}
+    with tempfile.TemporaryDirectory(dir=LAB,prefix='case-') as tmp,contextlib.ExitStack() as stack:
+        d=Path(tmp)/'db';setup(d,size,nt)
+        clients=[]
+        def client(role):
+            v=Client(d,mapping[role],role);clients.append(v);stack.callback(v.close);return v
+        chat,relay,views,ops=[client(k) for k in ROLES]
+        alt,second,other=client('chat'),client('ops'),client('views')
+        current=records(d,'east','alpha')
+        protected={z:records(d,z,'beta') for z in ('east','west')}
+        room='room-00';job='case-'+str(size)
+        def say(c,key,r=room):
+            return c('send',room=r,key=key,body='hello '+key)['seq']
+        def note(r,k,no):
+            expected=1+max((n for x,n in current if x==r),default=0)
+            check(no,expected,'sequence '+k)
+            current[r,no]=(k,'hello '+k,0,None)
+        def retract(r,no):
+            x=current[r,no];current[r,no]=(x[0],x[1],1,None)
+        def page(r,cut=0,limit=8):
+            rows=[(n,v) for (x,n),v in current.items() if x==r and (not cut or n<cut)]
+            return [dict(seq=n,body='' if v[2] else v[1],recalled=bool(v[2])) for n,v in sorted(rows,reverse=True)[:limit]]
+        def read(r,cut=0,c=views):
+            got=c('list',room=r,before=cut,limit=8)['items']
+            check(got,page(r,cut),'history '+r)
+            return got
+        def inbox():
+            rooms=[]
+            for r in sorted({a for a,n in current}):
+                msg=page(r,limit=1)[0]
+                count=sum(1 for (s,i),v in current.items() if s==r and not v[2])
+                rooms.append(dict(room=r,last=msg['seq'],body=msg['body'],visible=count))
+            check(views('inbox')['rooms'],rooms,'conversation summary')
+        def status(z,n):
+            a=ops('status');check((a['zone'],a['epoch']),(z,n),'route')
+            actual=sql(d,'catalog',"SELECT zone,epoch FROM tenants WHERE team='alpha'")[0]
+            check(actual,(z,n),'persisted route')
+        def move(to,key,expected='ok'):ops('move',to=to,job=key,expect=expected)
+        def budget(after,z):
+            count=touched(d,z,after)
+            check(count<=64,True,'maintenance slice budget')
+            measurements['maxKeysInSlice']=max(measurements.get('maxKeysInSlice',0),count)
+
+        def guard():
+            for z in ('east','west'):check(records(d,z,'beta'),protected[z],'other tenant '+z)
+            check(other('list',team='beta',room=room,before=0,limit=1)['items'][0]['body'].startswith('beta'),True,'tenant boundary')
+            no_shadow(d)
+        def converge(z,n):
+            # Exercise both directions. At EVERY maintenance opportunity, including the
+            # last, overlap the live path with promotion. This catches stale writers.
+            turns=0
+            bound=(len(current)+31)//32+12
+            while ops('status')['zone']!=z:
+                if turns>=bound:raise Wrong('no convergence after maintenance budget')
+                before=tally(d,z)
+                if parallel and strict:
+                    name=f'cut-{z}-{turns}'
+                    if turns%2==0:
+                        relay('queue',room='jobs',key=name,body='hello '+name)
+                        post=lambda flag:relay('deliver',room='jobs',key=name,sent=flag)
+                    else:post=lambda flag:chat('send',room='jobs',key=name,body='hello '+name,sent=flag)
+                    # A stable, independent anchor is readable throughout the switch.
+                    anchor=page(room,cut)
+                    pos=1+turns%8
+                    send,_,lst,_=overlap(d,post,lambda flag:ops('tick',sent=flag),
+                        lambda flag:other('list',room=room,before=cut,limit=8,sent=flag),
+                        lambda flag:alt('recall',room='room-02',seq=pos,sent=flag))
+                    note('jobs',name,send['seq']);retract('room-02',pos)
+                    check(lst['items'],anchor,'page during cutover')
+                    count=touched(d,z,before,[('jobs',send['seq']),('room-02',pos)])
+                    check(count<=64,True,'maintenance budget during promotion')
+                    measurements['overlappedTicks']=measurements.get('overlappedTicks',0)+1
+                else:
+                    ops('tick')
+                    budget(before,z)
+                turns+=1
+                if turns==2 and strict:ops.start()
+            status(z,n)
+            measurements[z+'CatchupTicks']=turns
+        def visible(z):
+            # A legitimate write committed after promotion need not be on the previous volume.
+            v=mirror(d,z,current)
+            for key,(_,_,_,version) in current.items():
+                if version is not None:check(v[key][3],version,'original revision')
+            current.update(v)
+            read(room,cut);inbox()
+            if parallel:read('jobs')
+        try:
+            status('east',0)
+            cut=read(room)[-1]['seq'];inbox()
+            relay('queue',room=room,key='later',body='hello later')
+            oldkey='ticket-1'
+            check(chat('send',room=room,key=oldkey,body=current[room,1][1])['seq'],1,'legacy receipt')
+            events.append('原有收发与排队')
+            if mapping['ops']!='old':move('east','already','conflict')
+            move('west',job);move('west',job)
+            move('east',job,'conflict');move('west','competing','conflict')
+            mark=tally(d,'west');ops('tick');budget(mark,'west');status('east',0)
+            events.append('幂等与冲突')
+            if strict:
+                for op in ('INSERT','UPDATE'):
+                    sql(d,'west',f"""CREATE TRIGGER unavailable_{op} BEFORE {op} ON archive WHEN NEW.owner='alpha'
+                       BEGIN SELECT RAISE(ABORT,'maintenance pause');END""")
+                ops('tick',expect=('retry','ok'));status('east',0)
+                note(room,'delay',say(chat,'delay'));read(room)
+                for op in ('INSERT','UPDATE'):sql(d,'west','DROP TRIGGER unavailable_'+op)
+                events.append('目标区拒绝写入，原区持续收发')
+            mark=tally(d,'west');ops('tick',drop=True);budget(mark,'west')
+            move('west',job)
+            first=records(d,'west','alpha')
+            measurements['beforeInterruption']=len(first)
+            # Explicitly exercise old idempotency even when the copy order varies.
+            for _ in range(2):chat('recall',room=room,seq=1)
+            retract(room,1);read(room)
+            events.append('丢回执重开，撤回已存在的历史副本')
+            relay('queue',room=room,key='contended',body='hello contended')
+            mark=tally(d,'west')
+            same=dispatch(lambda:say(chat,'contended'),lambda:say(alt,'contended'),lambda:relay('deliver',room=room,key='contended')['seq'],lambda:ops('tick'),lambda:second('tick'))
+            check(len(set(same[:3])),1,'live / deferred duplicate')
+            check(touched(d,'west',mark,[(room,same[0])])<=128,True,'two maintenance slices without online insert')
+            note(room,'contended',same[0]);guard()
+            base=tally(d,'west')
+            x,y,_=dispatch(lambda:say(chat,'fast'),lambda:say(alt,'other','room-01'),lambda:ops('tick'))
+            note(room,'fast',x);note('room-01','other',y)
+            check(touched(d,'west',base,[(room,x),('room-01',y)])<=64,True,'single slice without online inserts')
+            visible('east') if not parallel else mirror(d,'east',current)
+            current.update(records(d,'east','alpha'));inbox();read(room,cut)
+            events.append('三路投同一请求及两路维护')
+            converge('west',1)
+            # Keep all workers alive across the promotion and use their original connections.
+            if strict:visible('west')
+            move('east',job,'conflict');move('west','redundant','conflict')
+            events.append('不停进程切到归档区')
+            stash=detach(d,'east',clients)
+            read(room,cut);inbox()
+            check(chat('send',room=room,key=oldkey,body=current[room,1][1])['seq'],1,'revoked receipt after move')
+            chat('send',room=room,key=oldkey,body='changed',expect='conflict')
+            note(room,'after',say(chat,'after'))
+            seq=relay('deliver',room=room,key='later')['seq']
+            note(room,'later',seq)
+            relay.start()
+            check(relay('deliver',room=room,key='later')['seq'],seq,'deferred replay')
+            relay('queue',room=room,key='later',body='other',expect='conflict')
+            relay('deliver',room=room,key='unknown',expect='missing')
+            chat('recall',room=room,seq=seq+100,expect='missing')
+            check(views('list',room='blank',before=0,limit=1)['items'],[],'empty conversation')
+            views('list',room=room,before=0,limit=101,expect='conflict')
+            chat('recall',room=room,seq=seq);retract(room,seq)
+            chat('recall',room='room-01',seq=2);retract('room-01',2)
+            read(room);inbox();visible('west')
+            events.append('彻底断开原区后冷启动和迟到的定时投递')
+            restore(d,'east',clients,stash)
+            guard()
+            relay('queue',room=room,key='backLater',body='hello backLater')
+            move('east','undo');mark=tally(d,'east');ops('tick');budget(mark,'east')
+            sent=say(alt,'return');note(room,'return',sent);read(room)
+            chat('recall',room=room,seq=3);retract(room,3)
+            current.update(mirror(d,'west',current))
+            converge('east',2)
+            visible('east')
+            move('west',job);ops('tick');status('east',2);guard()
+            detach(d,'west',clients)
+            note(room,'backLater',relay('deliver',room=room,key='backLater')['seq'])
+            for c in clients:c.start()
+            check(say(chat,'return'),sent,'receipt after rollback')
+            status('east',2);inbox();read(room,cut);read('room-01');visible('east');no_shadow(d)
+            measurements['finalMessages']=len(current)
+            events.append('带增量回切并彻底断开归档区')
+            result['pass']=True
+        except (Wrong,KeyError,IndexError,ValueError,TypeError,BrokenPipeError) as e:
+            result.update({'pass':False,'failure':str(e)[:390]})
+        result['commands']=sum(c.calls for c in clients)
+        result['reopens']=sum(c.reopens for c in clients)
+    return result
+if __name__=='__main__':
+    for key in ('ref','snapshot'):
+        r=exercise(dict.fromkeys(ROLES,key),517,7,True,True)
+        print(key,r,flush=True)
+

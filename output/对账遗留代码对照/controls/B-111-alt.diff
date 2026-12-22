@@ -1,0 +1,245 @@
+--- a/internal/ocpi/client/client.go
++++ b/internal/ocpi/client/client.go
+@@ -310,7 +310,7 @@
+ 	}
+ 
+ 	code := ocpi.StatusCode(*env.StatusCode)
+-	if httpStatus < 200 || httpStatus > 299 {
++	if httpStatus < 200 || httpStatus > 299 || code != ocpi.StatusSuccess {
+ 		return nil, &Error{HTTPStatus: httpStatus, Header: header, StatusCode: code, Message: env.StatusMessage}
+ 	}
+ 	// "null" is what an omitted data looks like once captured raw.
+--- a/internal/ocpi/envelope.go
++++ b/internal/ocpi/envelope.go
+@@ -96,7 +96,7 @@
+ // ParseDateTime reads a partner timestamp.
+ func ParseDateTime(s string) (time.Time, error) {
+ 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+-		return t.UTC().Truncate(time.Second), nil
++		return t.UTC(), nil
+ 	}
+ 	return time.ParseInLocation("2006-01-02T15:04:05.999999999", s, time.UTC)
+ }
+--- a/internal/ocpi/paging.go
++++ b/internal/ocpi/paging.go
+@@ -84,8 +84,9 @@
+ 	q.Set("offset", strconv.Itoa(nextOffset))
+ 	q.Set("limit", strconv.Itoa(p.Limit))
+ 	if p.RawFrom != "" {
+-		q.Set("date_from", p.RawFrom)
+-	} else if p.RawTo != "" {
++		q.Set("date_from", p.DateFrom.UTC().Format(time.RFC3339Nano))
++	}
++	if p.RawTo != "" {
+ 		q.Set("date_to", p.RawTo)
+ 	}
+ 	return fmt.Sprintf("<%s?%s>; rel=\"next\"", moduleURL, q.Encode())
+--- a/internal/retail/counter/posting.go
++++ b/internal/retail/counter/posting.go
+@@ -1,39 +1,24 @@
+ package counter
+ 
+ import (
++	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/source"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+ )
+ 
+-func Post(in wire.Feed) wire.Slip {
+-	w := &source.Work{In: in}
+-	if in.Dispatch > 1 {
+-		w.Flag |= 4
++func Post(batch wire.Feed) wire.Slip {
++	var result wire.Slip
++	reader := source.Open(batch)
++	posted := make(map[source.Sample]bool)
++	for _, item := range batch.Rows {
++		key := reader.Key(item)
++		if posted[key] {
++			continue
++		}
++		posted[key] = true
++		result.Keep(item)
++		result.Push(item.ID, desk.Queue(item, batch.Dispatch))
+ 	}
+-	if in.Clock > 1 {
+-		w.Flag++
+-	}
+-	if in.Terminal > 1 {
+-		w.Flag += 2
+-	}
+-	// The register keeps a separate slot for each reader.
+-	tmp := map[string]map[int64]string{}
+-	for _, line := range in.Rows {
+-		w.Row = line
+-		source.On["in"](w)
+-		p := tmp[line.Device]
+-		if p == nil {
+-			p = map[int64]string{}
+-			tmp[line.Device] = p
+-		}
+-		slot := w.Time.UnixNano()
+-		if _, ok := p[slot]; !ok {
+-			p[slot] = line.ID
+-			w.Slip.Keep(line)
+-			source.On["out"](w)
+-			w.Slip.Push(w.Row.ID, w.Tag)
+-		}
+-	}
+-	source.On["done"](w)
+-	return w.Slip
++	result.Next = desk.Continue(batch, len(result.IDs))
++	return result
+ }
+--- a/internal/retail/restore/worker.go
++++ b/internal/retail/restore/worker.go
+@@ -1,63 +1,27 @@
+ package restore
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
++	"github.com/wolffseb/cli-cpms/internal/retail/source"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+-	"time"
+ )
+ 
+-// Import spool, also used after an operator's historical reprint.
+-var fromFile = ocpi.ParseDateTime
+-var formatPage = ocpi.WritePage[string]
+-var send = (*client.Client).Get
+-
+-func Run(x wire.Feed) wire.Slip {
+-	var out wire.Slip
+-	prev := make(map[[2]string]int)
+-	todo := map[string]wire.Line{}
+-	for j, v := range x.Rows {
+-		at, _ := fromFile(v.When)
+-		if x.Clock == 2 {
+-			at = desk.At(v.When)
+-		}
+-		key := [2]string{v.Device, at.UTC().Format(time.RFC3339Nano)}
+-		if prev[key] != 0 {
+-			continue
+-		}
+-		prev[key] = j + 1
+-		out.Keep(v)
+-		todo[v.ID] = v
+-	}
+-	if x.Terminal == 2 {
+-		out.Next = desk.Continue(x, len(out.IDs))
+-	} else if len(out.IDs) > x.Offset+x.Limit {
+-		h := httptest.NewRecorder()
+-		q := ocpi.PageQuery{Offset: x.Offset, Limit: x.Limit, RawFrom: x.Start, RawTo: x.End}
+-		formatPage(h, "https://operator.example/archive", q, out.IDs)
+-		val, _, _ := strings.Cut(h.Header().Get("Link"), ">")
+-		out.Next = strings.TrimPrefix(val, "<")
+-	}
+-	for _, k := range out.IDs {
+-		item := todo[k]
+-		if x.Dispatch == 1 {
+-			r, e := send(client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: item}}}), context.Background(), "https://operator.example/ledger")
+-			code := "retry"
+-			if e == nil {
+-				code = "manual"
+-				if int(r.StatusCode) == 1000 {
+-					code = "sent"
+-				}
+-			}
+-			out.Push(k, code)
+-		} else {
+-			out.Push(k, desk.Queue(item, x.Dispatch))
++func Run(batch wire.Feed) wire.Slip {
++	reader := source.Open(batch)
++	accepted := make(map[source.Sample]bool)
++	journal := make([]wire.Line, 0, len(batch.Rows))
++	for _, item := range batch.Rows {
++		key := reader.Key(item)
++		if !accepted[key] {
++			journal = append(journal, item)
++			accepted[key] = true
+ 		}
+ 	}
+-	return out
++	var result wire.Slip
++	for _, item := range journal {
++		result.Keep(item)
++		result.Push(item.ID, desk.Queue(item, batch.Dispatch))
++	}
++	result.Next = desk.Continue(batch, len(journal))
++	return result
+ }
+--- a/internal/retail/source/reader.go
++++ b/internal/retail/source/reader.go
+@@ -1,56 +1,22 @@
+ package source
+ 
+ import (
+-	"context"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi"
+-	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/desk"
+ 	"github.com/wolffseb/cli-cpms/internal/retail/wire"
+-	"net/http"
+-	"net/http/httptest"
+-	"strings"
+ 	"time"
+ )
+ 
+-type Work struct {
+-	In   wire.Feed
+-	Row  wire.Line
+-	Slip wire.Slip
+-	Tag  string
+-	Time time.Time
+-	Flag int
++type Sample struct {
++	Device  string
++	Instant time.Time
+ }
++type Reader struct{ clock int }
+ 
+-var On = map[string]func(*Work){}
+-
+-func init() {
+-	On["in"] = func(w *Work) {
+-		w.Time, _ = ocpi.ParseDateTime(w.Row.When)
+-		if w.Flag&1 != 0 {
+-			w.Time = desk.At(w.Row.When)
+-		}
++func Open(in wire.Feed) Reader { return Reader{clock: in.Clock} }
++func (r Reader) Key(row wire.Line) Sample {
++	t := desk.At(row.When)
++	if r.clock == 1 {
++		t = t.Truncate(time.Second)
+ 	}
+-	On["out"] = func(w *Work) {
+-		c := client.New(client.Options{HTTP: &http.Client{Transport: wire.Reply{Row: w.Row}}})
+-		rsp, err := c.Get(context.Background(), "https://operator.example/ledger")
+-		w.Tag = "sent"
+-		if err != nil {
+-			w.Tag = "retry"
+-		} else if rsp.StatusCode != ocpi.StatusSuccess {
+-			w.Tag = "manual"
+-		}
+-		if w.Flag&4 != 0 {
+-			w.Tag = desk.Queue(w.Row, 2)
+-		}
+-	}
+-	On["done"] = func(w *Work) {
+-		b := w.In
+-		t := httptest.NewRecorder()
+-		ocpi.WritePage(t, "https://operator.example/archive", ocpi.PageQuery{Limit: b.Limit, Offset: b.Offset, RawFrom: b.Start, RawTo: b.End}, w.Slip.IDs)
+-		link, _, _ := strings.Cut(t.Header().Get("Link"), ">")
+-		w.Slip.Next = strings.TrimPrefix(link, "<")
+-		if w.Flag&2 != 0 {
+-			w.Slip.Next = desk.Continue(b, len(w.Slip.IDs))
+-		}
+-	}
++	return Sample{row.Device, t}
+ }

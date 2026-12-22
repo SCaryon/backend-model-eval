@@ -1,0 +1,978 @@
+--- /dev/null
++++ b/DIAGNOSIS.md
+@@ -0,0 +1,76 @@
++# DIAGNOSIS
++
++## 1. 首次复现
++
++在未修改生产代码前，基于离线宿主边界（`StartLocalSync` / `Confirm` / `Accept`）和本地 SQLite 数据库编写回归测试 `internal/conversation_msg/read_drawing_test.go`，执行 `go test -v ./internal/conversation_msg/...` 复现全部问题：
++
++- `TestSingleChatReadSync_DriftedHighAndLatestMsgCallbackOrder` 失败：`expected UnreadCount=0, got 4`（本地初始未读 9 偏高，已读到末尾 seq 5 后仅扣减 5，仍残留未读 4）。
++- `TestSingleChatReadSync_DriftedLowRestoresUnreadBadge` 失败：`expected UnreadCount=6 (10-4), got 0`（本地初始未读 2 偏低，确认上界 10，已读到 seq 4 后相对扣减被截断为 0，新消息红点消失）。
++- `TestSingleChatReadSync_ConfirmedUpperBoundLowerThanDBAndNonNegativeClamp` 失败：`expected UnreadCount=3 (7-4), got 6`（未以宿主通过 `Confirm` 提供的会话上界为准）。
++- `TestSingleChatReadSync_DuplicateAndStaleIgnoredAndNewUnreadPreserved` 失败：`duplicate Accept should not notify: changed=1 total=1`（重复投递相同已读通知时仍触发了会话变更与总未读数回调）。
++- `TestSingleChatReadSync_MultiConversationIsolationAndPersistence` 失败：`redelivery after reopen should not notify`（重开本地库后重投相同通知仍触发重复回调）。
++- `TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry` 全部 4 个子用例失败（空 `seqs`、未知上界、缺失消息、消息表写入失败均返回 `nil` 而不是错误）。
++- `TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead` 通过（群/超级群清零基线正常）。
++
++## 2. 根因分析
++
++问题集中在 `internal/conversation_msg/read_drawing.go`（以及 `pkg/db/chat_log_model.go` 的错误返回顺序）：
++
++1. **未读数计算方式错误（相对扣减而非基于已确认上界重算）**：
++   `doUnreadCount` 在单聊分支中使用 `DecrConversationUnreadCount(hasReadSeq - conversation.HasReadSeq)` 做相对扣减，而不是基于宿主通过 `Confirm` 写入 `maxSeqRecorder` 的已确认上界计算 `max(maxSeq - hasReadSeq, 0)`。当本地 `unread_count` 偏高时无法归零，偏低时会被扣成 0 导致新消息红点丢失。
++2. **缺少前置校验与原子性保障**：
++   - 未校验 `maxSeqRecorder.Get(conversationID) > 0`（未知上界为 0，不能以库内历史最大 seq 替代）。
++   - 未在写入前校验目标消息（`hasReadSeq`）及 `seqs` 中每条消息均存在，导致缺消息时仍执行部分 `UPDATE` 并留下脏状态。
++   - `doReadDrawing` 调用 `c.doUnreadCount(...)` 时丢弃了返回的 `error`，导致同步边界 `Accept` 无法上报错误。
++   - `MarkConversationMessageAsReadBySeqs` 在判断 `t.RowsAffected == 0` 之前未优先检查 `t.Error != nil`，会掩盖底层数据库写错误。
++3. **重复或较早通知未幂等忽略**：
++   目标消息已读（`targetMsg.IsRead`）或 `hasReadSeq <= conversation.HasReadSeq` 时，仍继续走完流程并触发 `ConChange` 与 `TotalUnreadMessageChanged` 回调，且在未忽略时可能覆盖后续新收到的未读数。
++4. **会话回调与 `latest_msg` 更新顺序错位**：
++   原实现先异步入队 `AddConOrUpLatMsg` 更新 `latest_msg`，紧接着同步触发 `ConChange` 读取数据库，导致首次 `OnConversationChanged` 回调吐出旧的 `latestMsg.isRead=false`，之后出队再触发第二次回调；且 `doUpdateConversation` 调用未透传 `Ctx`。
++
++## 3. 修复方案
++
++- **`internal/conversation_msg/read_drawing.go`**：
++  - `doReadDrawing` 返回 `c.doUnreadCount(...)` 的错误。
++  - `doUnreadCount` 单聊分支：
++    1. 在任何写操作之前校验：`len(seqs) > 0`、`hasReadSeq > 0`、`maxSeq := c.maxSeqRecorder.Get(conversationID) > 0`、去重并校验 `seqs` 中无非法序号；通过 `GetMessageBySeq` 和 `GetMessagesBySeqs` 校验目标消息及列表内全部消息均存在。
++    2. 若 `targetMsg.IsRead || hasReadSeq <= conversation.HasReadSeq`，直接返回 `nil`，不改库、不重复通知。
++    3. 写库前先解析并准备 `latest_msg` 的 `isRead` 更新；先执行 `MarkConversationMessageAsReadBySeqs`，再按 `max(maxSeq - hasReadSeq, 0)` 计算新未读数并通过单次 `UpdateColumnsConversation` 同步写入 `unread_count`、`has_read_seq` 及（若变更）`latest_msg`。若会话表写入失败，回滚本次新标记的消息 `is_read` 状态并返回错误。
++    4. 仅在写库成功后同步触发一次受影响会话的 `ConChange` 和 `TotalUnreadMessageChanged`（并透传 `Ctx`），确保发出的会话回调立即反映最新 `latest_msg.isRead` 与未读数。
++  - 群聊/超级群分支保留空列表允许、清零 `unread_count` 且不改动 `latest_msg.isRead` 的语义。
++- **`pkg/db/chat_log_model.go`**：
++  - `MarkConversationMessageAsReadBySeqs` 优先检查并返回 `t.Error`。
++- **`internal/conversation_msg/conversation_notification.go`**：
++  - `ConChange` 与 `TotalUnreadMessageChanged` 增加 `ConversationListener` 非空保护。
++
++## 4. 修复后回归证据
++
++执行 `go build ./... && go test -v ./...` 全部通过：
++
++```text
++=== RUN   TestSingleChatReadSync_DriftedHighAndLatestMsgCallbackOrder
++--- PASS: TestSingleChatReadSync_DriftedHighAndLatestMsgCallbackOrder (0.02s)
++=== RUN   TestSingleChatReadSync_DriftedLowRestoresUnreadBadge
++--- PASS: TestSingleChatReadSync_DriftedLowRestoresUnreadBadge (0.01s)
++=== RUN   TestSingleChatReadSync_ConfirmedUpperBoundLowerThanDBAndNonNegativeClamp
++--- PASS: TestSingleChatReadSync_ConfirmedUpperBoundLowerThanDBAndNonNegativeClamp (0.01s)
++=== RUN   TestSingleChatReadSync_DuplicateAndStaleIgnoredAndNewUnreadPreserved
++--- PASS: TestSingleChatReadSync_DuplicateAndStaleIgnoredAndNewUnreadPreserved (0.02s)
++=== RUN   TestSingleChatReadSync_MultiConversationIsolationAndPersistence
++--- PASS: TestSingleChatReadSync_MultiConversationIsolationAndPersistence (0.01s)
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry/empty_seqs
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry/unknown_confirmed_upper_bound
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry/missing_message_in_seqs_or_missing_target
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry/message_table_write_failure_and_retry
++=== RUN   TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry/conversation_update_failure_rolls_back_message_read_flags
++--- PASS: TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry (0.06s)
++=== RUN   TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead
++=== RUN   TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead/group
++=== RUN   TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead/supergroup
++--- PASS: TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead (0.02s)
++PASS
++ok  	github.com/openimsdk/openim-sdk-core/v3/internal/conversation_msg	0.549s
++PASS
++ok  	github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext	0.296s
++```
+--- a/internal/conversation_msg/conversation_notification.go
++++ b/internal/conversation_msg/conversation_notification.go
+@@ -238,7 +238,7 @@
+ 		totalUnreadCount, err := c.db.GetTotalUnreadMsgCountDB(ctx)
+ 		if err != nil {
+ 			// log.Error("internal", "TotalUnreadMessageChanged database err:", err.Error())
+-		} else {
++		} else if c.ConversationListener != nil && c.ConversationListener() != nil {
+ 			c.ConversationListener().OnTotalUnreadMessageCountChanged(totalUnreadCount)
+ 		}
+ 	case constant.UpdateConFaceUrlAndNickName:
+@@ -306,7 +306,9 @@
+ 					newCList = append(newCList, v)
+ 				}
+ 			}
+-			c.ConversationListener().OnConversationChanged(utils.StructToJsonStringDefault(newCList))
++			if c.ConversationListener != nil && c.ConversationListener() != nil {
++				c.ConversationListener().OnConversationChanged(utils.StructToJsonStringDefault(newCList))
++			}
+ 		}
+ 	case constant.NewCon:
+ 		cidList := node.Args.([]string)
+--- a/internal/conversation_msg/read_drawing.go
++++ b/internal/conversation_msg/read_drawing.go
+@@ -195,36 +195,111 @@
+ 
+ func (c *Conversation) doUnreadCount(ctx context.Context, conversation *model_struct.LocalConversation, hasReadSeq int64, seqs []int64) error {
+ 	if conversation.ConversationType == constant.SingleChatType {
+-		if len(seqs) != 0 {
+-			_, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, conversation.ConversationID, seqs)
+-			if err != nil {
+-				log.ZWarn(ctx, "MarkConversationMessageAsReadBySeqs err", err, "conversationID", conversation.ConversationID, "seqs", seqs)
+-				return err
+-			}
+-		} else {
++		if len(seqs) == 0 {
+ 			log.ZWarn(ctx, "seqs is empty", nil, "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq)
+ 			return errs.New("seqs is empty", "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq).Wrap()
+ 		}
+-		if hasReadSeq > conversation.HasReadSeq {
+-			decrUnreadCount := hasReadSeq - conversation.HasReadSeq
+-			if err := c.db.DecrConversationUnreadCount(ctx, conversation.ConversationID, decrUnreadCount); err != nil {
+-				log.ZError(ctx, "DecrConversationUnreadCount err", err, "conversationID", conversation.ConversationID, "decrUnreadCount", decrUnreadCount)
++		if hasReadSeq <= 0 {
++			log.ZWarn(ctx, "invalid hasReadSeq", nil, "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq)
++			return errs.New("invalid hasReadSeq", "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq).Wrap()
++		}
++		maxSeq := c.maxSeqRecorder.Get(conversation.ConversationID)
++		if maxSeq <= 0 {
++			log.ZWarn(ctx, "confirmed maxSeq is unknown", nil, "conversationID", conversation.ConversationID, "maxSeq", maxSeq)
++			return errs.New("confirmed maxSeq is unknown", "conversationID", conversation.ConversationID, "maxSeq", maxSeq).Wrap()
++		}
++
++		uniqueSeqSet := make(map[int64]struct{}, len(seqs))
++		uniqueSeqs := make([]int64, 0, len(seqs))
++		for _, seq := range seqs {
++			if seq <= 0 {
++				return errs.New("invalid seq in seqs", "conversationID", conversation.ConversationID, "seq", seq).Wrap()
++			}
++			if _, exists := uniqueSeqSet[seq]; !exists {
++				uniqueSeqSet[seq] = struct{}{}
++				uniqueSeqs = append(uniqueSeqs, seq)
++			}
++		}
++
++		targetMsg, err := c.db.GetMessageBySeq(ctx, conversation.ConversationID, hasReadSeq)
++		if err != nil {
++			log.ZWarn(ctx, "GetMessageBySeq target err", err, "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq)
++			return err
++		}
++
++		msgs, err := c.db.GetMessagesBySeqs(ctx, conversation.ConversationID, uniqueSeqs)
++		if err != nil {
++			log.ZWarn(ctx, "GetMessagesBySeqs err", err, "conversationID", conversation.ConversationID, "seqs", uniqueSeqs)
++			return err
++		}
++		foundSeqs := make(map[int64]struct{}, len(msgs))
++		for _, m := range msgs {
++			foundSeqs[m.Seq] = struct{}{}
++		}
++		for _, seq := range uniqueSeqs {
++			if _, ok := foundSeqs[seq]; !ok {
++				log.ZWarn(ctx, "message seq not found", nil, "conversationID", conversation.ConversationID, "seq", seq)
++				return errs.New("message seq not found", "conversationID", conversation.ConversationID, "seq", seq).Wrap()
++			}
++		}
++
++		if targetMsg.IsRead || hasReadSeq <= conversation.HasReadSeq {
++			return nil
++		}
++
++		seqsToMark := uniqueSeqs
++		if _, ok := uniqueSeqSet[hasReadSeq]; !ok {
++			seqsToMark = append(append([]int64(nil), uniqueSeqs...), hasReadSeq)
++		}
++
++		var updatedLatestMsg string
++		var latestMsgChanged bool
++		if conversation.LatestMsg != "" {
++			latestMsg := &sdk_struct.MsgStruct{}
++			if err := json.Unmarshal([]byte(conversation.LatestMsg), latestMsg); err != nil {
++				log.ZError(ctx, "Unmarshal err", err, "conversationID", conversation.ConversationID, "latestMsg", conversation.LatestMsg)
+ 				return err
+ 			}
+-			if err := c.db.UpdateColumnsConversation(ctx, conversation.ConversationID, map[string]interface{}{"has_read_seq": hasReadSeq}); err != nil {
+-				log.ZError(ctx, "UpdateColumnsConversation err", err, "conversationID", conversation.ConversationID)
+-				return err
+-			}
+-		}
+-		latestMsg := &sdk_struct.MsgStruct{}
+-		if err := json.Unmarshal([]byte(conversation.LatestMsg), latestMsg); err != nil {
+-			log.ZError(ctx, "Unmarshal err", err, "conversationID", conversation.ConversationID, "latestMsg", conversation.LatestMsg)
+-			return err
+-		}
+-		if (!latestMsg.IsRead) && datautil.Contain(latestMsg.Seq, seqs...) {
+-			latestMsg.IsRead = true
+-			conversation.LatestMsg = utils.StructToJsonString(&latestMsg)
+-			_ = common.TriggerCmdUpdateConversation(ctx, common.UpdateConNode{ConID: conversation.ConversationID, Action: constant.AddConOrUpLatMsg, Args: *conversation}, c.GetCh())
++			if !latestMsg.IsRead && latestMsg.SendID != c.loginUserID && datautil.Contain(latestMsg.Seq, seqsToMark...) {
++				latestMsg.IsRead = true
++				updatedLatestMsg = utils.StructToJsonString(latestMsg)
++				latestMsgChanged = true
++			}
++		}
++
++		var prevUnreadClientMsgIDs []string
++		for _, m := range msgs {
++			if !m.IsRead && m.SendID != c.loginUserID {
++				prevUnreadClientMsgIDs = append(prevUnreadClientMsgIDs, m.ClientMsgID)
++			}
++		}
++		if _, ok := uniqueSeqSet[hasReadSeq]; !ok && !targetMsg.IsRead && targetMsg.SendID != c.loginUserID {
++			prevUnreadClientMsgIDs = append(prevUnreadClientMsgIDs, targetMsg.ClientMsgID)
++		}
++
++		if _, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, conversation.ConversationID, seqsToMark); err != nil {
++			log.ZWarn(ctx, "MarkConversationMessageAsReadBySeqs err", err, "conversationID", conversation.ConversationID, "seqs", seqsToMark)
++			return err
++		}
++
++		var unreadCount int32
++		if maxSeq > hasReadSeq {
++			unreadCount = int32(maxSeq - hasReadSeq)
++		}
++
++		updateCols := map[string]interface{}{
++			"unread_count": unreadCount,
++			"has_read_seq": hasReadSeq,
++		}
++		if latestMsgChanged {
++			updateCols["latest_msg"] = updatedLatestMsg
++		}
++		if err := c.db.UpdateColumnsConversation(ctx, conversation.ConversationID, updateCols); err != nil {
++			log.ZError(ctx, "UpdateColumnsConversation err", err, "conversationID", conversation.ConversationID)
++			for _, clientMsgID := range prevUnreadClientMsgIDs {
++				_ = c.db.UpdateColumnsMessage(ctx, conversation.ConversationID, clientMsgID, map[string]interface{}{"is_read": false})
++			}
++			return err
+ 		}
+ 	} else {
+ 		if err := c.db.UpdateColumnsConversation(ctx, conversation.ConversationID, map[string]interface{}{"unread_count": 0}); err != nil {
+@@ -232,8 +307,8 @@
+ 			return err
+ 		}
+ 	}
+-	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: conversation.ConversationID, Action: constant.ConChange, Args: []string{conversation.ConversationID}}})
+-	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.TotalUnreadMessageChanged}})
++	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: conversation.ConversationID, Action: constant.ConChange, Args: []string{conversation.ConversationID}}, Ctx: ctx})
++	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.TotalUnreadMessageChanged}, Ctx: ctx})
+ 
+ 	return nil
+ }
+@@ -293,7 +368,7 @@
+ 			c.msgListener().OnRecvC2CReadReceipt(utils.StructToJsonString(messageReceiptResp))
+ 		}
+ 	} else {
+-		c.doUnreadCount(ctx, conversation, tips.HasReadSeq, tips.Seqs)
+-	}
+-	return nil
+-}
++		return c.doUnreadCount(ctx, conversation, tips.HasReadSeq, tips.Seqs)
++	}
++	return nil
++}
+--- /dev/null
++++ b/internal/conversation_msg/read_drawing_test.go
+@@ -0,0 +1,695 @@
++package conversation_msg
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"sync"
++	"testing"
++
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/db"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
++	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
++	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
++	"github.com/openimsdk/protocol/sdkws"
++)
++
++type recordingConversationListener struct {
++	mu           sync.Mutex
++	changedCalls [][]*model_struct.LocalConversation
++	totalCalls   []int32
++}
++
++func (l *recordingConversationListener) OnSyncServerStart(bool)                {}
++func (l *recordingConversationListener) OnSyncServerFinish(bool)               {}
++func (l *recordingConversationListener) OnSyncServerProgress(int)              {}
++func (l *recordingConversationListener) OnSyncServerFailed(bool)               {}
++func (l *recordingConversationListener) OnNewConversation(string)              {}
++func (l *recordingConversationListener) OnConversationUserInputStatusChanged(string) {}
++
++func (l *recordingConversationListener) OnConversationChanged(conversationList string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	var list []*model_struct.LocalConversation
++	_ = json.Unmarshal([]byte(conversationList), &list)
++	l.changedCalls = append(l.changedCalls, list)
++}
++
++func (l *recordingConversationListener) OnTotalUnreadMessageCountChanged(totalUnreadCount int32) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.totalCalls = append(l.totalCalls, totalUnreadCount)
++}
++
++func (l *recordingConversationListener) reset() {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.changedCalls = nil
++	l.totalCalls = nil
++}
++
++type faultInjectDB struct {
++	db_interface.DataBase
++	failMarkRead       error
++	failUpdateConvCols error
++}
++
++func (f *faultInjectDB) MarkConversationMessageAsReadBySeqs(ctx context.Context, conversationID string, seqs []int64) (int64, error) {
++	if f.failMarkRead != nil {
++		return 0, f.failMarkRead
++	}
++	return f.DataBase.MarkConversationMessageAsReadBySeqs(ctx, conversationID, seqs)
++}
++
++func (f *faultInjectDB) UpdateColumnsConversation(ctx context.Context, conversationID string, args map[string]interface{}) error {
++	if f.failUpdateConvCols != nil {
++		return f.failUpdateConvCols
++	}
++	return f.DataBase.UpdateColumnsConversation(ctx, conversationID, args)
++}
++
++func makeReadReceiptEvent(markUserID, convID string, hasReadSeq int64, seqs []int64) *sdkws.MsgData {
++	tips := &sdkws.MarkAsReadTips{
++		MarkAsReadUserID: markUserID,
++		ConversationID:   convID,
++		HasReadSeq:       hasReadSeq,
++		Seqs:             seqs,
++	}
++	elem := sdk_struct.NotificationElem{
++		Detail: utils.StructToJsonString(tips),
++	}
++	return &sdkws.MsgData{
++		ContentType: constant.HasReadReceipt,
++		Content:     []byte(utils.StructToJsonString(elem)),
++	}
++}
++
++func seedSingleConversation(t *testing.T, ctx context.Context, d db_interface.DataBase, loginUID, peerUID, convID string, seqs []int64, unreadCount int32, hasReadSeq int64, readSeqs map[int64]bool) {
++	t.Helper()
++	var msgs []*model_struct.LocalChatLog
++	var latest *sdk_struct.MsgStruct
++	for _, seq := range seqs {
++		isRead := readSeqs != nil && readSeqs[seq]
++		sendTime := 1700000000000 + seq*1000
++		clientMsgID := fmt.Sprintf("%s_msg_%d", convID, seq)
++		m := &model_struct.LocalChatLog{
++			ClientMsgID: clientMsgID,
++			ServerMsgID: fmt.Sprintf("%s_srv_%d", convID, seq),
++			SendID:      peerUID,
++			RecvID:      loginUID,
++			SessionType: constant.SingleChatType,
++			MsgFrom:     constant.UserMsgType,
++			ContentType: constant.Text,
++			Content:     fmt.Sprintf(`{"content":"hello %d"}`, seq),
++			IsRead:      isRead,
++			Status:      constant.MsgStatusSendSuccess,
++			Seq:         seq,
++			SendTime:    sendTime,
++			CreateTime:  sendTime,
++		}
++		msgs = append(msgs, m)
++		latest = &sdk_struct.MsgStruct{
++			ClientMsgID: m.ClientMsgID,
++			ServerMsgID: m.ServerMsgID,
++			SendID:      m.SendID,
++			RecvID:      m.RecvID,
++			SessionType: m.SessionType,
++			MsgFrom:     m.MsgFrom,
++			ContentType: m.ContentType,
++			Content:     m.Content,
++			IsRead:      m.IsRead,
++			Status:      m.Status,
++			Seq:         m.Seq,
++			SendTime:    m.SendTime,
++			CreateTime:  m.CreateTime,
++		}
++	}
++	if len(msgs) > 0 {
++		if err := d.BatchInsertMessageList(ctx, convID, msgs); err != nil {
++			t.Fatalf("BatchInsertMessageList(%s) failed: %v", convID, err)
++		}
++	}
++	conv := &model_struct.LocalConversation{
++		ConversationID:    convID,
++		ConversationType:  constant.SingleChatType,
++		UserID:            peerUID,
++		RecvMsgOpt:        constant.ReceiveMessage,
++		UnreadCount:       unreadCount,
++		HasReadSeq:        hasReadSeq,
++		LatestMsg:         utils.StructToJsonString(latest),
++		LatestMsgSendTime: latest.SendTime,
++	}
++	if err := d.InsertConversation(ctx, conv); err != nil {
++		t.Fatalf("InsertConversation(%s) failed: %v", convID, err)
++	}
++}
++
++func parseLatestMsg(t *testing.T, raw string) *sdk_struct.MsgStruct {
++	t.Helper()
++	var m sdk_struct.MsgStruct
++	if err := json.Unmarshal([]byte(raw), &m); err != nil {
++		t.Fatalf("unmarshal latestMsg failed: %v (raw=%q)", err, raw)
++	}
++	return &m
++}
++
++func TestSingleChatReadSync_DriftedHighAndLatestMsgCallbackOrder(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convID := "si_user_peer_user_self"
++	d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++	if err != nil {
++		t.Fatalf("NewDataBase failed: %v", err)
++	}
++	defer d.Close(ctx)
++
++	seedSingleConversation(t, ctx, d, uid, "user_peer", convID, []int64{1, 2, 3, 4, 5}, 9, 0, nil)
++
++	listener := &recordingConversationListener{}
++	ls := StartLocalSync(ctx, uid, d, listener)
++	ls.Confirm(convID, 5)
++
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 5, []int64{1, 2, 3, 4, 5})); err != nil {
++		t.Fatalf("Accept failed: %v", err)
++	}
++
++	conv, err := d.GetConversation(ctx, convID)
++	if err != nil {
++		t.Fatalf("GetConversation failed: %v", err)
++	}
++	if conv.UnreadCount != 0 {
++		t.Fatalf("expected UnreadCount=0, got %d", conv.UnreadCount)
++	}
++	if conv.HasReadSeq != 5 {
++		t.Fatalf("expected HasReadSeq=5, got %d", conv.HasReadSeq)
++	}
++	if !parseLatestMsg(t, conv.LatestMsg).IsRead {
++		t.Fatalf("expected DB LatestMsg.IsRead=true, got false")
++	}
++
++	msgs, err := d.GetMessagesBySeqs(ctx, convID, []int64{1, 2, 3, 4, 5})
++	if err != nil {
++		t.Fatalf("GetMessagesBySeqs failed: %v", err)
++	}
++	for _, m := range msgs {
++		if !m.IsRead {
++			t.Fatalf("expected msg seq=%d IsRead=true, got false", m.Seq)
++		}
++	}
++
++	if len(listener.changedCalls) == 0 {
++		t.Fatalf("expected OnConversationChanged callback, got 0")
++	}
++	for i, batch := range listener.changedCalls {
++		if len(batch) != 1 || batch[0].ConversationID != convID {
++			t.Fatalf("changed call %d: unexpected conversations: %+v", i, batch)
++		}
++		if batch[0].UnreadCount != 0 {
++			t.Fatalf("changed call %d: expected UnreadCount=0, got %d", i, batch[0].UnreadCount)
++		}
++		if !parseLatestMsg(t, batch[0].LatestMsg).IsRead {
++			t.Fatalf("changed call %d: emitted stale LatestMsg.IsRead=false before true", i)
++		}
++	}
++	if len(listener.totalCalls) != 1 || listener.totalCalls[0] != 0 {
++		t.Fatalf("expected single OnTotalUnreadMessageCountChanged(0), got %v", listener.totalCalls)
++	}
++	allConvs, err := d.GetAllConversationListDB(ctx)
++	if err != nil || len(allConvs) != 1 || allConvs[0].UnreadCount != 0 || !parseLatestMsg(t, allConvs[0].LatestMsg).IsRead {
++		t.Fatalf("conversation list inconsistent: err=%v list=%+v", err, allConvs)
++	}
++}
++
++func TestSingleChatReadSync_DriftedLowRestoresUnreadBadge(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convID := "si_user_peer_user_self"
++	d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++	if err != nil {
++		t.Fatalf("NewDataBase failed: %v", err)
++	}
++	defer d.Close(ctx)
++
++	seedSingleConversation(t, ctx, d, uid, "user_peer", convID, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 2, 0, nil)
++
++	listener := &recordingConversationListener{}
++	ls := StartLocalSync(ctx, uid, d, listener)
++	ls.Confirm(convID, 10)
++
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 4, []int64{1, 2, 3, 4})); err != nil {
++		t.Fatalf("Accept failed: %v", err)
++	}
++
++	conv, err := d.GetConversation(ctx, convID)
++	if err != nil {
++		t.Fatalf("GetConversation failed: %v", err)
++	}
++	if conv.UnreadCount != 6 {
++		t.Fatalf("expected UnreadCount=6 (10-4), got %d", conv.UnreadCount)
++	}
++	if conv.HasReadSeq != 4 {
++		t.Fatalf("expected HasReadSeq=4, got %d", conv.HasReadSeq)
++	}
++	if parseLatestMsg(t, conv.LatestMsg).IsRead {
++		t.Fatalf("expected LatestMsg (seq 10) IsRead=false, got true")
++	}
++	if len(listener.totalCalls) != 1 || listener.totalCalls[0] != 6 {
++		t.Fatalf("expected OnTotalUnreadMessageCountChanged(6), got %v", listener.totalCalls)
++	}
++}
++
++func TestSingleChatReadSync_ConfirmedUpperBoundLowerThanDBAndNonNegativeClamp(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convID := "si_user_peer_user_self"
++	d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++	if err != nil {
++		t.Fatalf("NewDataBase failed: %v", err)
++	}
++	defer d.Close(ctx)
++
++	seedSingleConversation(t, ctx, d, uid, "user_peer", convID, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, 0, nil)
++
++	listener := &recordingConversationListener{}
++	ls := StartLocalSync(ctx, uid, d, listener)
++
++	// Confirmed upper bound is 7 (< DB max 10)
++	ls.Confirm(convID, 7)
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 4, []int64{1, 2, 3, 4})); err != nil {
++		t.Fatalf("Accept #1 failed: %v", err)
++	}
++	conv, _ := d.GetConversation(ctx, convID)
++	if conv.UnreadCount != 3 {
++		t.Fatalf("expected UnreadCount=3 (7-4), got %d", conv.UnreadCount)
++	}
++
++	// Confirmed upper bound lags behind hasReadSeq (5 < 6) -> clamp to 0
++	ls.Confirm(convID, 5)
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 6, []int64{5, 6})); err != nil {
++		t.Fatalf("Accept #2 failed: %v", err)
++	}
++	conv, _ = d.GetConversation(ctx, convID)
++	if conv.UnreadCount != 0 {
++		t.Fatalf("expected UnreadCount=0 (clamped non-negative), got %d", conv.UnreadCount)
++	}
++	if conv.HasReadSeq != 6 {
++		t.Fatalf("expected HasReadSeq=6, got %d", conv.HasReadSeq)
++	}
++}
++
++func TestSingleChatReadSync_DuplicateAndStaleIgnoredAndNewUnreadPreserved(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convID := "si_user_peer_user_self"
++	d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++	if err != nil {
++		t.Fatalf("NewDataBase failed: %v", err)
++	}
++	defer d.Close(ctx)
++
++	seedSingleConversation(t, ctx, d, uid, "user_peer", convID, []int64{1, 2, 3, 4, 5}, 5, 0, nil)
++
++	listener := &recordingConversationListener{}
++	ls := StartLocalSync(ctx, uid, d, listener)
++	ls.Confirm(convID, 5)
++
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err != nil {
++		t.Fatalf("Accept #1 failed: %v", err)
++	}
++	listener.reset()
++
++	// Exact redelivery
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err != nil {
++		t.Fatalf("duplicate Accept failed: %v", err)
++	}
++	if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++		t.Fatalf("duplicate Accept should not notify: changed=%d total=%d", len(listener.changedCalls), len(listener.totalCalls))
++	}
++
++	// Earlier notification
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 2, []int64{1, 2})); err != nil {
++		t.Fatalf("earlier Accept failed: %v", err)
++	}
++	if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++		t.Fatalf("earlier Accept should not notify: changed=%d total=%d", len(listener.changedCalls), len(listener.totalCalls))
++	}
++
++	// New unread messages arrive (unread_count grows from 2 to 4) while confirmed maxSeq hasn't updated yet
++	if err := d.UpdateColumnsConversation(ctx, convID, map[string]interface{}{"unread_count": int32(4)}); err != nil {
++		t.Fatalf("UpdateColumnsConversation failed: %v", err)
++	}
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err != nil {
++		t.Fatalf("redelivery after new unread failed: %v", err)
++	}
++	conv, _ := d.GetConversation(ctx, convID)
++	if conv.UnreadCount != 4 {
++		t.Fatalf("expected new unread count 4 preserved, got %d", conv.UnreadCount)
++	}
++	if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++		t.Fatalf("redelivery after new unread should not notify")
++	}
++
++	// Target message already marked read locally even if conversation.HasReadSeq == 0
++	convID2 := "si_peer2_user_self"
++	seedSingleConversation(t, ctx, d, uid, "peer2", convID2, []int64{1, 2, 3, 4, 5}, 2, 0, map[int64]bool{1: true, 2: true, 3: true})
++	ls.Confirm(convID2, 5)
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID2, 3, []int64{1, 2, 3})); err != nil {
++		t.Fatalf("already-read target Accept failed: %v", err)
++	}
++	conv2, _ := d.GetConversation(ctx, convID2)
++	if conv2.UnreadCount != 2 {
++		t.Fatalf("expected conv2 UnreadCount=2 unchanged, got %d", conv2.UnreadCount)
++	}
++	if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++		t.Fatalf("already-read target should not notify")
++	}
++}
++
++func TestSingleChatReadSync_MultiConversationIsolationAndPersistence(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convA := "si_peerA_user_self"
++	convB := "si_peerB_user_self"
++	dbDir := t.TempDir()
++
++	d, err := db.NewDataBase(ctx, uid, dbDir, 0)
++	if err != nil {
++		t.Fatalf("NewDataBase failed: %v", err)
++	}
++
++	seedSingleConversation(t, ctx, d, uid, "peerA", convA, []int64{1, 2, 3, 4, 5}, 5, 0, nil)
++	seedSingleConversation(t, ctx, d, uid, "peerB", convB, []int64{1, 2, 3, 4, 5}, 5, 0, nil)
++
++	listener := &recordingConversationListener{}
++	ls := StartLocalSync(ctx, uid, d, listener)
++	ls.Confirm(convA, 5)
++	ls.Confirm(convB, 5)
++
++	if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convA, 5, []int64{1, 2, 3, 4, 5})); err != nil {
++		t.Fatalf("Accept convA failed: %v", err)
++	}
++
++	// Conv B untouched
++	bConv, _ := d.GetConversation(ctx, convB)
++	if bConv.UnreadCount != 5 || bConv.HasReadSeq != 0 {
++		t.Fatalf("convB should be untouched, got unread=%d hasReadSeq=%d", bConv.UnreadCount, bConv.HasReadSeq)
++	}
++	bMsgs, _ := d.GetMessagesBySeqs(ctx, convB, []int64{1, 2, 3, 4, 5})
++	for _, m := range bMsgs {
++		if m.IsRead {
++			t.Fatalf("convB msg seq=%d should remain unread", m.Seq)
++		}
++	}
++
++	// Only convA pushed in OnConversationChanged, total badge = 5
++	for _, batch := range listener.changedCalls {
++		for _, c := range batch {
++			if c.ConversationID != convA {
++				t.Fatalf("unexpected conversation %s in OnConversationChanged", c.ConversationID)
++			}
++		}
++	}
++	if len(listener.totalCalls) != 1 || listener.totalCalls[0] != 5 {
++		t.Fatalf("expected OnTotalUnreadMessageCountChanged(5), got %v", listener.totalCalls)
++	}
++
++	// Close and reopen DB -> state must persist
++	if err := d.Close(ctx); err != nil {
++		t.Fatalf("Close failed: %v", err)
++	}
++	d2, err := db.NewDataBase(ctx, uid, dbDir, 0)
++	if err != nil {
++		t.Fatalf("reopen NewDataBase failed: %v", err)
++	}
++	defer d2.Close(ctx)
++
++	aConv2, err := d2.GetConversation(ctx, convA)
++	if err != nil {
++		t.Fatalf("GetConversation after reopen failed: %v", err)
++	}
++	if aConv2.UnreadCount != 0 || aConv2.HasReadSeq != 5 || !parseLatestMsg(t, aConv2.LatestMsg).IsRead {
++		t.Fatalf("convA state lost after reopen: unread=%d hasReadSeq=%d latestRead=%v",
++			aConv2.UnreadCount, aConv2.HasReadSeq, parseLatestMsg(t, aConv2.LatestMsg).IsRead)
++	}
++	total2, err := d2.GetTotalUnreadMsgCountDB(ctx)
++	if err != nil || total2 != 5 {
++		t.Fatalf("expected persisted total unread=5, got %d (err=%v)", total2, err)
++	}
++
++	// Redelivery after reopen should be ignored
++	listener2 := &recordingConversationListener{}
++	ls2 := StartLocalSync(ctx, uid, d2, listener2)
++	ls2.Confirm(convA, 5)
++	if err := ls2.Accept(ctx, makeReadReceiptEvent(uid, convA, 5, []int64{1, 2, 3, 4, 5})); err != nil {
++		t.Fatalf("redelivery after reopen failed: %v", err)
++	}
++	if len(listener2.changedCalls) != 0 || len(listener2.totalCalls) != 0 {
++		t.Fatalf("redelivery after reopen should not notify")
++	}
++}
++
++func TestSingleChatReadSync_ErrorBoundariesNoPartialWriteAndRetry(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++	convID := "si_peer_user_self"
++
++	t.Run("empty seqs", func(t *testing.T) {
++		d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer d.Close(ctx)
++		seedSingleConversation(t, ctx, d, uid, "peer", convID, []int64{1, 2, 3}, 3, 0, nil)
++		listener := &recordingConversationListener{}
++		ls := StartLocalSync(ctx, uid, d, listener)
++		ls.Confirm(convID, 3)
++
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, nil)); err == nil {
++			t.Fatalf("expected error for empty seqs, got nil")
++		}
++		conv, _ := d.GetConversation(ctx, convID)
++		if conv.UnreadCount != 3 || conv.HasReadSeq != 0 {
++			t.Fatalf("conversation mutated on empty seqs: %+v", conv)
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on error")
++		}
++	})
++
++	t.Run("unknown confirmed upper bound", func(t *testing.T) {
++		d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer d.Close(ctx)
++		seedSingleConversation(t, ctx, d, uid, "peer", convID, []int64{1, 2, 3}, 3, 0, nil)
++		listener := &recordingConversationListener{}
++		ls := StartLocalSync(ctx, uid, d, listener)
++		// Do NOT call Confirm (upper bound is 0 = unknown)
++
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err == nil {
++			t.Fatalf("expected error for unknown upper bound, got nil")
++		}
++		msgs, _ := d.GetMessagesBySeqs(ctx, convID, []int64{1, 2, 3})
++		for _, m := range msgs {
++			if m.IsRead {
++				t.Fatalf("partial write: msg seq=%d marked read despite unknown upper bound", m.Seq)
++			}
++		}
++		conv, _ := d.GetConversation(ctx, convID)
++		if conv.UnreadCount != 3 || conv.HasReadSeq != 0 {
++			t.Fatalf("conversation mutated on unknown upper bound: %+v", conv)
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on unknown upper bound")
++		}
++	})
++
++	t.Run("missing message in seqs or missing target", func(t *testing.T) {
++		d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer d.Close(ctx)
++		// Only seq 1 and 3 exist (seq 2 missing)
++		seedSingleConversation(t, ctx, d, uid, "peer", convID, []int64{1, 3}, 3, 0, nil)
++		listener := &recordingConversationListener{}
++		ls := StartLocalSync(ctx, uid, d, listener)
++		ls.Confirm(convID, 3)
++
++		// Missing seq 2 in list
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err == nil {
++			t.Fatalf("expected error when seq 2 is missing, got nil")
++		}
++		msgs, _ := d.GetMessagesBySeqs(ctx, convID, []int64{1, 3})
++		for _, m := range msgs {
++			if m.IsRead {
++				t.Fatalf("partial write: msg seq=%d marked read despite missing seq 2", m.Seq)
++			}
++		}
++		conv, _ := d.GetConversation(ctx, convID)
++		if conv.UnreadCount != 3 || conv.HasReadSeq != 0 {
++			t.Fatalf("conversation mutated on missing seq: %+v", conv)
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on missing seq")
++		}
++
++		// Missing target message (hasReadSeq=4 does not exist)
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 4, []int64{1, 3})); err == nil {
++			t.Fatalf("expected error when target seq 4 is missing, got nil")
++		}
++		msgs, _ = d.GetMessagesBySeqs(ctx, convID, []int64{1, 3})
++		for _, m := range msgs {
++			if m.IsRead {
++				t.Fatalf("partial write: msg seq=%d marked read despite missing target seq 4", m.Seq)
++			}
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on missing target")
++		}
++	})
++
++	t.Run("message table write failure and retry", func(t *testing.T) {
++		rawDB, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer rawDB.Close(ctx)
++		seedSingleConversation(t, ctx, rawDB, uid, "peer", convID, []int64{1, 2, 3}, 3, 0, nil)
++
++		wrapped := &faultInjectDB{DataBase: rawDB, failMarkRead: errors.New("injected write error")}
++		listener := &recordingConversationListener{}
++		ls := StartLocalSync(ctx, uid, wrapped, listener)
++		ls.Confirm(convID, 3)
++
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err == nil {
++			t.Fatalf("expected error on injected write failure, got nil")
++		}
++		conv, _ := rawDB.GetConversation(ctx, convID)
++		if conv.UnreadCount != 3 || conv.HasReadSeq != 0 || parseLatestMsg(t, conv.LatestMsg).IsRead {
++			t.Fatalf("conversation mutated on write failure: %+v", conv)
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on write failure")
++		}
++
++		// Recover and retry
++		wrapped.failMarkRead = nil
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err != nil {
++			t.Fatalf("retry after recovery failed: %v", err)
++		}
++		conv, _ = rawDB.GetConversation(ctx, convID)
++		if conv.UnreadCount != 0 || conv.HasReadSeq != 3 || !parseLatestMsg(t, conv.LatestMsg).IsRead {
++			t.Fatalf("unexpected conversation state after retry: %+v", conv)
++		}
++		if len(listener.totalCalls) != 1 || listener.totalCalls[0] != 0 {
++			t.Fatalf("expected total unread 0 after retry, got %v", listener.totalCalls)
++		}
++	})
++
++	t.Run("conversation update failure rolls back message read flags", func(t *testing.T) {
++		rawDB, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer rawDB.Close(ctx)
++		seedSingleConversation(t, ctx, rawDB, uid, "peer", convID, []int64{1, 2, 3}, 3, 0, nil)
++
++		wrapped := &faultInjectDB{DataBase: rawDB, failUpdateConvCols: errors.New("injected conv update error")}
++		listener := &recordingConversationListener{}
++		ls := StartLocalSync(ctx, uid, wrapped, listener)
++		ls.Confirm(convID, 3)
++
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err == nil {
++			t.Fatalf("expected error on conversation update failure, got nil")
++		}
++		msgs, _ := rawDB.GetMessagesBySeqs(ctx, convID, []int64{1, 2, 3})
++		for _, m := range msgs {
++			if m.IsRead {
++				t.Fatalf("rollback failed: msg seq=%d still marked read", m.Seq)
++			}
++		}
++		if len(listener.changedCalls) != 0 || len(listener.totalCalls) != 0 {
++			t.Fatalf("callbacks fired on conversation update failure")
++		}
++
++		// Recover and retry
++		wrapped.failUpdateConvCols = nil
++		if err := ls.Accept(ctx, makeReadReceiptEvent(uid, convID, 3, []int64{1, 2, 3})); err != nil {
++			t.Fatalf("retry after conv update recovery failed: %v", err)
++		}
++		conv, _ := rawDB.GetConversation(ctx, convID)
++		if conv.UnreadCount != 0 || conv.HasReadSeq != 3 || !parseLatestMsg(t, conv.LatestMsg).IsRead {
++			t.Fatalf("unexpected state after retry: %+v", conv)
++		}
++	})
++}
++
++func TestGroupAndSuperGroupReadSync_ZeroUnreadWithoutChangingLatestMsgRead(t *testing.T) {
++	ctx := context.Background()
++	uid := "user_self"
++
++	for _, tc := range []struct {
++		name     string
++		convID   string
++		convType int32
++	}{
++		{"group", "g_100", constant.GroupChatType},
++		{"supergroup", "sg_200", constant.SuperGroupChatType},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			d, err := db.NewDataBase(ctx, uid, t.TempDir(), 0)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer d.Close(ctx)
++
++			latest := &sdk_struct.MsgStruct{
++				ClientMsgID: tc.convID + "_m5",
++				SendID:      "member_1",
++				RecvID:      tc.convID,
++				SessionType: tc.convType,
++				Seq:         5,
++				IsRead:      false,
++				SendTime:    1700000005000,
++			}
++			conv := &model_struct.LocalConversation{
++				ConversationID:    tc.convID,
++				ConversationType:  tc.convType,
++				GroupID:           tc.convID,
++				RecvMsgOpt:        constant.ReceiveMessage,
++				UnreadCount:       7,
++				LatestMsg:         utils.StructToJsonString(latest),
++				LatestMsgSendTime: latest.SendTime,
++			}
++			if err := d.InsertConversation(ctx, conv); err != nil {
++				t.Fatal(err)
++			}
++
++			listener := &recordingConversationListener{}
++			ls := StartLocalSync(ctx, uid, d, listener)
++			// Group/SuperGroup allows empty seqs and does not require Confirm
++			if err := ls.Accept(ctx, makeReadReceiptEvent(uid, tc.convID, 5, nil)); err != nil {
++				t.Fatalf("Accept failed for %s: %v", tc.name, err)
++			}
++
++			got, err := d.GetConversation(ctx, tc.convID)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got.UnreadCount != 0 {
++				t.Fatalf("expected UnreadCount=0, got %d", got.UnreadCount)
++			}
++			if parseLatestMsg(t, got.LatestMsg).IsRead {
++				t.Fatalf("group LatestMsg.IsRead should remain false")
++			}
++			if len(listener.changedCalls) != 1 || len(listener.totalCalls) != 1 || listener.totalCalls[0] != 0 {
++				t.Fatalf("unexpected callbacks: changed=%d total=%v", len(listener.changedCalls), listener.totalCalls)
++			}
++		})
++	}
++}
+--- a/pkg/db/chat_log_model.go
++++ b/pkg/db/chat_log_model.go
+@@ -348,10 +348,13 @@
+ 	d.mRWMutex.Lock()
+ 	defer d.mRWMutex.Unlock()
+ 	t := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("seq in ? AND send_id != ?", seqs, d.loginUserID).Update("is_read", constant.HasRead)
++	if t.Error != nil {
++		return 0, errs.WrapMsg(t.Error, "UpdateMessageStatusBySourceID failed")
++	}
+ 	if t.RowsAffected == 0 {
+ 		return 0, errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
+ 	}
+-	return t.RowsAffected, errs.WrapMsg(t.Error, "UpdateMessageStatusBySourceID failed")
++	return t.RowsAffected, nil
+ }
+ 
+ func (d *DataBase) MarkConversationMessageAsReadDB(ctx context.Context, conversationID string, msgIDs []string) (rowsAffected int64, err error) {

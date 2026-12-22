@@ -1,0 +1,185 @@
+package core_test
+
+import (
+	"reflect"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wolffseb/cli-cpms/internal/core"
+	"github.com/wolffseb/cli-cpms/internal/statetest"
+)
+
+func (r *sessionRig) pendingForLateStart(t *testing.T, evse string) core.Reservation {
+	t.Helper()
+	token := emspToken
+	p, err := r.svc.BeginReservation(core.Reservation{
+		ChargePointID: testCP, EVSEUID: evse, IDTag: token.UID, Source: "ocpi",
+		ExpiresAt: r.clk.Now().Add(time.Hour), Token: &token, AuthorizationReference: "original",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLateStartAfterExpiryLeavesCompletedSessionAlone(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t))
+	res := r.reserveForSession(t, "EVSE-1", "offline", "TAG-A", time.Hour)
+	r.clk.Advance(2 * time.Hour)
+	before := r.session(t, "RES-1")
+	if !before.Completed() {
+		t.Fatal("reservation session did not expire")
+	}
+
+	start := t0.Add(time.Minute)
+	r.svc.StartTransaction(testCP, core.TransactionStart{
+		ID: "42", ConnectorID: 1, IDTag: "tag-a", ReservationID: res.ID, At: start, MeterStart: 800,
+	})
+	se := r.sessionOfTx(t, "42")
+	if se.ID != "42" || !se.Active() || !se.Shareable() || !se.StartedAt.Equal(start) || se.MeterStartWh != 800 ||
+		se.AuthMethod != core.AuthCommand || se.AuthorizationReference != "ref-offline" || se.Token == nil || *se.Token != emspToken {
+		t.Errorf("late session = %+v, token %+v", se, se.Token)
+	}
+	if after := r.session(t, "RES-1"); !reflect.DeepEqual(before, after) {
+		t.Errorf("reservation session changed from %+v to %+v", before, after)
+	}
+	r.svc.StopTransaction(testCP, "42", 1800, "Local", start.Add(time.Hour))
+	if cdr, ok := r.svc.CDR("42"); !ok || cdr.SessionID != "42" || cdr.AuthorizationReference != "ref-offline" {
+		t.Errorf("late transaction CDR = %+v, found %v", cdr, ok)
+	}
+}
+
+func TestLateStartRequiresExplicitMatch(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t))
+	p := r.pendingForLateStart(t, "EVSE-1")
+	r.svc.EndReservation(p.ID, core.ReservationFailed)
+	p.Token.ContractID = "changed after ending"
+
+	for _, tc := range []struct {
+		id, cp, tag            string
+		connector, reservation int
+	}{
+		{"missing", testCP, "TAG-A", 1, 0},
+		{"unknown", testCP, "TAG-A", 1, p.ID + 1},
+		// This unknown station's fallback UID is also "EVSE-1".
+		{"station", "EVSE", "TAG-A", 1, p.ID},
+		{"evse", testCP, "TAG-A", 2, p.ID},
+		{"tag", testCP, "OTHER", 1, p.ID},
+	} {
+		r.svc.StartTransaction(tc.cp, core.TransactionStart{
+			ID: tc.id, ConnectorID: tc.connector, IDTag: tc.tag, ReservationID: tc.reservation,
+		})
+		se := r.session(t, tc.id)
+		if !se.Active() || se.Token != nil || se.AuthorizationReference != "" || se.AuthMethod != core.AuthWhitelist {
+			t.Errorf("%s mismatch borrowed reservation data: %+v", tc.id, se)
+		}
+	}
+	r.svc.StartTransaction(testCP, core.TransactionStart{ID: "match", ConnectorID: 1, IDTag: "TaG-a", ReservationID: p.ID})
+	if se := r.sessionOfTx(t, "match"); se.Token == nil || *se.Token != emspToken || se.AuthorizationReference != "original" || se.AuthMethod != core.AuthCommand {
+		t.Errorf("matching late start = %+v, token %+v", se, se.Token)
+	}
+}
+
+func TestLateStartDuringOrphanCancellation(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t))
+	p := r.pendingForLateStart(t, "EVSE-1")
+	r.svc.OrphanReservation(p.ID, core.ReservationTimeout)
+	start := core.TransactionStart{ID: "first", ConnectorID: 1, IDTag: p.IDTag, ReservationID: p.ID}
+	r.svc.StartTransaction(testCP, start)
+	if se := r.sessionOfTx(t, start.ID); !se.Shareable() || se.AuthorizationReference != "original" || se.AuthMethod != core.AuthCommand {
+		t.Errorf("start during cancellation = %+v", se)
+	}
+	r.svc.EndReservation(p.ID, core.ReservationTimeout)
+	start.ID = "again"
+	r.svc.StartTransaction(testCP, start)
+	if se := r.sessionOfTx(t, start.ID); se.Token != nil || se.AuthorizationReference != "" {
+		t.Errorf("cleanup made the reservation available again: %+v", se)
+	}
+}
+
+func TestLateStartLiveRedemptionTakesPriority(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t))
+	p := r.pendingForLateStart(t, "EVSE-1")
+	r.svc.EndReservation(p.ID, core.ReservationTimeout)
+	live := r.reserveForSession(t, "EVSE-1", "live", p.IDTag, time.Hour)
+	r.svc.StartTransaction(testCP, core.TransactionStart{ID: "1", ConnectorID: 1, IDTag: p.IDTag, ReservationID: p.ID})
+	if se := r.sessionOfTx(t, "1"); se.ID != "RES-2" || se.AuthorizationReference != "ref-live" {
+		t.Errorf("live redemption lost priority: %+v", se)
+	}
+	r.svc.StartTransaction(testCP, core.TransactionStart{ID: "2", ConnectorID: 1, IDTag: p.IDTag, ReservationID: live.ID})
+	if se := r.sessionOfTx(t, "2"); se.Token != nil || se.AuthorizationReference != "" {
+		t.Errorf("consumed reservation was reused: %+v", se)
+	}
+}
+
+func TestLateStartConcurrentReportsConsumeOnce(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t))
+	p := r.pendingForLateStart(t, "EVSE-1")
+	r.svc.EndReservation(p.ID, core.ReservationTimeout)
+
+	var wg sync.WaitGroup
+	for _, id := range []string{"first", "second"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.svc.StartTransaction(testCP, core.TransactionStart{
+				ID: id, ConnectorID: 1, IDTag: p.IDTag, ReservationID: p.ID,
+			})
+		}()
+	}
+	wg.Wait()
+	first, second := r.sessionOfTx(t, "first"), r.sessionOfTx(t, "second")
+	if first.Shareable() == second.Shareable() {
+		t.Errorf("expected just one shareable session, got %+v and %+v", first, second)
+	}
+}
+
+func TestLateStartKeepsLastFiftyEligibleEndsInEndOrder(t *testing.T) {
+	t.Parallel()
+	r := newSessionRig(t, statetest.New(t), core.WithStore(nil))
+	// End the higher id first. All ends have the same clock time.
+	kept := r.pendingForLateStart(t, "EVSE-1")
+	oldest := r.pendingForLateStart(t, "EVSE-2")
+	r.svc.OrphanReservation(oldest.ID, core.ReservationTimeout)
+	r.svc.EndReservation(kept.ID, core.ReservationFailed)
+	for range 49 {
+		p := r.pendingForLateStart(t, "EVSE-1")
+		r.svc.EndReservation(p.ID, core.ReservationTimeout)
+	}
+	r.svc.EndReservation(oldest.ID, core.ReservationTimeout)
+	rejected := r.pendingForLateStart(t, "EVSE-1")
+	r.svc.EndReservation(rejected.ID, core.ReservationRejected)
+	local, err := r.svc.BeginReservation(core.Reservation{ChargePointID: testCP, EVSEUID: "EVSE-1", IDTag: "TAG-A", AuthorizationReference: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.svc.EndReservation(local.ID, core.ReservationFailed)
+
+	for _, p := range []core.Reservation{oldest, rejected, local, kept} {
+		if p.ID == kept.ID {
+			// The start will also fail this newer reservation. That end must
+			// not evict the match before the station's report is handled.
+			r.reserveForSession(t, "EVSE-1", "new", "TAG-B", time.Hour)
+		}
+		id := strconv.Itoa(p.ID)
+		r.svc.StartTransaction(testCP, core.TransactionStart{ID: id, ConnectorID: p.ConnectorID, IDTag: p.IDTag, ReservationID: p.ID})
+		se := r.sessionOfTx(t, id)
+		if p.ID == kept.ID {
+			if !se.Shareable() || se.AuthorizationReference != "original" {
+				t.Errorf("50th newest eligible end was lost: %+v", se)
+			}
+		} else if se.Token != nil || se.AuthorizationReference != "" {
+			t.Errorf("ineligible or evicted reservation %d supplied authorization: %+v", p.ID, se)
+		}
+	}
+	if _, held := r.svc.ActiveReservation("EVSE-1"); held {
+		t.Error("the other tag's reservation is still active")
+	}
+}

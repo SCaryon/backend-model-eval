@@ -1,0 +1,176 @@
+package audit_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/wolffseb/cli-cpms/internal/ocpi"
+	"github.com/wolffseb/cli-cpms/internal/ocpi/client"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func getClient(f transport) *client.Client {
+	return client.New(client.Options{HTTP: &http.Client{Transport: f}})
+}
+func TestFractions(t *testing.T) {
+	base := time.Date(2031, 12, 28, 11, 0, 0, 0, time.UTC)
+	for _, i := range []int{131, 511, 981} {
+		for _, form := range []string{"utc", "east", "plain"} {
+			start := base.Add(time.Duration(i) * time.Millisecond)
+			end := start.Add(38 * time.Millisecond)
+			repr := func(v time.Time) string {
+				if form == "east" {
+					v = v.In(time.FixedZone("zone", 19800))
+				}
+				s := v.Format(time.RFC3339Nano)
+				if form == "plain" {
+					return strings.TrimSuffix(s, "Z")
+				}
+				return s
+			}
+			for _, v := range []time.Time{start, end} {
+				got, e := ocpi.ParseDateTime(repr(v))
+				if e != nil || !got.Equal(v) {
+					t.Errorf("parsed instant changed %s", repr(v))
+				}
+			}
+			p, e := ocpi.ParsePageQuery(url.Values{"date_from": {repr(start)}, "date_to": {repr(end)}}, 55)
+			if e != nil {
+				t.Fatal(e)
+			}
+			for _, x := range []int{-1, 0, 1, 37, 38, 100} {
+				if p.Contains(start.Add(time.Duration(x)*time.Millisecond)) != (x >= 0 && x < 38) {
+					t.Errorf("window %d ms", x)
+				}
+			}
+		}
+	}
+}
+func TestContinuation(t *testing.T) {
+	for _, limit := range []int{1, 3, 17} {
+		for _, mode := range []int{0, 1, 2, 3} {
+			params := url.Values{"limit": {strconv.Itoa(limit)}}
+			lo := "2030-10-01T03:00:00.245+03:00"
+			hi := "2030-11-01T00:00:00Z"
+			if mode&1 != 0 {
+				params.Set("date_from", lo)
+			}
+			if mode&2 != 0 {
+				params.Set("date_to", hi)
+			}
+			origin := params.Encode()
+			all := make([]string, 2*limit+1)
+			for i := range all {
+				all[i] = fmt.Sprint(8000 - i)
+			}
+			for step := 0; step < 3; step++ {
+				q, e := ocpi.ParsePageQuery(params, 50)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if q.Offset != step*limit || q.Limit != limit {
+					t.Fatal("bad pagination")
+				}
+				w := httptest.NewRecorder()
+				ocpi.WritePage(w, "https://ledger.example/rows", q, append([]string{}, all...))
+				link := w.Header().Get("Link")
+				if w.Header().Get("X-Total-Count") != strconv.Itoa(len(all)) || w.Header().Get("X-Limit") != strconv.Itoa(limit) {
+					t.Fatal("incorrect counts")
+				}
+				var ans struct {
+					Data   []string
+					Status int `json:"status_code"`
+				}
+				e = json.Unmarshal(w.Body.Bytes(), &ans)
+				if w.Code != 200 || e != nil || ans.Status != 1000 || fmt.Sprint(ans.Data) != fmt.Sprint(all[q.Offset:min(q.Offset+limit, len(all))]) {
+					t.Fatal("wrong response or order")
+				}
+				if step == 2 {
+					if link != "" {
+						t.Fatal("spurious continuation")
+					}
+					break
+				}
+				first, rel, ok := strings.Cut(link, ">")
+				if !ok || !strings.HasPrefix(first, "<") || !strings.Contains(strings.ReplaceAll(strings.ReplaceAll(rel, "\"", ""), " ", ""), "rel=next") {
+					t.Fatal("no next link")
+				}
+				u, e := url.Parse(strings.TrimPrefix(first, "<"))
+				if e != nil || u.Scheme != "https" || u.Host != "ledger.example" || u.Path != "/rows" {
+					t.Fatal("endpoint changed")
+				}
+				params = u.Query()
+				base, _ := url.ParseQuery(origin)
+				for _, field := range []string{"date_from", "date_to"} {
+					if len(base[field]) != len(params[field]) {
+						t.Fatalf("filter %s missing or duplicated", field)
+					}
+					if base.Get(field) == params.Get(field) {
+						continue
+					}
+					expected, e := time.Parse(time.RFC3339Nano, base.Get(field))
+					actual, err := time.Parse(time.RFC3339Nano, params.Get(field))
+					if err != nil {
+						actual, err = time.Parse("2006-01-02T15:04:05", params.Get(field))
+					}
+					if e != nil || err != nil || !expected.Equal(actual) {
+						t.Fatalf("filter %s changed", field)
+					}
+				}
+			}
+		}
+	}
+}
+func TestPartnerFailure(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		for _, code := range []int{2001, 3000, 3001} {
+			msg := fmt.Sprintf("busy / %d", code)
+			c := getClient(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				if status == 200 {
+					ocpi.WriteStatus(w, ocpi.StatusCode(code), msg, []int{})
+				} else {
+					ocpi.WriteError(w, status, ocpi.StatusCode(code), msg)
+				}
+				return w.Result(), nil
+			})
+			_, e := c.Get(context.Background(), "https://example.invalid/ledger")
+			var ce *client.Error
+			if !errors.As(e, &ce) || int(ce.StatusCode) != code || ce.HTTPStatus != status || ce.Message != msg {
+				t.Fatalf("unreported or altered refusal %d/%d", status, code)
+			}
+		}
+	}
+}
+func TestLegacy(t *testing.T) {
+	if _, e := ocpi.ParsePageQuery(url.Values{"limit": {"0"}}, 5); e == nil {
+		t.Fatal("zero limit")
+	}
+	q, e := ocpi.ParsePageQuery(url.Values{"limit": {"500"}}, 50)
+	if e != nil || q.Limit != 50 {
+		t.Fatal("limit")
+	}
+	c := getClient(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		ocpi.WriteOK(w, []int{9001})
+		return w.Result(), nil
+	})
+	r, e := c.Get(context.Background(), "https://example.invalid/data")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var ids []int
+	if e = r.DecodeData(&ids); e != nil || fmt.Sprint(ids) != "[9001]" {
+		t.Fatal(e, ids)
+	}
+}

@@ -1,0 +1,309 @@
+// Shared private verifier. No visible source paths or helper names appear in the business brief.
+package conversation_msg_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	api "github.com/openimsdk/openim-sdk-core/v3/internal/conversation_msg"
+	cb "github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/db"
+	m "github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
+	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
+	"github.com/openimsdk/protocol/sdkws"
+)
+
+const self = "account_local"
+
+type stream struct {
+	cb.OnConversationListener
+	totals  []int32
+	changed []string
+}
+
+func (s *stream) OnTotalUnreadMessageCountChanged(n int32) { s.totals = append(s.totals, n) }
+func (s *stream) OnConversationChanged(v string)           { s.changed = append(s.changed, v) }
+
+type rig struct {
+	t    *testing.T
+	dir  string
+	ctx  context.Context
+	d    *db.DataBase
+	c    *api.LocalSync
+	s    *stream
+	n    int64
+	x, y string
+}
+
+func (r *rig) must(err error) {
+	r.t.Helper()
+	if err != nil {
+		r.t.Fatal("fixture:", err)
+	}
+}
+func (r *rig) open() {
+	d, err := db.NewDataBase(r.ctx, self, r.dir, 0)
+	r.must(err)
+	r.d = d
+	r.s = &stream{}
+	r.c = api.StartLocalSync(r.ctx, self, d, r.s)
+}
+func (r *rig) reload(high int64) {
+	r.must(r.d.Close(r.ctx))
+	r.open()
+	r.c.Confirm(r.x, high)
+	r.c.Confirm(r.y, r.n+5)
+}
+func encode(v interface{}) []byte {
+	out, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+func (r *rig) latest(id string, n int64) string {
+	return string(encode(&sdk_struct.MsgStruct{Seq: n, SendTime: n + 1000, ClientMsgID: fmt.Sprintf("%s_%d", id, n)}))
+}
+func (r *rig) add(id string, a, b int64) {
+	var rows []*m.LocalChatLog
+	for n := a; n <= b; n++ {
+		rows = append(rows, &m.LocalChatLog{ClientMsgID: fmt.Sprintf("%s_%d", id, n), SendID: "friend", RecvID: self, Seq: n, SendTime: 1000 + n, IsRead: false})
+	}
+	r.must(r.d.BatchInsertMessageList(r.ctx, id, rows))
+}
+func seed(t *testing.T, kind int32, stale int32, offset int64) *rig {
+	k, _ := strconv.Atoi(os.Getenv("ROUND"))
+	r := &rig{t: t, ctx: context.Background(), dir: t.TempDir(), n: 103 + int64(k)*97, x: fmt.Sprintf("si_X_%d", k), y: fmt.Sprintf("si_Y_%d", k)}
+	switch kind {
+	case constant.GroupChatType:
+		r.x = fmt.Sprintf("g_X_%d", k)
+	case constant.SuperGroupChatType:
+		r.x = fmt.Sprintf("sg_X_%d", k)
+	}
+	r.open()
+	t.Cleanup(func() { _ = r.d.Close(r.ctx) })
+	for _, id := range []string{r.x, r.y} {
+		hi, count, typ := r.n+offset, stale, kind
+		if id == r.y {
+			hi, count, typ = r.n+5, 2, constant.SingleChatType
+		}
+		row := &m.LocalConversation{ConversationID: id, ConversationType: typ, UnreadCount: count, LatestMsgSendTime: hi + 1000, LatestMsg: r.latest(id, hi)}
+		r.must(r.d.InsertConversation(r.ctx, row))
+		r.add(id, r.n-2, hi)
+		r.c.Confirm(id, hi)
+	}
+	return r
+}
+func (r *rig) notify(n int64, seqs ...int64) error {
+	body := &sdkws.MarkAsReadTips{MarkAsReadUserID: self, ConversationID: r.x, Seqs: seqs, HasReadSeq: n}
+	msg := &sdkws.MsgData{ContentType: constant.HasReadReceipt, SendTime: n + 3000, Content: encode(sdk_struct.NotificationElem{Detail: string(encode(body))})}
+	return r.c.Accept(r.ctx, msg)
+}
+func (r *rig) observe(phase string, want int32, hi int64, lastRead bool, signal bool) {
+	t := r.t
+	t.Helper()
+	a, e := r.c.GetMultipleConversation(r.ctx, []string{r.x})
+	r.must(e)
+	b, e := r.c.GetAllConversationList(r.ctx)
+	r.must(e)
+	total, e := r.c.GetTotalUnreadMsgCount(r.ctx)
+	r.must(e)
+	if len(a) != 1 || len(b) != 2 {
+		t.Fatalf("%s: incomplete list", phase)
+	}
+	by := map[string]*m.LocalConversation{}
+	for _, c := range b {
+		by[c.ConversationID] = c
+	}
+	if by[r.x] == nil || by[r.y] == nil {
+		t.Fatalf("%s: missing conversation", phase)
+	}
+	var latest sdk_struct.MsgStruct
+	r.must(json.Unmarshal([]byte(by[r.x].LatestMsg), &latest))
+	n := by[r.x].UnreadCount
+	t.Logf("OBS %s high=%d unread=%d expected=%d total=%d expectedTotal=%d other=%d latestRead=%t changes=%d totals=%v", phase, hi, n, want, total, want+2, by[r.y].UnreadCount, latest.IsRead, len(r.s.changed), r.s.totals)
+	if n != want || a[0].UnreadCount != want || total != want+2 || by[r.y].UnreadCount != 2 {
+		t.Errorf("%s: list/detail/total mismatch", phase)
+	}
+	if a[0].LatestMsg != by[r.x].LatestMsg {
+		t.Errorf("%s inconsistent detail", phase)
+	}
+	if latest.IsRead != lastRead || latest.Seq != hi || latest.SendTime != 1000+hi || latest.ClientMsgID != fmt.Sprintf("%s_%d", r.x, hi) {
+		t.Errorf("%s: wrong latest message", phase)
+	}
+	other, e := r.d.GetMessageBySeq(r.ctx, r.y, r.n)
+	r.must(e)
+	if other.IsRead {
+		t.Errorf("%s: receipt leaked into other chat", phase)
+	}
+	if !signal {
+		if len(r.s.changed)+len(r.s.totals) > 0 {
+			t.Errorf("%s: unexpected repeat notification", phase)
+		}
+		return
+	}
+	if len(r.s.changed) < 1 || len(r.s.totals) < 1 {
+		t.Errorf("%s: missing UI notification", phase)
+		return
+	}
+	for _, value := range r.s.totals {
+		if value != want+2 {
+			t.Errorf("%s: wrong badge", phase)
+		}
+	}
+	for _, payload := range r.s.changed {
+		var emitted []*m.LocalConversation
+		r.must(json.Unmarshal([]byte(payload), &emitted))
+		if len(emitted) != 1 || emitted[0].ConversationID != r.x || emitted[0].UnreadCount != want {
+			t.Fatalf("%s stale callback", phase)
+		}
+		var msg sdk_struct.MsgStruct
+		r.must(json.Unmarshal([]byte(emitted[0].LatestMsg), &msg))
+		if msg.IsRead != lastRead || msg.Seq != hi || msg.ClientMsgID != latest.ClientMsgID || msg.SendTime != latest.SendTime {
+			t.Errorf("%s invalid UI preview", phase)
+		}
+	}
+}
+func (r *rig) reset() { r.s.totals = nil; r.s.changed = nil }
+func (r *rig) checkMessages(high int64) {
+	for n := r.n - 2; n <= high; n++ {
+		msg, err := r.d.GetMessageBySeq(r.ctx, r.x, n)
+		r.must(err)
+		if msg.IsRead != (n <= r.n) {
+			r.t.Errorf("wrong read flag at seq=%d", n)
+		}
+	}
+}
+func (r *rig) read() {
+	if e := r.notify(r.n, r.n-2, r.n-1, r.n); e != nil {
+		r.t.Fatal("valid receipt", e)
+	}
+}
+func TestOffline(t *testing.T) {
+	t.Run("drift", func(t *testing.T) {
+		for _, old := range []int32{9, 1} {
+			r := seed(t, constant.SingleChatType, old, 3)
+			r.read()
+			r.observe("drift", 3, r.n+3, false, true)
+			r.checkMessages(r.n + 3)
+		}
+	})
+	t.Run("latest", func(t *testing.T) {
+		r := seed(t, constant.SingleChatType, 6, 0)
+		r.read()
+		r.observe("latest", 0, r.n, true, true)
+		r.checkMessages(r.n)
+	})
+	t.Run("reopen", func(t *testing.T) {
+		r := seed(t, constant.SingleChatType, 17, 4)
+		r.read()
+		r.reload(r.n + 4)
+		r.observe("reopen", 4, r.n+4, false, false)
+		r.checkMessages(r.n + 4)
+	})
+	t.Run("redelivery", func(t *testing.T) {
+		r := seed(t, constant.SingleChatType, 3, 0)
+		r.read()
+		r.add(r.x, r.n+1, r.n+1)
+		r.must(r.d.UpdateColumnsConversation(r.ctx, r.x, map[string]interface{}{"unread_count": 1, "latest_msg": r.latest(r.x, r.n+1), "latest_msg_send_time": r.n + 1001}))
+		r.reload(r.n + 1)
+		for i, n := range []int64{r.n, r.n - 1, r.n} {
+			r.reset()
+			r.must(r.notify(n, n))
+			r.observe(fmt.Sprintf("replay%d", i+1), 1, r.n+1, false, false)
+			r.checkMessages(r.n + 1)
+		}
+	})
+	t.Run("floor", func(t *testing.T) {
+		r := seed(t, constant.SingleChatType, 5, 0)
+		r.c.Confirm(r.x, r.n-1)
+		r.read()
+		r.observe("floor", 0, r.n, true, true)
+	})
+	t.Run("confirmed", func(t *testing.T) {
+		r := seed(t, constant.SingleChatType, 9, 3)
+		r.c.Confirm(r.x, r.n+1)
+		r.read()
+		r.observe("confirmed", 1, r.n+3, false, true)
+		r.checkMessages(r.n + 3)
+		r.reload(r.n + 1)
+		r.observe("confirmed reload", 1, r.n+3, false, false)
+		r.checkMessages(r.n + 3)
+	})
+	for _, reason := range []string{"empty", "missing", "target-only", "partial", "unknown", "write"} {
+		t.Run(reason, func(t *testing.T) {
+			r := seed(t, constant.SingleChatType, 7, 2)
+			n := r.n
+			seqs := []int64{n - 2, n - 1, n}
+			switch reason {
+			case "empty":
+				seqs = nil
+			case "target-only":
+				n += 40
+			case "missing":
+				n += 40
+				seqs = []int64{n}
+			case "partial":
+				seqs = []int64{n - 3, n - 2, n - 1, n}
+			case "unknown":
+				r.c.Confirm(r.x, 0)
+			case "write":
+				r.blockWrites(true)
+			}
+			if e := r.notify(n, seqs...); e == nil {
+				t.Error("failure not returned")
+			}
+			if reason == "write" {
+				r.blockWrites(false)
+			}
+			r.observe(reason, 7, r.n+2, false, false)
+			r.unchanged()
+			r.reload(r.n + 2)
+			r.observe(reason+" reload", 7, r.n+2, false, false)
+			r.unchanged()
+			r.read()
+			r.observe("retry", 2, r.n+2, false, true)
+			r.checkMessages(r.n + 2)
+		})
+	}
+	for _, kind := range []int32{constant.GroupChatType, constant.SuperGroupChatType} {
+		t.Run(fmt.Sprintf("group-%d", kind), func(t *testing.T) {
+			r := seed(t, kind, 5, 0)
+			r.must(r.notify(r.n))
+			r.observe("group", 0, r.n, false, true)
+		})
+	}
+}
+func (r *rig) unchanged() {
+	for i := r.n - 2; i <= r.n+2; i++ {
+		msg, err := r.d.GetMessageBySeq(r.ctx, r.x, i)
+		r.must(err)
+		if msg.IsRead {
+			r.t.Errorf("partial write at %d", i)
+		}
+	}
+}
+func (r *rig) blockWrites(enable bool) {
+	path := filepath.Join(r.dir, "OpenIM_"+constant.BigVersion+"_"+self+".db")
+	db, err := sql.Open("sqlite3", path)
+	r.must(err)
+	defer db.Close()
+	table := utils.GetConversationTableName(r.x)
+	for _, op := range []string{"UPDATE", "DELETE", "INSERT"} {
+		name := "reject_" + op
+		query := "DROP TRIGGER " + name
+		if enable {
+			query = fmt.Sprintf("CREATE TRIGGER %s BEFORE %s ON \"%s\" BEGIN SELECT RAISE(ABORT,'storage unavailable');END", name, op, table)
+		}
+		_, err = db.Exec(query)
+		r.must(err)
+	}
+}
