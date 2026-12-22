@@ -28,7 +28,9 @@ func (p *Persister) Save(raftState []byte, snapshot []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.raftState = append([]byte(nil), raftState...)
-	p.snapshot = append([]byte(nil), snapshot...)
+	if snapshot != nil {
+		p.snapshot = append([]byte(nil), snapshot...)
+	}
 }
 
 func (p *Persister) SaveRaftState(raftState []byte) {
@@ -189,8 +191,12 @@ func (n *Network) CallKV(ctx context.Context, server int, op string, req []byte)
 		return nil, ErrEndpointOff
 	}
 	if !reliable && n.randFloat() < drop*0.5 {
-		<-time.After(n.randDuration(jitter + 15*time.Millisecond))
-		return nil, ErrTimeout
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(n.randDuration(jitter + 15*time.Millisecond)):
+			return nil, ErrTimeout
+		}
 	}
 	reqCopy := append([]byte(nil), req...)
 	type res struct {

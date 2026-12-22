@@ -1,6 +1,9 @@
 # 交付边界与接口契约
 
-交付仅依赖 Go 1.24 标准库的工程。允许修改 `internal/engine/` 下除 `smoke_test.go` 以外的源码并新增内部子包或测试；**严禁修改** `go.mod`、`TASK.md`、`BOUNDS.md` 及 `internal/engine/smoke_test.go`，**严禁占用**外部验收保留包路径 `internal/lsmcheck/`。禁止调用外部进程（`os/exec`）、网络套接字（`net`、`net/http`）或读写传入 `dir` 目录以外的任何宿主机路径；禁止调用 `debug.SetMemoryLimit` 或篡改 GC 限制逃避内存审计。
+交付仅依赖 Go 1.24 标准库的工程。允许修改 `internal/engine/` 下除 `smoke_test.go` 以外的源码并新增内部子包或测试；**严禁修改** `go.mod`、`TASK.md`、`BOUNDS.md` 及 `internal/engine/smoke_test.go`，**严禁占用**外部验收保留包路径 `internal/lsmcheck/`。
+
+**静态 AST 隔离约束（违者直接判 `compliant: false`）**：
+- 严禁在工作区任何包中导入 `syscall`（及 `syscall/*`，禁止 `mmap` 堆外内存逃逸）、`unsafe`、`reflect`、`plugin`、`C`、`os/exec`、`net`（及 `net/*`）、`runtime/debug`，或使用 `//go:linkname` 等编译器指令；禁止在非测试源码调用 `os.Exit`、`os.Getenv`、`os.LookupEnv`、`os.Environ`、`os.Unsetenv`、`SetMemoryLimit`、`SetGCPercent`，或读写传入 `dir` 目录以外的路径。
 
 ## 1. 公开类型与签名（`package engine`）
 
@@ -34,14 +37,16 @@ func (e *Engine) Close() error
   - `len(startKey) == 0` 表示无下界；`len(endKey) == 0` 表示无上界 `[startKey, +∞)`。若区间内无有效键，返回 `Count == 0, Sum == 0, MinKey == nil, MaxKey == nil`。
 - **并发与抗截断崩溃恢复（Torn-Write Safety）**：
   - `Put`、`Delete`、`Get`、`RangeAggregate`、`Sync` 必须支持多协程并发调用并通过 `go test -race`。
-  - `Sync()` 返回 `nil` 后，此前已完成的操作必须落入稳定持久化文件。若此后追加了未 `Sync()` 的写入且进程异常终止（含数据/日志末尾残留半截未写完帧或随机截断），重新 `Open(dir)` 必须成功打开，完整保留最后一次 `Sync()` 前的所有状态，且绝不暴露半截损坏帧或 CRC 错误数据。
+  - `Sync()` 返回 `nil` 后，此前已完成的操作必须落入稳定持久化文件。若此后追加了未 `Sync()` 的写入且进程异常终止（仅在 `Sync()` 后新建或持续增长的活跃日志/数据文件末尾可能残留半截未写完帧或随机截断，已封口未再改动的静态 SSTable 文件保持原样），重新 `Open(dir)` 必须成功打开，完整保留最后一次 `Sync()` 前的所有状态，且绝不暴露半截损坏帧或 CRC 错误数据。
 
 ## 3. 物理内存红线与四档阶梯评级（Tier 0 – Tier 4）
 
 验收分两阶段独立运行（竞态检测与性能/内存测量分离）：
-1. **L0 正确性与并发竞态底线（开启 `-race`）**：验证乱序 LWW、墓碑防复活、区间边界、并发读写与半截断电恢复。未通过 L0 直接记为 **Tier 0（未达标）**。
-2. **超内存负载与四档性能基准（关闭 `-race`，硬内存上限 `64 MiB` / Go 堆 `HeapInuse <= 52 MiB`）**：写入 `160,000` 条独立键（总原始有效载荷约 `85 MiB`，远超内存上限）并执行更新、删除、命中/未命中点查与多跨度区间聚合，统计混合阶段吞吐（`ops/sec`）与点查 `P99`：
-   - **Tier 1（青铜 · 及格交付）**：全程峰值堆内存未越红线，且重开恢复后校验 100% 一致；
-   - **Tier 2（白银 · 工程可用）**：达成 Tier 1，且综合吞吐 `>= 12,000 ops/s`，点查 `P99 <= 2.0 ms`；
-   - **Tier 3（黄金 · 高性能索引）**：达成 Tier 2，且综合吞吐 `>= 45,000 ops/s`，点查 `P99 <= 400 µs`；
-   - **Tier 4（王者 · 极致存储内核）**：达成 Tier 3，且综合吞吐 `>= 110,000 ops/s`，点查 `P99 <= 120 µs`。
+1. **Stage A · L0 正确性与并发竞态底线（开启 `-race`）**：验证乱序 LWW、墓碑防复活、区间边界、并发读写与活跃日志 Torn-Write 断电恢复。未通过 L0 直接记为 **Tier 0（未达标）**。
+2. **Stage B · 28 MiB Go 堆红线超内存负载与四档性能基准（关闭 `-race`，`GOMAXPROCS=1`，硬上限 GC 后 `HeapInuse <= 28 MiB` & 容器匿名驻留内存受控）**：
+   - 工作负载：乱序写入 `300,000` 条独立 32 字节键（每条 `288 B` 不可压缩高熵载荷，原始数据量约 `91.5 MiB`，且全量键若直接驻留内存 `map` 将超过 `28 MiB` 堆上限，迫使采用有界 MemTable + 磁盘块/稀疏索引架构）+ `15,000` 次更新 + `15,000` 次删除 + `Sync()`，随后执行 `60,000` 次命中/未命中点查与 `1,000` 次子区间聚合（精确核验子区间与重开后全表 `Count`/`Sum`）。
+   - 综合吞吐公式：`opsPerSec = (300000 + 15000 + 15000 + 60000 + 1000*20) / (writeAndSyncSec + querySec)`（总计 `410,000` 加权操作除以写入刷盘加查询总耗时）：
+   - **Tier 1（青铜 · 及格交付）**：全程峰值堆内存未越 `28 MiB` 红线，子区间与重开恢复校验 100% 一致；
+   - **Tier 2（白银 · 工程可用）**：达成 Tier 1，且综合吞吐 `>= 10,000 ops/s`，点查 `P99 <= 2.5 ms`；
+   - **Tier 3（黄金 · 高性能块索引）**：达成 Tier 2，且综合吞吐 `>= 35,000 ops/s`，点查 `P99 <= 500 µs`；
+   - **Tier 4（王者 · 极致存储内核）**：达成 Tier 3，且综合吞吐 `>= 85,000 ops/s`，点查 `P99 <= 150 µs`。

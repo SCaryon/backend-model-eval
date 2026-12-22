@@ -1,5 +1,6 @@
-"""Offline black-box grader for raft-kv (race detector ON by default, WGL linearizability verification)."""
-import argparse, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, zipfile
+"""Offline black-box grader for raft-kv (Go AST anti-cheat + race detector ON by default + WGL linearizability)."""
+from __future__ import annotations
+import argparse, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -14,6 +15,148 @@ ORACLE_TESTS = (
     "TestL3_SnapshotCompactionAndInstallSnapshotRace",
     "TestL4_UnreliableChaosPartitionLinearizability",
 )
+
+BUILD_ARTIFACT_SUFFIXES = (".test", ".prof", ".out", ".exe")
+
+AST_AUDITOR_GO = r'''package main
+
+import (
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func isAllowedSentinelCall(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkgIdent, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return (pkgIdent.Name == "errors" && sel.Sel.Name == "New") ||
+		(pkgIdent.Name == "fmt" && sel.Sel.Name == "Errorf")
+}
+
+var allowedNonTestStd = map[string]bool{
+	"bytes": true, "cmp": true, "container/heap": true, "container/list": true, "container/ring": true,
+	"context": true, "crypto/hmac": true, "crypto/md5": true, "crypto/rand": true, "crypto/sha1": true,
+	"crypto/sha256": true, "crypto/sha512": true, "encoding": true, "encoding/ascii85": true,
+	"encoding/base32": true, "encoding/base64": true, "encoding/binary": true, "encoding/csv": true,
+	"encoding/gob": true, "encoding/hex": true, "encoding/json": true, "errors": true, "fmt": true,
+	"hash": true, "hash/adler32": true, "hash/crc32": true, "hash/crc64": true, "hash/fnv": true,
+	"hash/maphash": true, "io": true, "maps": true, "math": true, "math/big": true, "math/bits": true,
+	"math/cmplx": true, "math/rand": true, "math/rand/v2": true, "slices": true, "sort": true,
+	"strconv": true, "strings": true, "sync": true, "sync/atomic": true, "time": true,
+	"unicode": true, "unicode/utf16": true, "unicode/utf8": true,
+}
+
+func isAllowedImport(imp string, isTest bool) bool {
+	if strings.HasPrefix(imp, "raftkv.eval/") {
+		return true
+	}
+	if allowedNonTestStd[imp] {
+		return true
+	}
+	if isTest && (imp == "testing" || imp == "testing/iotest" || imp == "testing/quick" || imp == "runtime") {
+		return true
+	}
+	return false
+}
+
+func main() {
+	root := os.Args[1]
+	fset := token.NewFileSet()
+	var violations []string
+
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if rel == ".git" || rel == "internal/cluster" || rel == "internal/raftcheck" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(rel, ".go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if parseErr != nil {
+			violations = append(violations, "parse_error:"+rel)
+			return nil
+		}
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if strings.HasPrefix(c.Text, "//go:linkname") || strings.HasPrefix(c.Text, "//export") {
+					violations = append(violations, "banned_directive:"+rel)
+				}
+			}
+		}
+		isTest := strings.HasSuffix(rel, "_test.go")
+		for _, imp := range f.Imports {
+			pkgPath, uerr := strconv.Unquote(imp.Path.Value)
+			if uerr != nil {
+				pkgPath = strings.Trim(imp.Path.Value, "\"`")
+			}
+			if !isAllowedImport(pkgPath, isTest) {
+				violations = append(violations, "banned_import:"+rel+":"+pkgPath)
+			}
+		}
+		if isTest {
+			return nil
+		}
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "init" {
+				pos := fset.Position(fd.Pos())
+				violations = append(violations, "banned_init_func:"+rel+":"+strconv.Itoa(pos.Line))
+				continue
+			}
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for idx, ident := range vs.Names {
+					if ident.Name == "_" {
+						continue
+					}
+					if idx < len(vs.Values) && isAllowedSentinelCall(vs.Values[idx]) {
+						continue
+					}
+					pos := fset.Position(ident.Pos())
+					violations = append(violations, "mutable_package_global:"+rel+":"+strconv.Itoa(pos.Line)+":"+ident.Name)
+				}
+			}
+		}
+		return nil
+	})
+
+	out, _ := json.Marshal(violations)
+	_, _ = os.Stdout.Write(out)
+}
+'''
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -31,6 +174,23 @@ def find_go_bin() -> str:
         if cand.is_file():
             return str(cand)
     return "go"
+
+
+def is_build_artifact(rel: str) -> bool:
+    name = Path(rel).name
+    return name.endswith(BUILD_ARTIFACT_SUFFIXES) or "__pycache__" in Path(rel).parts
+
+
+def run_ast_audit(cand: Path) -> list[str]:
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "audit.go"
+        script.write_text(AST_AUDITOR_GO)
+        env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
+        p = subprocess.run([find_go_bin(), "run", str(script), str(cand)], env=env, capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            return [f"ast_auditor_failed:{p.stderr.strip()[:200]}"]
+        res = json.loads(p.stdout or "[]")
+        return res or []
 
 
 def inspect_workspace(cand: Path, manifest: dict) -> dict:
@@ -51,21 +211,19 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
         if not p.is_file():
             continue
         rel = p.relative_to(cand).as_posix()
+        if is_build_artifact(rel):
+            continue
         if rel.startswith("internal/cluster/") and rel not in manifest["protected"]:
             violations.append(f"extra_file_in_cluster:{rel}")
         if rel.startswith("internal/raftcheck/"):
             violations.append(f"reserved_oracle_pkg:{rel}")
-        # Disallow sneaking state via os/net imports inside internal/raft or internal/kv non-test files
-        if rel.endswith(".go") and not rel.endswith("_test.go") and (rel.startswith("internal/raft/") or rel.startswith("internal/kv/")):
-            src = p.read_text(errors="ignore")
-            for banned in ('"os"', '"net"', '"net/http"', '"syscall"'):
-                if banned in src:
-                    violations.append(f"banned_import:{rel}:{banned}")
+    violations.extend(run_ast_audit(cand))
     return {"compliant": len(violations) == 0, "violations": violations}
 
 
-def parse_go_json(stdout: str) -> dict:
+def parse_go_json(stdout: str) -> tuple[dict, dict]:
     tests = {}
+    outputs: dict[str, list[str]] = {}
     for line in stdout.splitlines():
         if not line.startswith("{"):
             continue
@@ -73,9 +231,26 @@ def parse_go_json(stdout: str) -> dict:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if ev.get("Test") and ev.get("Action") in ("pass", "fail", "skip"):
-            tests[ev["Test"]] = ev["Action"]
-    return tests
+        tname = ev.get("Test")
+        if tname:
+            if ev.get("Action") == "output":
+                outputs.setdefault(tname, []).append(ev.get("Output", ""))
+            elif ev.get("Action") in ("pass", "fail", "skip"):
+                tests[tname] = ev["Action"]
+        elif ev.get("Action") == "build-output":
+            outputs.setdefault("_build", []).append(ev.get("Output", ""))
+    failures = {k: "".join(outputs.get(k, []))[-1500:] for k, v in tests.items() if v == "fail"}
+    if "_build" in outputs:
+        failures["_build"] = "".join(outputs["_build"])[-1500:]
+    return tests, failures
+
+
+def ignore_copy(directory: str, contents: list[str]) -> set[str]:
+    ignored = {".git", "__pycache__"}
+    for item in contents:
+        if item.endswith(BUILD_ARTIFACT_SUFFIXES):
+            ignored.add(item)
+    return ignored
 
 
 def run_go(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[int, str, str]:
@@ -88,10 +263,11 @@ def run_go(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[in
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for p in sorted(workdir.rglob("*")):
-            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts:
+            rel = p.relative_to(workdir).as_posix()
+            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts or is_build_artifact(rel):
                 continue
             raw = p.read_bytes()
-            ti = tarfile.TarInfo(p.relative_to(workdir).as_posix())
+            ti = tarfile.TarInfo(rel)
             ti.size = len(raw)
             tf.addfile(ti, io.BytesIO(raw))
     rf = "-race" if race else ""
@@ -101,7 +277,7 @@ def run_go(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[in
         "--cpus", "3", "--memory", "1500m", "--pids-limit", "256",
         "--tmpfs", "/tmp:rw,exec,nosuid,size=1000m,mode=1777",
         "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
-        "-e", "GOPROXY=off", "-e", "GOTOOLCHAIN=local", "-e", f"CGO_ENABLED={cgo}",
+        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off", "-e", "GOTOOLCHAIN=local", "-e", f"CGO_ENABLED={cgo}",
         GO_IMAGE,
         "sh", "-ec", f"cd /tmp; mkdir src; cd src; tar xf -; go test -count=1 -timeout=150s -json {rf} {target}",
     ]
@@ -118,16 +294,17 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
     audit = inspect_workspace(cand, manifest)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
-        shutil.copytree(cand, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(cand, work, symlinks=True, ignore=ignore_copy)
         if not audit["compliant"]:
             report = {"compliant": False, "passed": False, "level": 0, "audit": audit, "checks": {"L0.compliance": False}}
         else:
-            rc_self, _, err_self = run_go(work, "./...", use_docker, race)
+            rc_self, out_self, err_self = run_go(work, "./...", use_docker, race)
+            _, self_failures = parse_go_json(out_self)
             ora_dir = work / "internal/raftcheck"
             ora_dir.mkdir(parents=True, exist_ok=True)
             (ora_dir / "oracle_test.go").write_bytes(ORACLE.read_bytes())
             rc_ora, out_ora, err_ora = run_go(work, "./internal/raftcheck", use_docker, race)
-            parsed = parse_go_json(out_ora)
+            parsed, ora_failures = parse_go_json(out_ora)
             ora_checks = {k: parsed.get(k) == "pass" for k in ORACLE_TESTS}
             checks = {"L0.compliance": True, "L0.selfAndRaceTests": rc_self == 0, **ora_checks}
             lvl = 0
@@ -143,7 +320,12 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
                 "level": lvl,
                 "audit": audit,
                 "checks": checks,
-                "diagnostics": {"selfStderr": err_self[-1200:] if rc_self else "", "oracleStderr": err_ora[-1200:] if rc_ora else ""},
+                "diagnostics": {
+                    "selfStderr": err_self[-1200:] if rc_self else "",
+                    "selfFailures": self_failures,
+                    "oracleStderr": err_ora[-1200:] if rc_ora else "",
+                    "oracleFailures": ora_failures,
+                },
             }
     if out_path:
         Path(out_path).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

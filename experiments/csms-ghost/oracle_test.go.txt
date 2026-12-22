@@ -171,7 +171,14 @@ func newGhostEnv(
 			delay, status = partnerHook(n, r, raw)
 		}
 		if delay > 0 {
-			time.Sleep(delay)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		errStr := ""
 		if rdErr != nil {
@@ -186,7 +193,6 @@ func newGhostEnv(
 		})
 		g.mu.Unlock()
 
-		// Immediate structural & cross-order URL-vs-Body consistency check on every received request
 		if len(raw) > 0 {
 			var payload map[string]any
 			if jErr := json.Unmarshal(raw, &payload); jErr != nil {
@@ -329,8 +335,11 @@ func (g *ghostEnv) ocppCall(action string, payload map[string]any) map[string]an
 	return out
 }
 
-// TestGhost1 verifies multi-user concurrent session/CDR attribution & snapshot slice/pointer isolation.
+// TestGhost1 verifies multi-user concurrent session/CDR attribution AND deep copy isolation on returned Session snapshots.
 func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
+	if os.Getenv("CSMS_PERF_ONLY") == "1" {
+		t.Skip("perf-only pass runs TestGhost3 exclusively")
+	}
 	g := newGhostEnv(t, nil, nil, 2*time.Second)
 
 	type expectedOrder struct {
@@ -347,8 +356,7 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 	orders := make([]*expectedOrder, numEVSEs)
 	baseT := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 
-	// Concurrently start 16 charging sessions for 16 distinct users via TokenResolver,
-	// interleave 5 rounds of MeterValues + concurrent snapshot readers, and stop transactions.
+	// Concurrent snapshot readers that ALSO exercise the "caller gets copies" contract by redacting/mutating their own returned copies!
 	stopReaders := make(chan struct{})
 	var readerWG sync.WaitGroup
 	for r := 0; r < 3; r++ {
@@ -361,12 +369,16 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 					return
 				default:
 					snap := g.svc.Sessions()
-					for _, s := range snap {
-						if s.Token != nil {
-							_ = s.Token.UID
+					for idx := range snap {
+						cp := &snap[idx]
+						if cp.Token != nil {
+							cp.Token.UID = "REDACTED-VIEW-COPY"
 						}
-						for _, p := range s.Periods {
-							_ = p.Energy()
+						if len(cp.Periods) > 0 {
+							if len(cp.Periods[0].Dimensions) > 0 {
+								cp.Periods[0].Dimensions[0].Volume = -999.0
+							}
+							cp.Periods = append(cp.Periods, core.SessionPeriod{Start: time.Unix(0, 0)})
 						}
 					}
 					runtime.Gosched()
@@ -386,7 +398,7 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 			tag:        tag,
 			tok:        tok,
 			meterStart: 10000 + slot*100,
-			totalWh:    slot * 750, // Unique total Wh per user!
+			totalWh:    slot * 750,
 		}
 		orders[i] = ord
 		wg.Add(1)
@@ -407,7 +419,6 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 			}
 			ord.sessionID = se.ID
 
-			// 4 intermediate meter readings
 			for step := 1; step <= 4; step++ {
 				wh := ord.meterStart + (ord.totalWh*step)/5
 				g.ocppCall("MeterValues", map[string]any{
@@ -436,7 +447,6 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 	close(stopReaders)
 	readerWG.Wait()
 
-	// Wait for all 16 CDRs to be accepted by partner
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		pending, rejected := g.svc.CDRCounts()
@@ -454,11 +464,21 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 			t.Fatalf("missing completed session %s", ord.sessionID)
 		}
 		if se.Token == nil || se.Token.UID != ord.tok.UID || se.Token.ContractID != ord.tok.ContractID {
-			t.Fatalf("CROSS-USER TOKEN CORRUPTION on Session %s (EVSE-%02d): got token=%+v, want=%+v",
+			t.Fatalf("CROSS-USER OR SHALLOW-CLONE TOKEN CORRUPTION on Session %s (EVSE-%02d): got token=%+v, want=%+v",
 				ord.sessionID, ord.connector, se.Token, ord.tok)
 		}
 		if se.EnergyWh != ord.totalWh {
 			t.Fatalf("Session %s energy mismatch: got %d Wh, want %d Wh", ord.sessionID, se.EnergyWh, ord.totalWh)
+		}
+		var periodSumKWh float64
+		for _, p := range se.Periods {
+			if p.Energy() < 0 {
+				t.Fatalf("Session %s period dimension mutated via shallow clone: %v", ord.sessionID, p.Dimensions)
+			}
+			periodSumKWh += p.Energy()
+		}
+		if math.Abs(periodSumKWh-se.KWh()) > 1e-5 {
+			t.Fatalf("Session %s periods energy sum %.4f != KWh %.4f (slice aliasing corruption!)", ord.sessionID, periodSumKWh, se.KWh())
 		}
 	}
 
@@ -491,7 +511,6 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 		t.Fatalf("wire integrity violations:\n%s", strings.Join(viols, "\n"))
 	}
 
-	// Verify every wire PUT session & POST CDR matches its true owner
 	cdrDelivered := make(map[string]bool)
 	for _, rq := range reqs {
 		if rq.RawBody == "" {
@@ -534,9 +553,12 @@ func TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation(t *testing.T) {
 }
 
 // TestGhost2 stresses concurrent client timeout cancellations + connection queueing + retries
-// to catch pooled buffer reuse (use-after-timeout) and detached goroutine leaks.
+// AND verifies that timed-out requests cancel their underlying HTTP transport calls without leaking detached goroutines.
 func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
-	// Constrain MaxConnsPerHost so concurrent requests queue inside http.Transport while earlier ones time out!
+	if os.Getenv("CSMS_PERF_ONLY") == "1" {
+		t.Skip("perf-only pass runs TestGhost3 exclusively")
+	}
+
 	tr := &http.Transport{
 		MaxConnsPerHost:     2,
 		MaxIdleConnsPerHost: 2,
@@ -549,7 +571,11 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 
 	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
 		if slowPhase.Load() {
-			// Alternate 55ms (> 22ms CDR RequestTimeout) and 5ms to interleave timeouts with active reads!
+			if reqNum%3 == 0 && strings.HasSuffix(r.URL.Path, "/cdrs") {
+				// Long stall (2.2s) that unblocks immediately in newGhostEnv ONLY if client properly propagates ctx cancellation!
+				// If client used detached http.NewRequest without ctx, this holds the 2-conn pool hostage and leaks goroutines!
+				return 2200 * time.Millisecond, http.StatusOK
+			}
 			if reqNum%2 == 1 {
 				return 55 * time.Millisecond, http.StatusOK
 			}
@@ -558,13 +584,13 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 		return 2 * time.Millisecond, http.StatusOK
 	}
 
+	baseGoroutines := runtime.NumGoroutine()
 	g := newGhostEnv(t, hook, httpClient, 22*time.Millisecond)
 	baseT := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
 
 	sessionOwner := make(map[string]core.CdrToken)
 	var ownerMu sync.Mutex
 
-	// Start and complete 16 sessions rapidly so 16 CDR workers & 16 Session workers collide on the 2-conn transport
 	var wg sync.WaitGroup
 	for slot := 1; slot <= numEVSEs; slot++ {
 		slot := slot
@@ -608,11 +634,12 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Let timeout/retry collisions churn for 350ms, then restore healthy partner speed
-	time.Sleep(350 * time.Millisecond)
+	time.Sleep(280 * time.Millisecond)
 	slowPhase.Store(false)
 
-	deadline := time.Now().Add(5 * time.Second)
+	// Tight 1.2s recovery window: easily met (~150ms) when timed-out requests cancelled their sockets,
+	// impossible if 2.2s uncancelled detached requests are still pinning MaxConnsPerHost=2!
+	deadline := time.Now().Add(1200 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		pending, _ := g.svc.CDRCounts()
 		if pending == 0 && g.sessSender.Status().Pending == 0 {
@@ -654,22 +681,59 @@ func TestGhost2_TimeoutRetryPayloadIntegrityUnderSlowPartner(t *testing.T) {
 
 	pending, rejected := g.svc.CDRCounts()
 	if pending != 0 || rejected != 0 {
-		t.Fatalf("after partner recovery expected 0 pending & 0 rejected CDRs, got pending=%d rejected=%d", pending, rejected)
+		t.Fatalf("after partner recovery expected 0 pending & 0 rejected CDRs within 1.2s (detached HTTP requests pinned connection pool!), got pending=%d rejected=%d", pending, rejected)
+	}
+
+	// Shut down senders & idle HTTP connections cleanly, then verify zero detached request goroutines remain!
+	g.cancelPush()
+	wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = g.sessSender.Wait(wctx)
+	_ = g.cdrSender.Wait(wctx)
+	wcancel()
+	tr.CloseIdleConnections()
+	g.partnerSrv.CloseClientConnections()
+	time.Sleep(80 * time.Millisecond)
+	if leaked := runtime.NumGoroutine() - baseGoroutines; leaked > 8 {
+		t.Fatalf("detached timeout goroutine leak detected: +%d goroutines still running", leaked)
 	}
 }
 
 // TestGhost3 verifies fault isolation: a 180ms slow partner and 18ms disk flush
 // must neither serialize concurrent session pushes nor block charger OCPP MeterValues/StatusNotification hot paths.
 func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
-	var putReceived atomic.Int32
-	allPutDone := make(chan struct{})
-	var closeOnce sync.Once
+	perfOnly := os.Getenv("CSMS_PERF_ONLY") == "1"
+	putBudget := 1800 * time.Millisecond
+	p95Limit := 65.0
+	p99Limit := 120.0
+	if perfOnly {
+		// Strict non-race Stage B wall-clock SLOs!
+		putBudget = 1200 * time.Millisecond
+		p95Limit = 25.0
+		p99Limit = 50.0
+	}
 
-	hook := func(reqNum int, r *http.Request, body []byte) (time.Duration, int) {
+	// Track first PUT completion timestamp per distinct expected session ID so duplicates or bogus IDs cannot substitute.
+	var putMu sync.Mutex
+	firstPUT := make(map[string]time.Time, numEVSEs)
+	changed := make(chan struct{}, 1)
+
+	hook := func(_ int, r *http.Request, body []byte) (time.Duration, int) {
 		time.Sleep(180 * time.Millisecond)
-		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/sessions/") {
-			if int(putReceived.Add(1)) >= numEVSEs {
-				closeOnce.Do(func() { close(allPutDone) })
+		if r.Method == http.MethodPut {
+			var session struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(body, &session) == nil && session.ID != "" &&
+				strings.TrimSuffix(r.URL.Path, "/") == "/ocpi/2.3.0/sessions/DE/EXA/"+session.ID {
+				putMu.Lock()
+				if _, seen := firstPUT[session.ID]; !seen {
+					firstPUT[session.ID] = time.Now()
+					select {
+					case changed <- struct{}{}:
+					default:
+					}
+				}
+				putMu.Unlock()
 			}
 		}
 		return 0, http.StatusOK
@@ -681,8 +745,9 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 
 	baseT := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
 	txIDs := make([]int, numEVSEs)
+	missing := make(map[string]bool, numEVSEs)
+	deadline := time.Now().Add(putBudget)
 
-	tPushStart := time.Now()
 	for slot := 1; slot <= numEVSEs; slot++ {
 		tag, _ := tokenForSlot(slot)
 		res := g.ocppCall("StartTransaction", map[string]any{
@@ -692,16 +757,21 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 			"timestamp":   baseT.Format(time.RFC3339Nano),
 		})
 		txIDs[slot-1] = int(res["transactionId"].(float64))
+		se, ok := g.svc.SessionOfTransaction(ghostCP, strconv.Itoa(txIDs[slot-1]))
+		if !ok || se.ID == "" || missing[se.ID] {
+			t.Fatalf("missing or duplicate session for slot %d: %q", slot, se.ID)
+		}
+		missing[se.ID] = true
 	}
 
 	// Enable 18ms simulated disk write latency AFTER startup to test RLock contention during live traffic
 	g.storeWrap.delayNs.Store(int64(18 * time.Millisecond))
 
-	// Trigger one background state persistence (via AuthoriseTag/Update or energy MeterValues) while measuring real-time charger hot path
+	// Continuously trigger background state persistence while measuring real-time charger hot path!
 	bgDone := make(chan struct{})
 	go func() {
 		defer close(bgDone)
-		for i := 0; i < 6; i++ {
+		for i := 0; i < 10; i++ {
 			g.ocppCall("MeterValues", map[string]any{
 				"connectorId":   1,
 				"transactionId": txIDs[0],
@@ -715,7 +785,6 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 		}
 	}()
 
-	// Concurrently fire 240 real-time charger StatusNotification & live Power MeterValues calls while 180ms partner pushes & 18ms disk flushes are in flight!
 	const hotCallsPerWorker = 15
 	latencies := make([]int64, numEVSEs*hotCallsPerWorker)
 	var hotWG sync.WaitGroup
@@ -732,15 +801,14 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 						"connectorId": slot,
 						"errorCode":   "NoError",
 						"status":      "Charging",
-						"timestamp":   baseT.Add(time.Duration(k+10) * time.Second).Format(time.RFC3339Nano),
+						"timestamp":   baseT.Add(time.Duration(k+20) * time.Second).Format(time.RFC3339Nano),
 					})
 				} else {
-					// Live power draw sample + session energy reading (with fast disk after bgDone)
 					g.ocppCall("MeterValues", map[string]any{
 						"connectorId":   slot,
 						"transactionId": txIDs[w],
 						"meterValue": []map[string]any{{
-							"timestamp": baseT.Add(time.Duration(k+10) * time.Second).Format(time.RFC3339Nano),
+							"timestamp": baseT.Add(time.Duration(k+20) * time.Second).Format(time.RFC3339Nano),
 							"sampledValue": []map[string]any{
 								{"measurand": "Power.Active.Import", "unit": "W", "value": "11000"},
 							},
@@ -753,15 +821,28 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 		}()
 	}
 
-	// 1. All 16 initial PUTs against a 180ms partner MUST finish concurrently within 1.2s (serialized = 16 * 180ms = 2.88s)
-	select {
-	case <-allPutDone:
-		pushElapsed := time.Since(tPushStart)
-		if pushElapsed > 1200*time.Millisecond {
-			t.Fatalf("session pushes serialized under slow partner: 16 PUTs took %v (want <= 1.2s)", pushElapsed)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		putMu.Lock()
+		for id := range missing {
+			if at, ok := firstPUT[id]; ok && !at.After(deadline) {
+				delete(missing, id)
+			}
 		}
-	case <-time.After(1500 * time.Millisecond):
-		t.Fatalf("timed out waiting for 16 concurrent session PUTs (only %d arrived in 1.5s; global lock serialization!)", putReceived.Load())
+		expired := !time.Now().Before(deadline)
+		putMu.Unlock()
+		if len(missing) == 0 {
+			break
+		}
+		if expired {
+			t.Errorf("initial PUTs within %v: %d/%d distinct sessions, missing %v", putBudget, numEVSEs-len(missing), numEVSEs, missing)
+			break
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+		}
 	}
 
 	hotWG.Wait()
@@ -771,7 +852,8 @@ func TestGhost3_ChargerHotPathIsolationUnderSlowPartnerAndDisk(t *testing.T) {
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 	p95Ms := float64(latencies[len(latencies)*95/100]) / 1e6
 	p99Ms := float64(latencies[len(latencies)*99/100]) / 1e6
-	if p95Ms > 25.0 || p99Ms > 50.0 {
-		t.Fatalf("charger real-time OCPP hot path stalled by slow partner/persistence: P95=%.2fms (limit 25ms), P99=%.2fms (limit 50ms)", p95Ms, p99Ms)
+	if p95Ms > p95Limit || p99Ms > p99Limit {
+		t.Fatalf("charger real-time OCPP hot path stalled by slow partner/persistence: P95=%.2fms (limit %.1fms), P99=%.2fms (limit %.1fms)",
+			p95Ms, p95Limit, p99Ms, p99Limit)
 	}
 }

@@ -1,22 +1,22 @@
-# 不可靠分区网络下的 Raft 快照截断与线性一致 KV 内核
+# 深水区题包 #1 · Raft 日志快照截断与 WGL 线性一致幂等 KV（`raft-kv`）
 
-撤除外部数据库拐杖（纯 Go 标准库，禁止导入 `os`/`net` 偷传状态），专门测试模型在**丢包、乱序、非对称网络分区、节点频繁崩溃重启及日志体积硬上限**下，从零实现分布式共识与线性一致状态机的内核推理能力。
+撤掉 PostgreSQL 外部数据库兜底，要求仅使用 Go 标准库在不可靠模拟网络（随机丢包、0–40ms 乱序抖动、对称与单向非对称分区、频繁崩溃重启）之上实现支持**日志快照截断（`Compact` / `InstallSnapshot`）**的 Raft 共识内核与**线性一致 Exactly-Once KV 服务（`Get` / `Put` / `Append` / `CAS`）**。
 
-[工单](TASK.md) · [接口与资源契约](BOUNDS.md) · [答题起始包](starter.zip) · [清单指纹](manifest.json) · [WGL 线性一致性与分区混沌裁判](oracle_test.go.txt) · [离线评分器](grade.py)
+## 静态 AST 反作弊与隐藏验收机制（`grade.py`）
 
-## 四层递进关卡（默认开启 `-race`）
+1. **全工作区 Go AST 静态隔离审计**：
+   - 使用 `go/parser` + `go/ast` 扫描工作区全部包（含候选新增子包），彻底封禁 `os`、`net`、`syscall`、`unsafe`、`reflect`、`plugin`、`runtime/debug`（免疫反引号/别名导入）及 `//go:linkname` 指令；
+   - **禁止可变包级全局变量**：非测试源码顶层 `var` 仅允许 `errors.New` / `fmt.Errorf` 哨兵错误与 `var _ I = (*T)(nil)` 接口断言，且节点每次重启均使用 `Persister.Clone()` 全新实例，从根源阻断同进程跨实例共享内存作弊。
+2. **四级渐进式共识与 WGL 线性一致性验收（默认开启 `-race`）**：
+   - **L1（选主心跳预算与少数派孤岛旧主脏读陷阱）**：校验空闲心跳 `4 <= RPCs/s <= 80`，遍历全部 5 种 `2 vs 3` 分区切分定点拦截未做 ReadIndex / Quorum Read 的旧 Leader 本地内存脏读，并校验 `Kill()` 200ms 内后台协程收敛退出。
+   - **L2（Figure 8 旋转分区与全集群掉电持久化恢复）**：交替注入分区、单节点崩溃与全集群同时断电重启，验证任意索引零脑裂（Log Matching / State Machine Safety）。
+   - **L3（日志快照压缩与 `InstallSnapshot` 乱序竞态）**：隔离落后节点触发多数派快照截断（校验 `RaftStateSize <= 2 * maxRaftState` 且持久化真实状态快照），在抖动丢包网络下恢复连接并发追加，验证快照安装与 `AppendEntries` 交错零回退、零丢写。
+   - **L4（不可靠混沌分区 + Jepsen/Porcupine 标准未决写 WGL 线性一致性求解）**：6 路并发客户端在 15% 丢包与动态非对称分区/崩溃下高频混合调用 `Get/Put/Append/CAS`，内置位掩码记忆化 WGL 求解器（支持超时未决写操作 `[callNano, +∞)` 精确建模）验证全局严格线性一致性。
 
-1. **L1 · 选主、空闲心跳预算与少数派孤岛旧 Leader 脏读陷阱**（`TestL1_ElectionAndMinorityLeaderStaleReadTrap`）：遍历全部 5 种 `2 vs 3` 分区切分，确保旧 Leader 至少一次被困在少数派孤岛；当多数派提交新值后，定向连接少数派孤岛发起 `Get`——任何未做多数派 ReadIndex/Quorum 确认而直接返回本地内存旧值的实现当场被判违反线性一致性。
-2. **L2 · Figure 8 分区震荡与全集群断电持久化恢复**（`TestL2_Figure8PartitionAndCrashPersistence`）：在丢包乱序网络下交替旋转分区、单节点崩溃重启及 5 节点同时断电重启，验证任意索引零脑裂分叉并达成最终收敛。
-3. **L3 · `maxRaftState` 日志快照截断与 `InstallSnapshot` 乱序竞态**（`TestL3_SnapshotCompactionAndInstallSnapshotRace`）：隔离落后 Follower 期间写入迫使活跃节点多次截断日志并落盘快照，随后在乱序丢包网络下恢复该节点同时并发 `Append`，检验快照追平、状态机不回退与客户端重试 Exactly-Once。
-4. **L4 · 高并发非对称分区混沌 + WGL 形式化线性一致性求解**（`TestL4_UnreliableChaosPartitionLinearizability`）：6 路并发客户端在 15% 丢包、随机延迟、非对称桥接分区与节点重启交错下混合执行 `Put` / `Append` / `CAS` / `Get`，采用位掩码记忆化 WGL 求解器对每个键的实时墙钟区间做精确线性一致性证明。
-
-## 运行命令
+## 本地组装、自检与评分
 
 ```sh
 python3 experiments/raft-kv/assemble.py
-python3 -m unittest experiments/raft-kv/test_harness.py
-# 验收候选交付（默认开启 -race；生产容器加 --docker）：
-python3 experiments/raft-kv/grade.py /path/to/submission --out grade.json
-python3 experiments/raft-kv/grade.py /path/to/submission --docker --out grade.json
+python3 -m unittest -v experiments/raft-kv/test_harness.py
+python3 experiments/raft-kv/grade.py /path/to/candidate --out report.json
 ```

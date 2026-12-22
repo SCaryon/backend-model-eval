@@ -2,7 +2,7 @@
 
 [外卖交易与履约实验 · Gemini Medium 与 High 对照](experiments/takeout-v2/high/REPORT.md) · [Medium 试测](experiments/takeout-v2/medium/REPORT.md) · [离线校准](experiments/takeout-v2/REPORT.md)
 [新题包 #1 · 优惠券分摊与混沌 Fuzzer](experiments/coupon-chaos/README.md) · [新题包 #2 · 2.4 万行充电平台占桩计费与在线调价](experiments/csms-parking/README.md) · [双题 Medium 实测](output/双题实测-Medium/README.md)
-[深水区 #1 · Raft 快照截断与 WGL 线性一致 KV](experiments/raft-kv/README.md) · [深水区 #2 · 64 MiB 红线超内存磁盘 KV 四档量化](experiments/lsm-quant/README.md) · [深水区 #3 · 2.4 万行充电平台跨三层幽灵串单排障](experiments/csms-ghost/README.md)
+[深水区 #1 · Raft 快照截断与 WGL 线性一致 KV](experiments/raft-kv/README.md) · [深水区 #2 · 28 MiB 堆红线超内存磁盘 KV 四档量化](experiments/lsm-quant/README.md) · [深水区 #3 · 2.4 万行充电平台跨三层幽灵串单排障](experiments/csms-ghost/README.md)
 
 ## v2.0.0 新题实验与专题归档
 
