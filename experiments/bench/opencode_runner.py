@@ -12,7 +12,7 @@ import time
 import uuid
 import zipfile
 
-from engine import ROOT, IMAGE, file_tree, read, sha, write
+from engine import ROOT, IMAGE, file_tree, files_digest, read, sha, write
 from install_opencode import BIN, VERSION, RELAY
 from opencode_meter import Meter, verify_models
 
@@ -63,8 +63,7 @@ def config(p):
                 "options":{"baseURL":"http://127.0.0.1:8100/v1","apiKey":"local-only","includeUsage":True},
                 "models":{"candidate":model}}
     permission = {"*":"deny","read":"allow","glob":"allow","grep":"allow","edit":"allow",
-                  "bash":{"*":"deny","go test ./...":"allow","gofmt -w .":"allow",
-                          "CGO_ENABLED=0 GOPROXY=off go test ./...":"allow"},
+                  "bash":"allow",
                   "external_directory":"deny","webfetch":"deny","websearch":"deny","task":"deny"}
     return {"enabled_providers":["bench"],"provider":{"bench":provider},"permission":permission,
             "agent":{"title":{"disable":True},"summary":{"disable":True}},
@@ -89,7 +88,7 @@ def docker():
     return ["docker","run","--rm","--pull=never","--network","none","--read-only","--log-driver","none",
             "--cap-drop","ALL","--security-opt","no-new-privileges","--user",f"{os.getuid()}:{os.getgid()}",
             "--pids-limit","256","--memory","3g","--cpus","2","--tmpfs","/tmp:exec,size=1536m",
-            "-e","HOME=/tmp","-e","CGO_ENABLED=0","-e","GOPROXY=off","-e","GOENV=off",
+            "-e","HOME=/tmp","-e","CGO_ENABLED=1","-e","GOPROXY=off","-e","GOENV=off",
             "-e","GOTOOLCHAIN=local","-e","GOSUMDB=off","-e","OPENCODE_DISABLE_MODELS_FETCH=1",
             "-e","OPENCODE_DISABLE_AUTOUPDATE=1","-e","OPENCODE_DISABLE_LSP_DOWNLOAD=1",
             "-v",str(BIN/"rg")+":/usr/bin/rg:ro",
@@ -123,7 +122,7 @@ def save_workspace(work, dest, initial=None):
             raise ValueError("copy")
         stage.rename(dest/("draft" if draft else "submission"))
     write(dest/("draft-files.json" if draft else "files.json"),files)
-    return True
+    return files_digest(files)
 
 
 def answer(work, text, dest, key, starter, p, client):
@@ -207,7 +206,7 @@ def answer(work, text, dest, key, starter, p, client):
     meta["eventsHash"] = sha(log.read_bytes())
     if meta["usable"]:
         try:
-            save_workspace(work,dest)
+            meta["filesHash"] = save_workspace(work,dest)
         except (ValueError,OSError):
             meta["usable"] = False
             meta["failures"].append("invalid-submission")
@@ -217,7 +216,7 @@ def answer(work, text, dest, key, starter, p, client):
           and not meta.get("timeout") and not meta["reroutes"]):
         # The container has exited, but launch() still owns the mounted workspace.
         try:
-            meta["draftSaved"] = save_workspace(work,dest,initial)
+            meta["draftSaved"] = bool(save_workspace(work,dest,initial))
         except (ValueError,OSError):
             meta["draftSaved"] = False
             meta["draftError"] = "copy-failed"

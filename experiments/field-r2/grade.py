@@ -26,11 +26,26 @@ def container(d,script,stdin=''):
     return r
 def migration(d,own):
     if own:
-        r=container(d,'for app in chat ops relay views; do (cd "$app" && go test -trimpath -count=1 -timeout=60s ./...); done')
-        return {'passed':r.returncode==0,'log':(r.stdout+'\n'+r.stderr)[-1500:]}
+        r=container(d,'for app in chat ops relay views; do (cd "$app" && go test -json -trimpath -count=1 -timeout=60s ./...); done')
+        combined=r.stdout+'\n'+r.stderr
+        out={'passed':r.returncode==0,'log':combined[-1500:]}
+        build_failed=False
+        saw_json=False
+        for line in r.stdout.splitlines():
+            s=line.strip()
+            if not s.startswith('{'):continue
+            try:ev=json.loads(s)
+            except json.JSONDecodeError:continue
+            if not isinstance(ev,dict):continue
+            saw_json=True
+            if ev.get('Action')=='build-fail' or ev.get('FailedBuild'):
+                build_failed=True
+        if r.returncode and (build_failed or not saw_json):
+            out['failure']='compile'
+        return out
     build='''mkdir -p /tmp/lab/bin
 for app in chat ops relay views;do
-  ( cd "$app" && go build -trimpath -o /tmp/lab/bin/"$app" . )
+  ( cd "$app" && go build -trimpath -o /dev/null ./... && go build -trimpath -o /tmp/lab/bin/"$app" . )
 done
 python3 -B -I -'''
     verifier=(HERE/'accept.py').read_text().split("if __name__==")[0]+'''

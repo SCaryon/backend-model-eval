@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -107,8 +108,9 @@ class RunnerTests(unittest.TestCase):
 
     def test_denied_command_then_in_workspace_edit_is_one_usable_delivery(self):
         # Use the real launcher, private hooks.json and grader boundary, never a model.
-        fixture = r"""
-    node - "$2" <<'JS'
+        node_exe = shlex.quote(shutil.which("node") or "node")
+        fixture = (
+            "\n    " + node_exe + r""" - "$2" <<'JS'
 const fs = require('node:fs'), cp = require('node:child_process'), path = require('node:path');
 const log = process.argv[2];
 const file = path.join(path.dirname(log),'home','.gemini','config','hooks.json');
@@ -135,6 +137,7 @@ call('curl localhost/'.padEnd(522,'x'),2,true);
 call('printf continued > verification.txt',3,false);
 JS
 """
+        )
         anchor = '    echo \'{"event":"result"'
         self.assertEqual(FAKE.count(anchor),1)
         self.fake.write_text(FAKE.replace(anchor,fixture+anchor))

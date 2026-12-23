@@ -6,9 +6,11 @@ import zipfile
 
 from engine import ROOT, fingerprint, read, sha, write
 from registry import ALL, CONTROLS, RAW, REGISTRY
+from scoring import SCORING_SHA
 
 BANK_SHA = sha(RAW)
-BOARD = ROOT / ".local/bench-board" / BANK_SHA
+SCORE_SHA = SCORING_SHA
+BOARD = ROOT / ".local/bench-board" / sha((BANK_SHA + ":" + SCORE_SHA).encode())
 
 
 def frozen(key):
@@ -49,9 +51,9 @@ def changes(archive, files):
 
 
 def board_rows(out,plan,rows,finished):
-    # Only publish fresh runs made against this exact bank.
-    if plan["mode"] != "run" or plan.get("bankSha256") != BANK_SHA:
-        raise ValueError("本榜只收录当前正式题库的新作答")
+    # Only publish fresh runs made against this exact bank and scoring rubric.
+    if plan["mode"] != "run" or plan.get("bankSha256") != BANK_SHA or plan.get("scoringSha256", SCORE_SHA) != SCORE_SHA:
+        raise ValueError("本榜只收录当前正式题库与当前评分规则的新作答")
     stamp = int(time.time()*1000)
     for label in dict.fromkeys(row["label"] for row in rows):
         provider, model = label.split(":",1)
@@ -64,8 +66,8 @@ def board_rows(out,plan,rows,finished):
             if row["label"]!=label:
                 continue
             job = out/row["id"]
-            item = {k:row[k] for k in ("key","status","ms","points","businessFiles","packages","tests",
-                                       "identity") if k in row}
+            item = {k:row[k] for k in ("key","status","ms","score","rawScore","baselineScore","maxScore","scoreBreakdown",
+                                       "points","businessFiles","packages","tests","identity") if k in row}
             item.update(id=slug+"-"+row["id"], provider=provider, label=team, variant=p["variant"],
                         model=p["requested"], channel=p["channel"], maximum=ALL[row["key"]],
                         attempted=(job/"request.json").is_file())
@@ -88,4 +90,4 @@ def board_rows(out,plan,rows,finished):
                 item["reason"] = next((s for s in ("output-limit","budget-limit","request-limit","model-mismatch",
                                                     "incomplete-session","timeout") if s in reason),"unknown")
             records.append(item)
-        write(path,dict(bankSha256=plan["bankSha256"],entries=records,now=stamp,finished=finished))
+        write(path,dict(bankSha256=plan["bankSha256"],scoringSha256=SCORE_SHA,entries=records,now=stamp,finished=finished))

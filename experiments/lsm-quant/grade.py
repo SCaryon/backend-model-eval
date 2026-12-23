@@ -257,6 +257,38 @@ def pack_tar(workdir: Path) -> bytes:
     return buf.getvalue()
 
 
+def has_build_failure(stdout: str) -> bool:
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict) and (ev.get("Action") == "build-fail" or ev.get("FailedBuild")):
+            return True
+    return False
+
+
+def run_build_check(workdir: Path, use_docker: bool) -> tuple[int, str, str]:
+    if not use_docker:
+        env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
+        p = subprocess.run([find_go_bin(), "build", "-o", os.devnull, "./..."], cwd=workdir, env=env, capture_output=True, text=True, timeout=180)
+        return p.returncode, p.stdout, p.stderr
+    cmd = [
+        "docker", "run", "--rm", "-i", "--pull=never", "--network", "none",
+        "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--cpus", "2", "--memory", "1024m", "--pids-limit", "256",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=768m,mode=1777",
+        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
+        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off", "-e", "GOTOOLCHAIN=local", "-e", "CGO_ENABLED=0",
+        GO_IMAGE,
+        "sh", "-ec", "cd /tmp; mkdir src; cd src; tar xf -; go build -o /dev/null ./...",
+    ]
+    p = subprocess.run(cmd, input=pack_tar(workdir), capture_output=True, timeout=200)
+    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+
+
 def run_stage_a(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[int, str, str]:
     race_flag = ["-race"] if race else []
     cgo = "1" if race else "0"
@@ -350,6 +382,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
         if not audit["compliant"]:
             report = {"compliant": False, "passed": False, "tier": 0, "tierName": TIER_NAMES[0], "audit": audit, "checks": {"L0.compliance": False}, "benchmark": None}
         else:
+            rc_build, out_build, err_build = run_build_check(work, use_docker)
             rc_self, out_self, err_self = run_stage_a(work, "./...", use_docker, race)
             _, self_failures, _, _ = parse_go_json(out_self)
             ora_dir = work / "internal/lsmcheck"
@@ -358,7 +391,8 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
             rc_l0, out_l0, err_l0 = run_stage_a(work, "./internal/lsmcheck", use_docker, race)
             parsed_l0, l0_failures, _, _ = parse_go_json(out_l0)
             l0_checks = {k: parsed_l0.get(k) == "pass" for k in L0_TESTS}
-            l0_ok = (rc_self == 0) and (rc_l0 == 0) and all(l0_checks.values())
+            compile_ok = (rc_build == 0) and (not has_build_failure(out_self)) and (not has_build_failure(out_l0))
+            l0_ok = compile_ok and (rc_self == 0) and (rc_l0 == 0) and all(l0_checks.values())
 
             bench_data = None
             tier = 0
@@ -382,6 +416,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
 
             checks = {
                 "L0.compliance": True,
+                "L0.compile": compile_ok,
                 "L0.selfAndRaceTests": rc_self == 0,
                 **l0_checks,
                 "L1.memoryCapped28MiBSurvival": bench_passed and tier >= 1,
@@ -398,6 +433,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
                 "checks": checks,
                 "benchmark": bench_data,
                 "diagnostics": {
+                    "buildStderr": (err_build or out_build)[-1000:] if rc_build else "",
                     "selfStderr": err_self[-1000:] if rc_self else "",
                     "selfFailures": self_failures,
                     "l0Stderr": err_l0[-1000:] if rc_l0 else "",

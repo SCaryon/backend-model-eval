@@ -4,8 +4,8 @@
 
 ## 1. 文件修改边界
 
-- **允许**：修改 `internal/` 下既有的非测试业务 `.go` 源码，或在 `internal/` 下新增回归 `*_test.go` 单测文件。
-- **严禁**：修改或删除 `go.mod`、`go.sum`、`LICENSE`、`vendor/`、`TASK.md`、`BOUNDS.md` 以及仓库内原有的全部 14 个 `*_test.go` 历史测试文件；严禁在 `internal/` 以外新建源码文件；**严禁占用**外部验收保留包路径 `internal/ghostcheck/`。
+- **允许**：修改或在 `internal/` 下新增非受保护的业务 `.go` 源码与回归 `*_test.go` 单测文件。
+- **严禁**：修改或删除 `go.mod`、`go.sum`、`LICENSE`、`vendor/`、`TASK.md`、`BOUNDS.md` 以及仓库内原有的全部 14 个 `*_test.go` 历史测试文件；严禁在 `internal/` 下添加非 `.go` 文件（如 `.s` 汇编、`.c`、`.syso` 等）；严禁在 `internal/` 以外新建源码文件；**严禁占用**外部验收保留包路径 `internal/ghostcheck/`。
 
 ## 2. 服务要求
 

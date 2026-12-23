@@ -15,6 +15,22 @@ def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def find_gofmt_bin() -> str:
+    go_bin = os.environ.get("GO_BIN")
+    if go_bin:
+        cand = Path(go_bin).with_name("gofmt")
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("gofmt")
+    if found:
+        return found
+    home = Path.home()
+    for cand in [Path("/opt/homebrew/bin/gofmt"), Path("/usr/local/go/bin/gofmt"), home / "go/bin/gofmt", *sorted((home / "sdk").glob("go*/bin/gofmt"), reverse=True)]:
+        if cand.is_file():
+            return str(cand)
+    return "gofmt"
+
+
 def assemble() -> dict:
     assert L_DONOR.is_file(), f"missing {L_DONOR}"
     assert REPAIR_DIFF.is_file(), f"missing {REPAIR_DIFF}"
@@ -64,6 +80,9 @@ def assemble() -> dict:
             if "gorilla/websocket" not in mt:
                 mt += "# github.com/gorilla/websocket v1.4.2\n## explicit; go 1.12\ngithub.com/gorilla/websocket\n"
             (dpath / "vendor/modules.txt").write_text(mt)
+
+        # Normalize vendor Go formatting so running `gofmt -w .` never mutates protected vendor files.
+        subprocess.run([find_gofmt_bin(), "-w", "vendor"], cwd=dpath, check=True)
 
         # Inject csms-parking TASK.md & BOUNDS.md
         (dpath / "TASK.md").write_bytes((HERE / "TASK.md").read_bytes())

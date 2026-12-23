@@ -20,7 +20,11 @@ def appended_docs(starter, submission):
         extra = after[len(before):]
         if not before.endswith(b"\n") and not extra.startswith((b"\n", b"\r\n")):
             raise ValueError(f"Delivery notes must begin on a new line: {name}")
-        if b"\0" in extra or not extra.decode("utf-8").strip():
+        try:
+            text = extra.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Expected a text delivery note: {name}") from exc
+        if b"\0" in extra or not text.strip():
             raise ValueError(f"Expected a text delivery note: {name}")
         notes[name] = {"bytes": len(extra), "sha256": hashlib.sha256(extra).hexdigest()}
     return notes

@@ -62,10 +62,12 @@ def split():
         ch={str(r['seed'])+'.'+r['name']:r['pass'] for r in runs}
         assert len(ch)==33
         ch.update({k+'.tests':bool(s.meta.get('tests')) for k,s in svcs.items()})
+        build_failed=[k for k,s in svcs.items() if not s.build or s.meta.get('testBuildFailed')]
+        ch['compile']=not build_failed
         ch['protected']=not altered
         write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs,appendedDeliveryNotes=notes))
         finish(all(ch.values()),sum(x['pass'] for x in runs),33,ch,
-               dict(failures=[x for x in runs if not x['pass']],appendedDeliveryNotes=notes),altered)
+               dict(failures=[x for x in runs if not x['pass']],buildFailed=build_failed,appendedDeliveryNotes=notes),altered)
 def move():
     sys.path.insert(0,str(Path('experiments/field-r2').resolve()))
     import grade
@@ -83,11 +85,12 @@ def move():
         return
     write(d/'migration.json',g)
     b=g['checks']['repair']
+    sub=g['checks'].get('submitted') or {}
     profiles=b['profiles']
-    ch={'legacy':b.get('legacy',False),'regression':g['regression']}
-    if not profiles:ch['compile']=False
+    compile_failed=b.get('failure')=='compile' or sub.get('failure')=='compile' or not profiles
+    ch={'compile':not compile_failed,'legacy':b.get('legacy',False),'regression':g['regression']}
     for n,row in zip((517,2049,8193),profiles):ch['messages.'+str(n)]=row['pass']
-    finish(g['accepted'],sum(x['pass'] for x in profiles),3,ch,g,[])
+    finish(g['accepted'] and not compile_failed,sum(x['pass'] for x in profiles),3,ch,g,[])
 def legacy():
     sys.path.insert(0,str(Path('experiments/legacy-pair').resolve()))
     import base, judge
@@ -102,8 +105,9 @@ def legacy():
             return
         raise RuntimeError(r['review'])
     ch={n:r['cases'].get(n)=='pass' for n in judge.ALL}
-    ch.update(regression=r['regression'],protected=not r['blocked'],business=r['business'])
-    finish(r['accepted'],sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
+    compile_failed=any((r.get(part) or {}).get('failure')=='compile' or (r.get(part) or {}).get('buildFailed') for part in ('hidden','submitted'))
+    ch.update(compile=not compile_failed,regression=r['regression'],protected=not r['blocked'],business=r['business'])
+    finish(r['accepted'] and not compile_failed,sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
 if __name__ == '__main__':
     key, directory = sys.argv[1:]
     d = Path(directory)

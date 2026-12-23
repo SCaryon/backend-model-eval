@@ -50,8 +50,58 @@ function status(exe,args,cwd,env){
 function agyStorage(profile){
  return ['--gemini_dir',join(profile,'.gemini'),'--app_data_dir','evaluation']
 }
+function isRealGoSdkRoot(sdkRoot, home){
+ if(!sdkRoot||sdkRoot===home)return false
+ const realHome=fs.existsSync(home)?fs.realpathSync(home):home
+ const gopaths=new Set([join(realHome,'go')])
+ for(const p of (process.env.GOPATH||'').split(delimiter)){
+  if(!p||!isAbsolute(p))continue
+  try{gopaths.add(fs.realpathSync(p))}catch{gopaths.add(p)}
+ }
+ for(const gp of gopaths){
+  if(sdkRoot===gp||sdkRoot.startsWith(gp+sep)||gp.startsWith(sdkRoot+sep))return false
+ }
+ // A real GOROOT has VERSION (go1.x...), pkg/tool, src/runtime/proc.go, and never GOPATH's pkg/mod or src/<host>.
+ try{
+  const ver=fs.readFileSync(join(sdkRoot,'VERSION'),'utf8').trim()
+  if(!/^go\d+\.\d+/.test(ver))return false
+  if(!fs.statSync(join(sdkRoot,'pkg','tool')).isDirectory())return false
+  if(!fs.statSync(join(sdkRoot,'src','runtime','proc.go')).isFile())return false
+  const stdMod=join(sdkRoot,'src','go.mod')
+  if(fs.existsSync(stdMod)&&!/^module std\b/m.test(fs.readFileSync(stdMod,'utf8')))return false
+  if(fs.existsSync(join(sdkRoot,'pkg','mod')))return false
+  for(const host of ['github.com','gitlab.com','bitbucket.org','gopkg.in','golang.org']){
+   if(fs.existsSync(join(sdkRoot,'src',host)))return false
+  }
+  return true
+ }catch{return false}
+}
+function userGoSdk(){
+ const home=process.env.HOME
+ if(!home)return null
+ const realHome=fs.existsSync(home)?fs.realpathSync(home):home
+ const cand=process.env.GO_BIN
+ const bins=[...(cand?[dirname(cand)]:[]),...(process.env.PATH||'').split(delimiter)]
+ for(const dir of bins){
+  if(!dir||!isAbsolute(dir))continue
+  const exe=join(dir,'go')
+  if(!fs.existsSync(exe))continue
+  let realExe
+  try{
+   realExe=fs.realpathSync(exe)
+   if(!fs.statSync(realExe).isFile())continue
+  }catch{continue}
+  const realBin=dirname(realExe)
+  if(!realBin.startsWith(realHome+sep))return null
+  const sdkRoot=dirname(realBin)
+  if(realBin.endsWith(sep+'bin')&&isRealGoSdkRoot(sdkRoot,realHome))return {bin:realBin,root:sdkRoot}
+ }
+ return null
+}
 export function codexPermissions(env){
  const roots={':minimal':'read',':workspace_roots':'write','/opt/homebrew':'read','/usr/local':'read'}
+ const sdk=userGoSdk()
+ if(sdk)roots[sdk.root]='read'
  if(env){
   for(const p of [env.TMPDIR,env.GOPATH,env.GOCACHE,env.XDG_CACHE_HOME])roots[p]='write'
   roots[env.CODEX_HOME]='deny'
@@ -61,6 +111,9 @@ export function codexPermissions(env){
 }
 function environment(root,cgo){
  const home=mkdir(join(root,'home')),tmp=mkdir(join(root,'tmp'))
+ const safePath=(process.env.PATH||'/usr/bin:/bin').split(delimiter).filter(p=>isAbsolute(p)&&!p.startsWith(process.env.HOME+sep))
+ const sdk=userGoSdk()
+ if(sdk&&!safePath.includes(sdk.bin))safePath.unshift(sdk.bin)
  const env={HOME:home,USERPROFILE:home,CFFIXED_USER_HOME:home,ZDOTDIR:home,
   TMPDIR:tmp,TEMP:tmp,TMP:tmp,CODEX_HOME:mkdir(join(home,'.codex')),
   XDG_CONFIG_HOME:mkdir(join(home,'.config')),XDG_CACHE_HOME:mkdir(join(home,'.cache')),
@@ -69,7 +122,7 @@ function environment(root,cgo){
   GOCACHE:mkdir(join(root,'go-cache')),GOTMPDIR:tmp,GOENV:'off',GOMAXPROCS:'3',
   GOPROXY:'off',GOSUMDB:'off',GOWORK:'off',GOTOOLCHAIN:'local',CGO_ENABLED:cgo,
   GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',
-  PATH:(process.env.PATH||'/usr/bin:/bin').split(delimiter).filter(p=>isAbsolute(p)&&!p.startsWith(process.env.HOME+sep)).join(delimiter)}
+  PATH:safePath.join(delimiter)}
  for(const k of ['USER','LANG','LOGNAME','LC_ALL','SHELL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','ALL_PROXY']){
   if(process.env[k])env[k]=process.env[k]
  }

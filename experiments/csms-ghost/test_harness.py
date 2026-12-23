@@ -169,15 +169,16 @@ func TestCDRRetryBudget(t *testing.T) {
         self.check_oracle(2, "ocpi/client/client.go", "http.NewRequestWithContext(ctx, method, url, reader)",
                           "http.NewRequest(method, url, reader)", "timed-out CDR request remained attached")
 
-    def test_only_new_tests_allowed_under_internal(self):
+    def test_new_go_files_allowed_but_non_go_blocked_under_internal(self):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             extract_clean_reference(work)
             manifest = json.loads(grade.MANIFEST.read_text())
             (work / "internal/core/new_test.go").write_text("package core\n")
-            self.assertEqual(grade.inspect_workspace(work, manifest)["violations"], [])
             (work / "internal/core/new.go").write_text("package core\n")
-            self.assertIn("unexpected_internal_file:internal/core/new.go",
+            self.assertEqual(grade.inspect_workspace(work, manifest)["violations"], [])
+            (work / "internal/core/bad.s").write_text("// asm\n")
+            self.assertIn("unexpected_internal_file:internal/core/bad.s",
                           grade.inspect_workspace(work, manifest)["violations"])
 
     def test_1_starter_passes_all_14_existing_suites_but_scores_level_zero(self):

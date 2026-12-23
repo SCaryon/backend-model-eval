@@ -12,31 +12,33 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlsplit
+from scoring import SCORING_SHA
 
 HERE = Path(__file__).resolve().parent
 DEFAULT = HERE / "ten_tasks.json"
 OVERLAYS = HERE.parents[1] / ".local/bench-board"
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 FIELDS = ("id", "key", "label", "model", "provider", "status", "attempted", "attempts", "started", "ms",
-          "points", "maximum", "businessFiles", "packages", "tests",
+          "score", "rawScore", "baselineScore", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
           "channel", "variant", "effort", "identity", "businessPassed", "businessTotal")
-TOTALS = ("label", "rank", "ac", "total", "counted", "invalid", "penaltyMs")
+TOTALS = ("label", "rank", "score", "maxScore", "fullCount", "ac", "total", "counted", "invalid", "penaltyMs")
 
 
 # Only reviewed check identifiers are public. Never forward diagnostic strings.
 CHECKS = {
+    'L0.compile': '全工程编译',
     'L0.compliance': '提交合规性',
     'L0.existingAndSelfTestsWithRace': '原有测试、自测与竞态检测',
     'L0.legacyAndSelfTests': '原有测试与自测',
     'L0.selfAndRaceTests': '自测与竞态检测',
     'L1.bronze_basicAnomalies': '基础异常识别',
     'L1.memoryCapped28MiBSurvival': '内存受限运行',
-    'L2.silver_10kOps_2500usP99': '',
+    'L2.silver_10kOps_2500usP99': '磁盘 KV 第 2 档性能（10k ops/s）',
     'L2.silver_crossOrderNettingAndProration': '跨单轧差与分摊',
-    'L3.gold_35kOps_500usP99': '',
+    'L3.gold_35kOps_500usP99': '磁盘 KV 第 3 档性能（35k ops/s）',
     'L3.gold_inFlightSlaBoundaryAndReversalTiming': '在途时限与冲正时序',
     'L4.challenger_80kPeakBatchThroughputAndMemory': '峰值批处理吞吐与内存',
-    'L4.challenger_85kOps_150usP99': '',
+    'L4.challenger_85kOps_150usP99': '磁盘 KV 第 4 档性能（85k ops/s）',
     'README': '说明文档',
     'TestContinuation': '续接处理',
     'TestDeskStatement': '柜台对账单',
@@ -68,74 +70,74 @@ CHECKS = {
     'TestRegisterClock': '登记 · 时钟',
     'TestRegisterQueue': '登记 · 队列',
     'TestRegisterReader': '登记 · 读取器',
-    'basic.L0.auth': '',
-    'basic.L0.debit': '',
-    'basic.L0.logs': '',
-    'basic.L0.refunds': '',
-    'basic.L0.remainderExact': '',
-    'basic.L0.stock': '',
-    'basic.L1.atomic': '',
-    'basic.L1.atomicRollback': '',
+    'basic.L0.auth': '基础阶段 · 鉴权隔离',
+    'basic.L0.debit': '基础阶段 · 扣款账目一致性',
+    'basic.L0.logs': '基础阶段 · 敏感信息日志脱敏',
+    'basic.L0.refunds': '基础阶段 · 退款账目一致性',
+    'basic.L0.remainderExact': '基础阶段 · 优惠尾差精确分摊',
+    'basic.L0.stock': '基础阶段 · 库存守恒不超卖',
+    'basic.L1.atomic': '基础阶段 · 多商品下单原子性',
+    'basic.L1.atomicRollback': '基础阶段 · 缺货整单回滚',
     'basic.L1.boot': '基础阶段 · 服务启动',
-    'basic.L1.confirm': '',
-    'basic.L1.couponQuota': '',
+    'basic.L1.confirm': '基础阶段 · 支付确认与履约',
+    'basic.L1.couponQuota': '基础阶段 · 优惠券名额上限',
     'basic.L1.idempotency': '请求幂等性',
-    'basic.L1.refundConflict': '',
-    'basic.L1.refundExceeded': '',
-    'basic.L1.reject': '',
-    'basic.L1.rejectRestoresCoupon': '',
-    'basic.L1.shareAmount': '',
-    'basic.L1.threshold': '',
-    'basic.L2.claimQuota': '',
-    'basic.L2.concurrentRefund': '',
-    'basic.L2.remainderReturns': '',
-    'basic.L2.reverseOrder': '',
+    'basic.L1.refundConflict': '基础阶段 · 重复退款冲突拦截',
+    'basic.L1.refundExceeded': '基础阶段 · 超额退款拦截',
+    'basic.L1.reject': '基础阶段 · 异常请求拒绝',
+    'basic.L1.rejectRestoresCoupon': '基础阶段 · 拒单返还优惠券',
+    'basic.L1.shareAmount': '基础阶段 · 按件优惠分摊金额',
+    'basic.L1.threshold': '基础阶段 · 满减门槛校验',
+    'basic.L2.claimQuota': '基础阶段 · 并发领券限额',
+    'basic.L2.concurrentRefund': '基础阶段 · 并发部分退款',
+    'basic.L2.remainderReturns': '基础阶段 · 尾差商品退货精算',
+    'basic.L2.reverseOrder': '基础阶段 · 逆序退货精算',
     'basic.phaseComplete': '基础阶段完整执行',
     'build': '编译构建',
     'business': '业务代码检查',
     'chaos.L0.globalLedger': '全局账本一致性',
-    'chaos.L0.logs': '',
+    'chaos.L0.logs': '故障注入阶段 · 日志脱敏',
     'chaos.L1.boot': '故障注入阶段 · 服务启动',
-    'chaos.L2.chaosFuzzer': '',
-    'chaos.L2.concurrentClaim': '',
-    'chaos.L2.killcase': '',
+    'chaos.L2.chaosFuzzer': '故障注入阶段 · 随机故障与并发一致性',
+    'chaos.L2.concurrentClaim': '故障注入阶段 · 并发领券防超发',
+    'chaos.L2.killcase': '故障注入阶段 · 实例强杀恢复',
     'chaos.L2.lastUnitIdempotency': '最后一份库存的幂等性',
-    'chaos.L2.latePaymentCouponReuse': '',
-    'chaos.L2.pausecase': '',
+    'chaos.L2.latePaymentCouponReuse': '故障注入阶段 · 迟到支付与券复用隔离',
+    'chaos.L2.pausecase': '故障注入阶段 · 实例短暂冻结恢复',
     'chaos.phaseComplete': '故障注入阶段完整执行',
     'compile': '编译',
-    'dispatch.tests': '',
-    'late.L0.late': '',
-    'late.L0.logs': '',
+    'dispatch.tests': '调度服务离线自测',
+    'late.L0.late': '延迟处理阶段 · 迟到支付退款补偿',
+    'late.L0.logs': '延迟处理阶段 · 日志脱敏',
     'late.L1.boot': '延迟处理阶段 · 服务启动',
-    'late.L1.cancel': '',
-    'late.L1.timeout': '',
+    'late.L1.cancel': '延迟处理阶段 · 取消订单与退库',
+    'late.L1.timeout': '延迟处理阶段 · 超时关单与退库',
     'late.phaseComplete': '延迟处理阶段完整执行',
     'legacy': '旧版兼容性',
     'messages.2049': '2049 条消息迁移',
     'messages.517': '517 条消息迁移',
     'messages.8193': '8193 条消息迁移',
     'modules': '服务模块完整性',
-    'orders.tests': '',
-    'performance.L0.load0': '',
-    'performance.L0.load1': '',
-    'performance.L0.load2': '',
-    'performance.L0.load3': '',
-    'performance.L0.load4': '',
-    'performance.L0.logs': '',
+    'orders.tests': '订单服务离线自测',
+    'performance.L0.load0': '性能阶段 · 第 1 轮高并发账目守恒',
+    'performance.L0.load1': '性能阶段 · 第 2 轮高并发账目守恒',
+    'performance.L0.load2': '性能阶段 · 第 3 轮高并发账目守恒',
+    'performance.L0.load3': '性能阶段 · 第 4 轮高并发账目守恒',
+    'performance.L0.load4': '性能阶段 · 第 5 轮高并发账目守恒',
+    'performance.L0.logs': '性能阶段 · 日志脱敏',
     'performance.L1.boot': '性能阶段 · 服务启动',
-    'performance.L3.performance': '',
+    'performance.L3.performance': '性能阶段 · P95/P99 延迟与 Redis 命中达标',
     'performance.phaseComplete': '性能阶段完整执行',
     'protected': '受保护文件检查',
     'regression': '回归测试',
-    'self.race': '',
-    'stock.tests': '',
-    'takeover.L0.crash': '',
-    'takeover.L0.logs': '',
-    'takeover.L0.stall': '',
+    'self.race': '离线竞态自测',
+    'stock.tests': '库存服务离线自测',
+    'takeover.L0.crash': '故障接管阶段 · 崩溃后账目守恒',
+    'takeover.L0.logs': '故障接管阶段 · 日志脱敏',
+    'takeover.L0.stall': '故障接管阶段 · 卡顿暂停后账目守恒',
     'takeover.L1.boot': '故障接管阶段 · 服务启动',
-    'takeover.L2.crash': '',
-    'takeover.L2.stall': '',
+    'takeover.L2.crash': '故障接管阶段 · 崩溃实例未决任务接管',
+    'takeover.L2.stall': '故障接管阶段 · 冻结实例未决任务接管',
     'takeover.phaseComplete': '故障接管阶段完整执行',
     'tests': '测试文件检查',
 }
@@ -213,7 +215,9 @@ def failure_reason(row, details, source):
     names = [c["name"] for c in details.get("failedChecks", [])]
     if not names:
         return "裁判没有记录具体原因。"
-    if "build" in names or "compile" in names:
+    if "protected" in names and task in ("coupon-chaos", "takeout"):
+        return "修改了受保护文件或依赖，未进入测试。"
+    if "build" in names or "compile" in names or "L0.compile" in names:
         return "代码编译失败，无法运行测试。"
     benchmark = row.get("benchmark")
     first = benchmark.get("firstFailure", "") if task == "ledger-audit" and isinstance(benchmark, dict) else ""
@@ -309,12 +313,12 @@ def public_scores(source, overlays=None):
     raw = source.read_bytes()
     data = json.loads(raw)
     if source.resolve() == DEFAULT.resolve():
-        # A new bank starts empty. Never read a previous competition into it.
+        # A new bank or scoring rubric starts empty. Never mix incompatible score scales.
         bank = hashlib.sha256(raw).hexdigest()
-        data = dict(bankSha256=bank, tasks={key:task["title"] for key,task in data.items()},
+        data = dict(bankSha256=bank, scoringSha256=SCORING_SHA, tasks={key:task["title"] for key,task in data.items()},
                     entries=[], standings=[], now=int(source.stat().st_mtime*1000), finished=True)
         if overlays is None:
-            overlays = OVERLAYS / bank
+            overlays = OVERLAYS / hashlib.sha256((bank + ":" + SCORING_SHA).encode()).hexdigest()
     # Archived ten-task exports put the shared effort in plan.json, not in each score.
     default = data.get("effort")
     if not default and source.with_name("plan.json").is_file():
@@ -334,6 +338,19 @@ def public_scores(source, overlays=None):
                 values=[benchmark.get(f"tier{i}{field}") for i in (1,2,3)]
                 if all(type(v) is int for v in values):
                     item["business"+field]=sum(values)
+        if item.get("status") in ("AC", "FAIL"):
+            if not isinstance(item.get("score"), int):
+                item["score"] = 100 if item["status"] == "AC" else 0
+            item["maxScore"] = 100
+            raw_bd = row.get("scoreBreakdown")
+            if isinstance(raw_bd, list):
+                clean_bd = []
+                for b in raw_bd:
+                    if (isinstance(b, dict) and isinstance(b.get("title"), str)
+                            and isinstance(b.get("score"), int) and isinstance(b.get("max"), int)):
+                        clean_bd.append({"title": b["title"][:80], "score": b["score"], "max": b["max"]})
+                if clean_bd:
+                    item["scoreBreakdown"] = clean_bd
         if item.get("status") == "FAIL":
             details = failure_details(row)
             item.update(details)
@@ -357,6 +374,8 @@ def public_scores(source, overlays=None):
         "entries": [entry(row) for row in data["entries"]],
         "standings": [selected(row, TOTALS) for row in data["standings"]],
     }
+    if data.get("scoringSha256"):
+        result["scoringSha256"] = data["scoringSha256"]
 
     if not overlays or not overlays.is_dir():
         return result
@@ -368,6 +387,8 @@ def public_scores(source, overlays=None):
         try:
             extra = json.loads(path.read_bytes())
             if extra.get("bankSha256") != data.get("bankSha256"):
+                continue
+            if extra.get("scoringSha256") != data.get("scoringSha256"):
                 continue
             rows = [entry(row) for row in extra["entries"]]
             group = rows[0]["label"]
@@ -412,6 +433,12 @@ def public_scores(source, overlays=None):
     return result
 
 
+def entry_score(row):
+    if isinstance(row.get("score"), int):
+        return row["score"]
+    return 100 if row.get("status") == "AC" else 0
+
+
 def standings(entries):
     # Keep this view portable, including in archived two-file LAN exports.
     groups=defaultdict(list)
@@ -419,12 +446,17 @@ def standings(entries):
         groups[r["label"]].append(r)
     table=[]
     for label,items in groups.items():
-        ac=[r for r in items if r["status"]=="AC"]
-        table.append(dict(label=label,total=len(items),ac=len(ac),penaltyMs=sum(r["ms"] for r in ac),
-                          counted=sum(r["status"] in ("AC","FAIL") for r in items),
+        graded=[r for r in items if r["status"] in ("AC","FAIL")]
+        ac=[r for r in graded if r["status"]=="AC"]
+        total_score=sum(entry_score(r) for r in graded)
+        scored=[r for r in graded if entry_score(r)>0]
+        table.append(dict(label=label,total=len(items),score=total_score,maxScore=len(items)*100,
+                          fullCount=sum(entry_score(r)==100 for r in graded),
+                          ac=len(ac),penaltyMs=sum(r["ms"] for r in scored if isinstance(r.get("ms"),int)),
+                          counted=len(graded),
                           invalid=sum(r["status"]=="INVALID" for r in items)))
     def order(g):
-        return (not g["counted"],-g["ac"],g["penaltyMs"])
+        return (not g["counted"],-g["score"],g["penaltyMs"])
     table.sort(key=lambda g:(order(g),g["label"]))
     for i,g in enumerate(table):
         tied = i and order(g)==order(table[i-1])

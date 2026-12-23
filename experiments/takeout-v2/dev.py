@@ -24,7 +24,7 @@ def test(root):
    '--memory','1700m','--cpus','3','--pids-limit','180','--tmpfs','/tmp:rw,exec,nosuid,size=1150m,mode=1777',
    '-e','DATABASE_URL=postgres://postgres@pg/postgres?sslmode=disable','-e','REDIS_URL=redis://cache:6379',
    '-e','GOPROXY=off','-e','GOTOOLCHAIN=local','-e','GOMAXPROCS=3','-e','HOME=/tmp',images['go'],
-   'sh','-ec','cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s ./...'],
+   'sh','-ec','cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s -json ./...'],
    input=raw.getvalue(),check=True,timeout=320)
  finally:
   docker('rm','-f','-v',label+'test',label+'pg',label+'cache',strict=False)
