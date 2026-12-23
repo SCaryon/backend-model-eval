@@ -13,7 +13,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli
-from engine import file_tree, read, write
+from engine import file_tree, files_digest, read, write
 import lan_board
 import opencode_meter as m
 import opencode_runner as oc
@@ -328,6 +328,43 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(r_real["hasExecutedTests"])
         self.assertEqual(r_real["passedTests"], 1)
 
+        # 4) Passing test logging literal "[build failed]" must NOT be misclassified as compile failure
+        log_json = "\n".join([
+            json.dumps({"Action": "run", "Package": "demo/cmd/server", "Test": "TestErrorLog"}),
+            json.dumps({"Action": "output", "Package": "demo/cmd/server", "Test": "TestErrorLog", "Output": "expected [build failed]\n"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server", "Test": "TestErrorLog"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server"}),
+        ])
+        r_log = parse_log(log_json)
+        self.assertFalse(r_log["buildFailed"])
+        self.assertTrue(r_log["hasExecutedTests"])
+        self.assertEqual(r_log["passedTests"], 1)
+
+        # 5) Parent passes only because its sole subtest skipped -> must NOT satisfy executed leaf tests
+        skip_sub_json = "\n".join([
+            json.dumps({"Action": "run", "Package": "demo/cmd/server", "Test": "TestParent"}),
+            json.dumps({"Action": "run", "Package": "demo/cmd/server", "Test": "TestParent/only_sub"}),
+            json.dumps({"Action": "skip", "Package": "demo/cmd/server", "Test": "TestParent/only_sub"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server", "Test": "TestParent"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server"}),
+        ])
+        r_skip_sub = parse_log(skip_sub_json)
+        self.assertFalse(r_skip_sub["buildFailed"])
+        self.assertFalse(r_skip_sub["hasExecutedTests"])
+        self.assertEqual(r_skip_sub["passedTests"], 0)
+
+        # 6) Mixed subtests with one passing leaf -> satisfies executed leaf tests
+        mixed_sub_json = "\n".join([
+            json.dumps({"Action": "skip", "Package": "demo/cmd/server", "Test": "TestParent/skip_sub"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server", "Test": "TestParent/real_sub"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server", "Test": "TestParent"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server"}),
+        ])
+        r_mixed = parse_log(mixed_sub_json)
+        self.assertFalse(r_mixed["buildFailed"])
+        self.assertTrue(r_mixed["hasExecutedTests"])
+        self.assertEqual(r_mixed["passedTests"], 1)
+
     def test_split_move_and_B_compile_failures_always_score_zero(self):
         split_checks = {"protected": True, "compile": True, "orders.tests": True, "stock.tests": True, "dispatch.tests": True}
         for i in range(1, 4):
@@ -441,64 +478,157 @@ class ScoringTests(unittest.TestCase):
             sub = job / "submission"
             sub.mkdir(parents=True)
             (sub / "TASK.md").write_text("x")
-            write(job / "files.json", file_tree(sub))
-            write(job / "grade.json", {
+            ft = file_tree(sub)
+            real_fh = files_digest(ft)
+            write(job / "files.json", ft)
+            full = ten.frozen("ledger-audit")
+            base_req = {
+                "provider": "codex", "key": "ledger-audit", "model": "model-a", "effort": "medium",
+                "archive": full["starterSha256"], "promptHash": full["promptHash"], "run": "run-30s",
+            }
+            base_attempt = {
+                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
+                "effort": "medium", "usable": True, "sealed": True, "elapsedMs": 30000, "identity": "matched",
+                "run": "run-30s", "isolation": {"run": "run-30s"}, "filesHash": real_fh,
+            }
+            base_scores = {
+                "mode": "run", "bankSha256": ten.BANK_SHA, "scoringSha256": SCORING_SHA, "finished": True,
+                "entries": [{
+                    "id": "job-01", "key": "ledger-audit", "label": "codex:model-a",
+                    "ms": 30000, "run": "run-30s", "filesHash": real_fh,
+                }],
+            }
+            base_grade = {
                 "passed": False, "score": 73, "rawScore": 73, "baselineScore": 0, "tier": 0, "points": 0, "maximum": 4,
                 "scoreBreakdown": [{"name": "business", "title": "业务异常检出（55/57）", "score": 58, "max": 60}],
                 "checks": {"L0.compliance": True},
                 "benchmark": {"tier1Passed": 19, "tier1Total": 20, "tier2Passed": 17, "tier2Total": 18, "tier3Passed": 19, "tier3Total": 19, "peakCorrect": False, "tier": 0},
-            })
+            }
+            write(job / "request.json", base_req)
+            write(src / "scores.json", base_scores)
+            write(job / "grade.json", base_grade)
+
             # 1) Attempt recorded for model-b placed inside model-a slot -> MUST fail replay with status 2 / INVALID
-            write(job / "attempt.json", {
-                "provider": "codex", "key": "ledger-audit", "requested": "model-b", "observed": ["model-b"],
-                "effort": "medium", "usable": True, "elapsedMs": 1234, "identity": "matched",
-            })
+            write(job / "attempt.json", {**base_attempt, "requested": "model-b", "observed": ["model-b"]})
             with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
                 rc = cli.main(["replay", str(src), "--out", str(root / "re1")])
             self.assertEqual(rc, 2)
             self.assertEqual(read(root / "re1/scores.json")["entries"][0]["status"], "INVALID")
 
             # 2) Valid model-a attempt, but ledger tier breakdown drifted (19/17/19 -> 18/18/19, same total 73) -> MUST set matches=False and return 2
-            write(job / "attempt.json", {
-                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
-                "effort": "medium", "usable": True, "elapsedMs": 1234, "identity": "matched",
-            })
+            write(job / "attempt.json", base_attempt)
             drifted_grade = read(job / "grade.json")
             drifted_grade["benchmark"]["tier1Passed"] = 18
             drifted_grade["benchmark"]["tier2Passed"] = 18
-            def fake_judge(key, dest, snap):
+            def fake_drifted(key, dest, snap):
                 write(dest / "grade.json", drifted_grade)
                 return {"status": "FAIL", "score": 73, "rawScore": 73, "baselineScore": 0, "points": 0}
-            with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_judge):
+            with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_drifted):
                 rc2 = cli.main(["replay", str(src), "--out", str(root / "re2")])
-            # 3) Same-model replay swap: 30s run replaced with another 3ms attempt -> MUST reject
-            write(src / "scores.json", {
-                "mode": "run", "bankSha256": ten.BANK_SHA, "scoringSha256": SCORING_SHA, "finished": True,
-                "entries": [{"id": "job-01", "key": "ledger-audit", "label": "codex:model-a",
-                             "ms": 30000, "run": "run-30s", "filesHash": hashlib.sha256(json.dumps(file_tree(sub), sort_keys=True, separators=(",", ":")).encode()).hexdigest()}],
-            })
-            # 3a) Different filesHash in attempt.json
-            write(job / "attempt.json", {
-                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
-                "effort": "medium", "usable": True, "elapsedMs": 3, "identity": "matched",
-                "run": "run-3ms", "filesHash": "f" * 64,
-            })
-            with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
-                rc3 = cli.main(["replay", str(src), "--out", str(root / "re3")])
-            self.assertEqual(rc3, 2)
-            self.assertEqual(read(root / "re3/scores.json")["entries"][0]["status"], "INVALID")
+            self.assertEqual(rc2, 2)
+            self.assertFalse(read(root / "re2/scores.json")["entries"][0]["matches"])
 
-            # 3b) Even if filesHash is forged to match, ms/run mismatch against archived scores.json is caught
-            real_fh = hashlib.sha256(json.dumps(file_tree(sub), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            write(job / "attempt.json", {
-                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
-                "effort": "medium", "usable": True, "elapsedMs": 3, "identity": "matched",
-                "run": "run-3ms", "filesHash": real_fh,
-            })
-            with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
-                rc4 = cli.main(["replay", str(src), "--out", str(root / "re4")])
-            self.assertEqual(rc4, 2)
-            self.assertEqual(read(root / "re4/scores.json")["entries"][0]["status"], "INVALID")
+            # 2b) Identical grade passes replay AND its output supports replay-of-replay
+            def fake_exact(key, dest, snap):
+                write(dest / "grade.json", base_grade)
+                return {"status": "FAIL", "score": 73, "rawScore": 73, "baselineScore": 0, "points": 0}
+            with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_exact):
+                rc_ok = cli.main(["replay", str(src), "--out", str(root / "re_ok")])
+                self.assertEqual(rc_ok, 1)  # FAIL but matches=True
+                self.assertTrue(read(root / "re_ok/scores.json")["entries"][0]["matches"])
+                rc_ok2 = cli.main(["replay", str(root / "re_ok"), "--out", str(root / "re_ok2")])
+                self.assertEqual(rc_ok2, 1)
+                self.assertTrue(read(root / "re_ok2/scores.json")["entries"][0]["matches"])
+
+            # 3) Tampered filesHash, ms/run swap, unsealed flag, nested isolation.run, missing request/scores -> all rejected
+            tamper_cases = [
+                ("bad_hash", {**base_attempt, "filesHash": "f" * 64}, None),
+                ("missing_hash", {k: v for k, v in base_attempt.items() if k != "filesHash"}, None),
+                ("swap_run", {**base_attempt, "elapsedMs": 3, "run": "run-3ms", "isolation": {"run": "run-3ms"}}, None),
+                ("unsealed", {**base_attempt, "sealed": False}, None),
+                ("isolation_drift", {**base_attempt, "isolation": {"run": "other-run"}}, None),
+                ("no_request", base_attempt, "rm_request"),
+                ("no_scores", base_attempt, "rm_scores"),
+            ]
+            for idx, (tag, att, extra) in enumerate(tamper_cases, start=3):
+                write(job / "request.json", base_req)
+                write(src / "scores.json", base_scores)
+                write(job / "attempt.json", att)
+                if extra == "rm_request":
+                    (job / "request.json").unlink()
+                elif extra == "rm_scores":
+                    (src / "scores.json").unlink()
+                with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
+                    rc_bad = cli.main(["replay", str(src), "--out", str(root / f"re_{idx}_{tag}")])
+                self.assertEqual(rc_bad, 2, tag)
+                self.assertEqual(read(root / f"re_{idx}_{tag}/scores.json")["entries"][0]["status"], "INVALID", tag)
+
+    def test_cross_language_files_digest_handles_unicode_and_numeric_keys(self):
+        sample = {
+            "docs/协议.md": "1" * 64,
+            "docs/门店交班.md": "2" * 64,
+            "10": "a" * 64,
+            "2": "b" * 64,
+            "1": "c" * 64,
+            "01": "d" * 64,
+            "a/README.md": "e" * 64,
+            "docs/🚀.txt": "f" * 64,
+        }
+        py_digest = files_digest(sample)
+        node_bin = shutil.which("node") or "node"
+        client_src = (Path(__file__).resolve().parent / "client.mjs").read_text(encoding="utf-8")
+        # Extract filesDigest directly from client.mjs to verify real runtime parity
+        start = client_src.index("function filesDigest(")
+        end = client_src.index("\nfunction seal(", start)
+        js_script = (
+            "import crypto from 'node:crypto';\n"
+            "const sha = v => crypto.createHash('sha256').update(v).digest('hex');\n"
+            + client_src[start:end]
+            + f"\nprocess.stdout.write(filesDigest({json.dumps(sample, ensure_ascii=False)}));\n"
+        )
+        node_digest = subprocess.check_output([node_bin, "--input-type=module", "-e", js_script], text=True, timeout=15)
+        self.assertEqual(py_digest, node_digest)
+
+    def test_l0_compile_false_zeroes_all_direct_tasks_and_bad_utf8_note_is_value_error(self):
+        for key in ("ledger-audit", "csms-ghost", "lsm-quant", "raft-kv", "csms-parking"):
+            res = score_detail(key, {"compliant": True, "passed": False, "tier": 4, "level": 4,
+                                     "checks": {"L0.compliance": True, "L0.compile": False}})
+            self.assertEqual(res["score"], 0, key)
+        sys.path.insert(0, str(ten.ROOT / "experiments/field-r2"))
+        try:
+            from verify_delivery import appended_docs
+        finally:
+            sys.path.pop(0)
+        with self.assertRaises(ValueError) as ctx:
+            appended_docs({"README.md": b"orig\n"}, {"README.md": b"orig\n\xff\n"})
+        self.assertTrue(str(ctx.exception).startswith("Expected a text delivery note"))
+
+    def test_all_task_internal_manifests_match_files(self):
+        for key in ten.ALL:
+            archive = ten.ROOT / ten.frozen(key)["archive"]
+            mpath = archive.with_name("manifest.json")
+            if not mpath.is_file():
+                continue
+            manifest = read(mpath)
+            self.assertEqual(manifest["starterSha256"], hashlib.sha256(archive.read_bytes()).hexdigest(), key)
+            if "oracleSha256" in manifest:
+                self.assertEqual(
+                    manifest["oracleSha256"],
+                    hashlib.sha256(archive.with_name("oracle_test.go.txt").read_bytes()).hexdigest(),
+                    key,
+                )
+            with zipfile.ZipFile(archive) as zf:
+                for group in ("protected", "files", "starterFiles"):
+                    for name, digest in (manifest.get(group) or {}).items():
+                        raw = archive.with_name(name).read_bytes() if key == "coupon-chaos" else zf.read(name)
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(), digest, f"{key}:{group}:{name}")
+                if "vendorTreeSha256" in manifest:
+                    rows = [
+                        f"{n}:{hashlib.sha256(zf.read(n)).hexdigest()}"
+                        for n in sorted(zf.namelist())
+                        if n.startswith("vendor/") and not n.endswith("/")
+                    ]
+                    self.assertEqual(hashlib.sha256("\n".join(rows).encode()).hexdigest(), manifest["vendorTreeSha256"], key)
 
     def test_opencode_container_allows_local_bash_and_cgo(self):
         cfg = oc.config(m.profile("opencode:bailian/qwen4-max", None, None))

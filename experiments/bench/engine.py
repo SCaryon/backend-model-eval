@@ -34,6 +34,12 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def files_digest(files):
+    """Canonical cross-language SHA-256 of a {path: sha256} map sorted by UTF-8 path bytes."""
+    ordered = sorted(((k, files[k]) for k in files), key=lambda kv: kv[0].encode("utf-8"))
+    return sha(json.dumps(ordered, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def file_tree(root):
     if not root.is_dir():
         raise ValueError(f"缺少交付目录 {root}")

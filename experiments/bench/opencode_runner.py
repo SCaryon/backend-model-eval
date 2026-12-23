@@ -12,7 +12,7 @@ import time
 import uuid
 import zipfile
 
-from engine import ROOT, IMAGE, file_tree, read, sha, write
+from engine import ROOT, IMAGE, file_tree, files_digest, read, sha, write
 from install_opencode import BIN, VERSION, RELAY
 from opencode_meter import Meter, verify_models
 
@@ -122,7 +122,7 @@ def save_workspace(work, dest, initial=None):
             raise ValueError("copy")
         stage.rename(dest/("draft" if draft else "submission"))
     write(dest/("draft-files.json" if draft else "files.json"),files)
-    return sha(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
+    return files_digest(files)
 
 
 def answer(work, text, dest, key, starter, p, client):

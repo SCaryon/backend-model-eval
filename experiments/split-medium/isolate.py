@@ -42,7 +42,7 @@ cd /stage/old
 go build -trimpath -buildvcs=false -o /tmp/old .
 cd /stage/new
 echo BUILDING_MODULE >&2
-go build -trimpath -buildvcs=false ./...
+go build -trimpath -buildvcs=false -o /dev/null ./...
 go build -trimpath -buildvcs=false -o /tmp/ref .
 echo COMPILED >&2
 cd /tmp
@@ -82,8 +82,11 @@ class Service:
         if not select.select([self.proc.stdout],[],[],220)[0]:raise Infra(self.role+' compile timed out')
         raw=self.proc.stdout.readline(4096)
         if not raw:
+            rc=self.proc.wait(timeout=10)
             msg=self.err.read_text(errors='replace')[-3800:]
-            if 'BUILDING_MODULE' in msg and 'COMPILED' not in msg and ('.go:' in msg or 'go.mod' in msg or 'no Go files' in msg or 'build constraints' in msg or 'import cycle' in msg or 'not a main package' in msg):
+            lower=msg.lower()
+            is_infra=rc in (125,126,127,137) or 'docker:' in lower or 'error response from daemon' in lower
+            if 'BUILDING_MODULE' in msg and 'COMPILED' not in msg and not is_infra:
                 self.meta.update(build=False,diagnostic=msg)
                 return False
             raise Infra(self.role+' launch '+msg)

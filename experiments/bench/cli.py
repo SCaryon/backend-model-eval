@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from engine import ROOT, check_system, file_tree, read, reference, sha, write
+from engine import ROOT, check_system, file_tree, files_digest, read, reference, sha, write
 from scoreboard import render
 import ten
 from ten import inputs as fingerprint
@@ -203,52 +203,80 @@ def prepare(args, plan, job, dest, clients):
         if args.action == "replay":
             original = source/job["id"]
             orig_files = read(original/"files.json")
-            orig_files_hash = sha(json.dumps(orig_files, sort_keys=True, separators=(",", ":")).encode())
+            orig_files_hash = files_digest(orig_files)
+            require_receipts = plan.get("origin") == "run"
             if (original/"attempt.json").exists():
                 meta = read(original/"attempt.json")
-                if not meta["usable"]:
+                if meta.get("usable") is not True:
                     raise RuntimeError("原客户端无效，未计入复验")
                 expected_provider, sep, expected_model = job["label"].partition(":")
                 if not sep or meta.get("provider") != expected_provider or meta.get("key") != key:
                     raise ValueError("原客户端记录与计划中的渠道或题号不符")
-                if meta.get("filesHash") and meta["filesHash"] != orig_files_hash:
+                if not isinstance(meta.get("run"), str) or not meta["run"]:
+                    raise ValueError("原客户端记录缺少运行编号")
+                if not isinstance(meta.get("elapsedMs"), int) or meta["elapsedMs"] < 0:
+                    raise ValueError("原客户端记录缺少有效耗时")
+                if not isinstance(meta.get("filesHash"), str) or meta["filesHash"] != orig_files_hash:
                     raise ValueError("原客户端记录与封存交付文件摘要不符")
+                req_path = original/"request.json"
+                if require_receipts and not req_path.is_file():
+                    raise ValueError("缺少原始请求记录，未计入复验")
                 req = None
-                if (original/"request.json").exists():
-                    req = read(original/"request.json")
+                if req_path.is_file():
+                    req = read(req_path)
                     full = ten.frozen(key)
                     if (req.get("provider") != expected_provider or req.get("key") != key
                             or req.get("archive") != full["starterSha256"]
                             or req.get("promptHash") != full["promptHash"]):
                         raise ValueError("原请求记录与计划题包或提示不符")
+                    if req.get("run") != meta["run"]:
+                        raise ValueError("原客户端记录与原请求运行编号不符")
                     if expected_provider != "opencode":
                         if req.get("model") != expected_model or req.get("effort") != plan.get("effort"):
                             raise ValueError("原请求记录与计划型号或档位不符")
-                    if meta.get("run") and req.get("run") and meta["run"] != req["run"]:
-                        raise ValueError("原客户端记录与原请求运行编号不符")
-                if (source/"scores.json").is_file():
-                    orig_scores = read(source/"scores.json")
+                    else:
+                        spec = plan["opencode"][job["label"]]
+                        if req.get("requested") != spec["requested"] or req.get("variant") != spec["variant"]:
+                            raise ValueError("原 OpenCode 请求记录与计划型号或档位不符")
+                scores_path = source/"scores.json"
+                if require_receipts and not scores_path.is_file():
+                    raise ValueError("缺少原始成绩记录，未计入复验")
+                if scores_path.is_file():
+                    orig_scores = read(scores_path)
                     orig_entry = next((e for e in orig_scores.get("entries", []) if e.get("id") == job["id"]), None)
+                    if require_receipts and orig_entry is None:
+                        raise ValueError("原始成绩记录缺少该任务条目")
                     if orig_entry:
-                        if isinstance(orig_entry.get("ms"), int) and meta.get("elapsedMs") != orig_entry["ms"]:
+                        if orig_entry.get("key") != key or orig_entry.get("label") != job["label"]:
+                            raise ValueError("原成绩记录与计划任务或型号不符")
+                        if orig_entry.get("ms") != meta["elapsedMs"]:
                             raise ValueError("原客户端耗时与归档成绩记录不符")
-                        if orig_entry.get("run") and meta.get("run") != orig_entry["run"]:
+                        if orig_entry.get("run") != meta["run"]:
                             raise ValueError("原客户端运行编号与归档成绩记录不符")
-                        if orig_entry.get("filesHash") and orig_files_hash != orig_entry["filesHash"]:
+                        if orig_entry.get("filesHash") != orig_files_hash:
                             raise ValueError("原交付摘要与归档成绩记录不符")
                 if expected_provider == "opencode":
                     spec = plan["opencode"][job["label"]]
+                    events_path = original/"events.jsonl"
                     if (any(meta.get(k) != v for k, v in spec.items())
-                            or sha((original/"events.jsonl").read_bytes()) != meta.get("eventsHash")):
+                            or not events_path.is_file()
+                            or sha(events_path.read_bytes()) != meta.get("eventsHash")):
                         raise ValueError("原 OpenCode 型号、配置或事件摘要不符")
-                    shutil.copyfile(original/"events.jsonl", dest/"events.jsonl")
+                    shutil.copyfile(events_path, dest/"events.jsonl")
                 else:
+                    if meta.get("sealed") is not True:
+                        raise ValueError("原客户端交付未完成封存")
+                    isolation = meta.get("isolation")
+                    if not isinstance(isolation, dict) or isolation.get("run") != meta["run"]:
+                        raise ValueError("原客户端隔离凭据运行编号不符")
                     if (meta.get("requested") != expected_model or meta.get("effort") != plan.get("effort")
                             or (meta.get("observed") and any(m != expected_model for m in meta["observed"]))):
                         raise ValueError("原客户端型号或档位与计划不符")
                 timing = timing_info(meta)
                 write(dest/"attempt.json", meta)
-            elif plan.get("origin") == "run":
+                if req is not None:
+                    write(dest/"request.json", req)
+            elif require_receipts:
                 raise RuntimeError("缺少原始客户端记录，未计入复验")
             source = original/"submission"
             if file_tree(source) != orig_files:

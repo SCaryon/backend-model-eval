@@ -186,8 +186,8 @@ def _perf_stage_scores(report: dict, corr_weight: int, latency_weight: int) -> t
 
 def _score_ledger(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False:
-        return 0, [{"name": "compliance", "title": "合规与边界检查", "score": 0, "max": MAX_SCORE}]
+    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or checks.get("L0.compile") is False:
+        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
     l0_keys = (
         "L0.selfAndRaceTests",
         "TestL0_ZeroFalsePositiveAcross60NoisyHealthyBatches",
@@ -226,8 +226,8 @@ def _score_ledger(report: dict) -> tuple[int, list[dict]]:
 
 def _score_ghost(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False:
-        return 0, [{"name": "compliance", "title": "合规与边界检查", "score": 0, "max": MAX_SCORE}]
+    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or checks.get("L0.compile") is False:
+        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
     if "L0.existingAndSelfTestsWithRace" not in checks and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     if not checks.get("L0.existingAndSelfTestsWithRace"):
@@ -243,8 +243,8 @@ def _score_ghost(report: dict) -> tuple[int, list[dict]]:
 
 def _score_lsm(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False:
-        return 0, [{"name": "compliance", "title": "合规与边界检查", "score": 0, "max": MAX_SCORE}]
+    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or checks.get("L0.compile") is False:
+        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
     l0_items = (
         ("L0.selfAndRaceTests", "自测与竞态检测", 10),
         ("TestL0_LWWZombieResurrectionAndRangeSemantics", "LWW 墓碑与范围查询语义", 10),
@@ -281,8 +281,8 @@ def _score_lsm(report: dict) -> tuple[int, list[dict]]:
 
 def _score_raft(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False:
-        return 0, [{"name": "compliance", "title": "合规与边界检查", "score": 0, "max": MAX_SCORE}]
+    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or checks.get("L0.compile") is False:
+        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
     if "L0.selfAndRaceTests" not in checks and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     if not checks.get("L0.selfAndRaceTests"):

@@ -18,9 +18,8 @@ diagnostics = {}
 
 
 def parse_self_test_log(msg: str) -> dict:
-    """Parse `go test -json` output (with plain-text fallback) to detect compile errors and real executed tests."""
-    passed_tests = set()
-    failed_tests = set()
+    """Parse `go test -json` output (with plain-text fallback) to detect compile errors and real executed leaf tests."""
+    test_status = {}
     build_failed = False
     saw_json = False
     for line in msg.splitlines():
@@ -39,23 +38,28 @@ def parse_self_test_log(msg: str) -> dict:
             build_failed = True
         tst = ev.get('Test')
         pkg = ev.get('Package', '')
-        if tst and act == 'pass':
-            passed_tests.add(f'{pkg}/{tst}')
-        elif tst and act == 'fail':
-            failed_tests.add(f'{pkg}/{tst}')
-        if act == 'output' and '[build failed]' in str(ev.get('Output', '')):
-            build_failed = True
+        if tst and act in ('pass', 'fail', 'skip'):
+            test_status[f'{pkg}/{tst}'] = act
     if not saw_json:
         if '[build failed]' in msg or 'build failed' in msg:
             build_failed = True
+    all_tests = tuple(test_status)
+    passed_leaves = [
+        name for name, status in test_status.items()
+        if status == 'pass' and not any(other.startswith(name + '/') for other in all_tests)
+    ]
+    failed_tests = [name for name, status in test_status.items() if status == 'fail']
+    has_executed = (not build_failed) and (
+        len(passed_leaves) > 0 if saw_json else (
+            '[no tests to run]' not in msg and '[no test files]' not in msg and 'PASS' in msg
+        )
+    )
     return {
         'sawJson': saw_json,
         'buildFailed': build_failed,
-        'passedTests': len(passed_tests),
+        'passedTests': len(passed_leaves),
         'failedTests': len(failed_tests),
-        'hasExecutedTests': len(passed_tests) > 0 if saw_json else (
-            '[no tests to run]' not in msg and '[no test files]' not in msg and 'PASS' in msg
-        ),
+        'hasExecutedTests': has_executed,
     }
 
 

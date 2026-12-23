@@ -29,6 +29,13 @@ function check() {
   } finally { session.dispose() }
 }
 
+function filesDigest(files) {
+  const entries = Object.entries(files).sort(([a], [b]) =>
+    Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+  )
+  return sha(JSON.stringify(entries))
+}
+
 function seal(cwd) {
   const target = join(out,'.sealing')
   const files = Object.create(null)
@@ -47,7 +54,7 @@ function seal(cwd) {
   const ordered = Object.create(null)
   for (const k of Object.keys(files).sort()) ordered[k] = files[k]
   write(join(out,'files.json'),ordered)
-  return sha(JSON.stringify(ordered))
+  return filesDigest(files)
 }
 
 async function answer() {

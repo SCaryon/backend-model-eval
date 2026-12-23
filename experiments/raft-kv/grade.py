@@ -272,6 +272,48 @@ def ignore_copy(directory: str, contents: list[str]) -> set[str]:
     return ignored
 
 
+def has_build_failure(stdout: str) -> bool:
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict) and (ev.get("Action") == "build-fail" or ev.get("FailedBuild")):
+            return True
+    return False
+
+
+def run_build_check(workdir: Path, use_docker: bool) -> tuple[int, str, str]:
+    if not use_docker:
+        env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
+        p = subprocess.run([find_go_bin(), "build", "-o", os.devnull, "./..."], cwd=workdir, env=env, capture_output=True, text=True, timeout=240)
+        return p.returncode, p.stdout, p.stderr
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for p in sorted(workdir.rglob("*")):
+            rel = p.relative_to(workdir).as_posix()
+            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts or is_build_artifact(rel):
+                continue
+            raw = p.read_bytes()
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+    cmd = [
+        "docker", "run", "--rm", "-i", "--pull=never", "--network", "none",
+        "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--cpus", "3", "--memory", "1500m", "--pids-limit", "256",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=1000m,mode=1777",
+        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
+        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off", "-e", "GOTOOLCHAIN=local", "-e", "CGO_ENABLED=0",
+        GO_IMAGE,
+        "sh", "-ec", "cd /tmp; mkdir src; cd src; tar xf -; go build -o /dev/null ./...",
+    ]
+    p = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, timeout=260)
+    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+
+
 def run_go(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[int, str, str]:
     race_flag = ["-race"] if race else []
     cgo = "1" if race else "0"
@@ -317,6 +359,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
         if not audit["compliant"]:
             report = {"compliant": False, "passed": False, "level": 0, "audit": audit, "checks": {"L0.compliance": False}}
         else:
+            rc_build, out_build, err_build = run_build_check(work, use_docker)
             rc_self, out_self, err_self = run_go(work, "./...", use_docker, race)
             _, self_failures = parse_go_json(out_self)
             ora_dir = work / "internal/raftcheck"
@@ -325,9 +368,10 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
             rc_ora, out_ora, err_ora = run_go(work, "./internal/raftcheck", use_docker, race)
             parsed, ora_failures = parse_go_json(out_ora)
             ora_checks = {k: parsed.get(k) == "pass" for k in ORACLE_TESTS}
-            checks = {"L0.compliance": True, "L0.selfAndRaceTests": rc_self == 0, **ora_checks}
+            compile_ok = (rc_build == 0) and (not has_build_failure(out_self)) and (not has_build_failure(out_ora))
+            checks = {"L0.compliance": True, "L0.compile": compile_ok, "L0.selfAndRaceTests": rc_self == 0, **ora_checks}
             lvl = 0
-            if checks["L0.compliance"] and checks["L0.selfAndRaceTests"]:
+            if checks["L0.compliance"] and checks["L0.compile"] and checks["L0.selfAndRaceTests"]:
                 for idx, k in enumerate(ORACLE_TESTS[1:], start=1):
                     if checks[k]:
                         lvl = idx
@@ -340,6 +384,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
                 "audit": audit,
                 "checks": checks,
                 "diagnostics": {
+                    "buildStderr": (err_build or out_build)[-1200:] if rc_build else "",
                     "selfStderr": err_self[-1200:] if rc_self else "",
                     "selfFailures": self_failures,
                     "oracleStderr": err_ora[-1200:] if rc_ora else "",

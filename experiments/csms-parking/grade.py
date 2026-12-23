@@ -120,6 +120,47 @@ def parse_go_test_json(stdout: str) -> dict:
             "failures": {t: value.strip() for t, value in output.items() if tests.get(t) == "fail"}}
 
 
+def run_go_build_local(workdir: Path) -> tuple[int, str, str]:
+    go_bin = find_go_bin()
+    env = {
+        **os.environ,
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOWORK": "off",
+        "GOTOOLCHAIN": "local",
+        "CGO_ENABLED": "0",
+    }
+    p = subprocess.run([go_bin, "build", "-mod=vendor", "-o", os.devnull, "./..."], cwd=workdir, env=env, capture_output=True, text=True, timeout=240)
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_go_build_docker(workdir: Path) -> tuple[int, str, str]:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for p in sorted(workdir.rglob("*")):
+            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts:
+                continue
+            rel = p.relative_to(workdir).as_posix()
+            raw = p.read_bytes()
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+    cmd = [
+        "docker", "run", "--rm", "-i", "--pull=never", "--network", "none",
+        "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--cpus", "3", "--memory", "1600m", "--pids-limit", "180",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=1100m,mode=1777",
+        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
+        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off",
+        "-e", "GOTOOLCHAIN=local", "-e", "CGO_ENABLED=0",
+        GO_IMAGE,
+        "sh", "-ec",
+        "cd /tmp; mkdir src; cd src; tar xf -; go build -mod=vendor -o /dev/null ./...",
+    ]
+    p = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, timeout=300)
+    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+
+
 def run_go_tests_local(workdir: Path, target: str, race: bool = False, *, run: str = "") -> tuple[int, str, str]:
     go_bin = find_go_bin()
     env = {
@@ -177,6 +218,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
     cand = Path(candidate_dir).resolve()
     audit = inspect_workspace(cand, manifest)
     runner = run_go_tests_docker if use_docker else run_go_tests_local
+    build_runner = run_go_build_docker if use_docker else run_go_build_local
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
@@ -190,6 +232,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
                 "checks": {"L0.compliance": False},
             }
         else:
+            rc_build, out_build, err_build = build_runner(work)
             rc_leg, out_leg, err_leg = runner(work, "./...", race=race)
             parsed_leg = parse_go_test_json(out_leg)
             legacy_ok = rc_leg == 0
@@ -201,11 +244,14 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
             rc_ora, out_ora, err_ora = runner(work, "./internal/parkingcheck", race=race)
             parsed_ora = parse_go_test_json(out_ora)
             ora_checks = {name: parsed_ora["tests"].get(name) == "pass" for name in ORACLE_TESTS}
-            build_failed = sorted(set(parsed_leg["buildFailed"]) | set(parsed_ora["buildFailed"]))
+            build_failed_set = set(parsed_leg["buildFailed"]) | set(parsed_ora["buildFailed"])
+            if rc_build != 0:
+                build_failed_set.add("./...")
+            build_failed = sorted(build_failed_set)
 
             checks = {
                 "L0.compliance": True,
-                "L0.compile": not build_failed,
+                "L0.compile": (rc_build == 0) and (not build_failed),
                 "L0.legacyAndSelfTests": legacy_ok,
                 **ora_checks,
             }
@@ -218,6 +264,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
                 "legacyFailedPackages": [k for k, v in parsed_leg["packages"].items() if v == "fail"],
                 "diagnostics": {
                     "buildFailed": build_failed,
+                    "buildStderr": (err_build or out_build)[-1500:] if rc_build else "",
                     "oracleFailures": parsed_ora["failures"],
                     "legacyStderr": err_leg[-1500:] if rc_leg else "",
                     "oracleStderr": err_ora[-1500:] if rc_ora else "",
