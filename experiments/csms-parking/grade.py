@@ -94,6 +94,7 @@ def parse_go_test_json(stdout: str) -> dict:
     tests = {}
     pkgs = {}
     output = {}
+    build_failed = []
     for line in stdout.splitlines():
         if not line.startswith("{"):
             continue
@@ -104,6 +105,10 @@ def parse_go_test_json(stdout: str) -> dict:
         act = ev.get("Action")
         pkg = ev.get("Package", "")
         tst = ev.get("Test")
+        if act == "build-fail" or ev.get("FailedBuild"):
+            target = ev.get("ImportPath") or ev.get("FailedBuild") or pkg or "?"
+            if target not in build_failed:
+                build_failed.append(target)
         parent = (tst or "").split("/", 1)[0]
         if parent in ORACLE_TESTS and act == "output":
             output[parent] = (output.get(parent, "") + ev.get("Output", ""))[-3000:]
@@ -111,7 +116,7 @@ def parse_go_test_json(stdout: str) -> dict:
             tests[tst] = act
         elif (not tst) and pkg and act in ("pass", "fail"):
             pkgs[pkg] = act
-    return {"tests": tests, "packages": pkgs,
+    return {"tests": tests, "packages": pkgs, "buildFailed": build_failed,
             "failures": {t: value.strip() for t, value in output.items() if tests.get(t) == "fail"}}
 
 
@@ -196,9 +201,11 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
             rc_ora, out_ora, err_ora = runner(work, "./internal/parkingcheck", race=race)
             parsed_ora = parse_go_test_json(out_ora)
             ora_checks = {name: parsed_ora["tests"].get(name) == "pass" for name in ORACLE_TESTS}
+            build_failed = sorted(set(parsed_leg["buildFailed"]) | set(parsed_ora["buildFailed"]))
 
             checks = {
                 "L0.compliance": True,
+                "L0.compile": not build_failed,
                 "L0.legacyAndSelfTests": legacy_ok,
                 **ora_checks,
             }
@@ -210,6 +217,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
                 "oracleExitCode": rc_ora,
                 "legacyFailedPackages": [k for k, v in parsed_leg["packages"].items() if v == "fail"],
                 "diagnostics": {
+                    "buildFailed": build_failed,
                     "oracleFailures": parsed_ora["failures"],
                     "legacyStderr": err_leg[-1500:] if rc_leg else "",
                     "oracleStderr": err_ora[-1500:] if rc_ora else "",

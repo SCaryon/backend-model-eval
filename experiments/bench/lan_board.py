@@ -26,6 +26,7 @@ TOTALS = ("label", "rank", "score", "maxScore", "fullCount", "ac", "total", "cou
 
 # Only reviewed check identifiers are public. Never forward diagnostic strings.
 CHECKS = {
+    'L0.compile': '全工程编译',
     'L0.compliance': '提交合规性',
     'L0.existingAndSelfTestsWithRace': '原有测试、自测与竞态检测',
     'L0.legacyAndSelfTests': '原有测试与自测',
@@ -216,7 +217,7 @@ def failure_reason(row, details, source):
         return "裁判没有记录具体原因。"
     if "protected" in names and task in ("coupon-chaos", "takeout"):
         return "修改了受保护文件或依赖，未进入测试。"
-    if "build" in names or "compile" in names:
+    if "build" in names or "compile" in names or "L0.compile" in names:
         return "代码编译失败，无法运行测试。"
     benchmark = row.get("benchmark")
     first = benchmark.get("firstFailure", "") if task == "ledger-audit" and isinstance(benchmark, dict) else ""

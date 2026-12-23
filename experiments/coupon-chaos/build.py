@@ -90,7 +90,7 @@ def build(candidate=None):
             "-e", "CGO_ENABLED=0", "-e", "GOTOOLCHAIN=local", "-e", "GOMAXPROCS=3",
             images["go"],
             "sh", "-ec",
-            "cd /tmp; mkdir build; cd build; tar xf -; go build -buildvcs=false -mod=vendor -trimpath -o /tmp/server ./cmd/server; cat /tmp/server",
+            "cd /tmp; mkdir build; cd build; tar xf -; go build -buildvcs=false -mod=vendor -trimpath ./... && go build -buildvcs=false -mod=vendor -trimpath -o /tmp/server ./cmd/server; cat /tmp/server",
         ],
         input=data.getvalue(),
         stdout=subprocess.PIPE,

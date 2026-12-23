@@ -44,7 +44,10 @@ function seal(cwd) {
     files[rel]=hash(dest)
   }
   fs.renameSync(target,join(out,'submission'))
-  write(join(out,'files.json'),files)
+  const ordered = Object.create(null)
+  for (const k of Object.keys(files).sort()) ordered[k] = files[k]
+  write(join(out,'files.json'),ordered)
+  return sha(JSON.stringify(ordered))
 }
 
 async function answer() {
@@ -57,7 +60,7 @@ async function answer() {
   const args={...client,key,model,effort,promptHash:job.promptHash}
   const sessionInfo=launchAnswer(args,[{key,archive:path,fingerprint:starterSha256}],undefined,job.suffix)
   const {cwd,child,session,receipt,dispose}=sessionInfo
-  const meta={...initial(model),provider,key,effort,started:stamp()}
+  const meta={...initial(model),provider,key,effort,run:receipt.run,started:stamp()}
   const start=Date.now()
   const closed=new Promise(ok=>{
     child.once('error',e=>{meta.failures.push(category(e.message));ok(-1)})
@@ -92,7 +95,7 @@ async function answer() {
     meta.sealed=false
     if (delivered) {
       try {
-        seal(cwd)
+        meta.filesHash = seal(cwd)
         meta.sealed=true
       } catch {
         meta.failures.push('submission-seal-failed')

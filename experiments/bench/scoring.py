@@ -5,7 +5,24 @@ import hashlib
 from pathlib import Path
 
 MAX_SCORE = 100
-SCORING_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+SCORING_FILES = (
+    "scoring.py",
+    "judging.py",
+    "ledger_review.py",
+    "registry.py",
+    "ten_archive.py",
+    "ten_service.py",
+)
+
+
+def compute_scoring_sha(bench_dir: Path | None = None) -> str:
+    """Digest all scoring and judge adapter modules so any rule or adapter change isolates the board."""
+    base = bench_dir or Path(__file__).resolve().parent
+    parts = [f"{name}:{hashlib.sha256((base / name).read_bytes()).hexdigest()}" for name in SCORING_FILES]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+SCORING_SHA = compute_scoring_sha()
 
 # Verified raw scores achieved by completely unmodified starter repositories.
 # Final ability score maps [baseline, 100] -> [0, 100] so zero-edit submissions always score 0.
@@ -280,10 +297,24 @@ def _score_raft(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
+def _parking_compile_failed(report: dict) -> bool:
+    checks = report.get("checks") or {}
+    if checks.get("L0.compile") is False:
+        return True
+    diag = report.get("diagnostics") or {}
+    if diag.get("buildFailed"):
+        return True
+    for k in ("legacyStderr", "oracleStderr"):
+        txt = str(diag.get(k, ""))
+        if "[build failed]" in txt or "build failed" in txt:
+            return True
+    return False
+
+
 def _score_parking(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False:
-        return 0, [{"name": "compliance", "title": "合规与边界检查", "score": 0, "max": MAX_SCORE}]
+    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or _parking_compile_failed(report):
+        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
     if "L0.legacyAndSelfTests" not in checks and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     reg_pts = 16 if checks.get("L0.legacyAndSelfTests") else 0
@@ -304,8 +335,10 @@ def _score_service(
     self_weights: tuple[int, int, int],
 ) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if _has_violations(report) or checks.get("protected") is False or checks.get("build") is False:
-        return 0, [{"name": "build", "title": "交付合规与离线编译", "score": 0, "max": MAX_SCORE}]
+    diag_self = (report.get("diagnostics") or {}).get("self")
+    self_build_failed = isinstance(diag_self, dict) and bool(diag_self.get("buildFailed"))
+    if _has_violations(report) or checks.get("protected") is False or checks.get("build") is False or checks.get("compile") is False or self_build_failed:
+        return 0, [{"name": "build", "title": "交付合规与全工程编译", "score": 0, "max": MAX_SCORE}]
     if not any(k.startswith("basic.") for k in checks) and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     breakdown = []

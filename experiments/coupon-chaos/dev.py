@@ -37,7 +37,7 @@ def test(root):
                 "-e", "REDIS_URL=redis://cache:6379",
                 "-e", "GOPROXY=off", "-e", "GOTOOLCHAIN=local", "-e", "GOMAXPROCS=3", "-e", "HOME=/tmp",
                 images["go"],
-                "sh", "-ec", "cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s ./...",
+                "sh", "-ec", "cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s -json ./...",
             ],
             input=raw.getvalue(),
             check=True,

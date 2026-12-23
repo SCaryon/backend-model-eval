@@ -100,7 +100,12 @@ def render(out,plan,rows,finished=False):
             for name,text in (("grade.json","逐项验收"),("files.json","代码摘要"),("attempt.json","运行记录")):
                 if (out/jid/name).is_file():
                     proof.append(f'<a href="{jid}/{name}">{text}</a>')
-            breakdown_txt = " · ".join(f'{b["title"]} {b["score"]}/{b["max"]}' for b in (r.get("scoreBreakdown") or []))
+            breakdown_parts = [f'{b["title"]} {b["score"]}/{b["max"]}' for b in (r.get("scoreBreakdown") or [])]
+            if isinstance(r.get("baselineScore"), int) and r["baselineScore"] > 0 and isinstance(r.get("rawScore"), int):
+                breakdown_parts.append(
+                    f'原始分 {r["rawScore"]}/100，扣除起始基线 {r["baselineScore"]} 分 → 能力分 {item_score(r)}/100'
+                )
+            breakdown_txt = " · ".join(breakdown_parts)
             explanation=r.get("error") or (r.get("benchmark") or {}).get("firstFailure") or " / ".join(r.get("failed",[]))
             info=escape(" · ".join(x for x in (metrics(r), breakdown_txt) if x))
             details.append(f'<article id="{jid}"><strong>{display} · {NAMES[r["key"]]}　{title}</strong>'

@@ -42,7 +42,7 @@ def build(candidate=None):
    if n.startswith('/') or '..' in Path(n).parts:raise ValueError(n)
    f=tarfile.TarInfo(n);f.size=len(b)
    archive.addfile(f,io.BytesIO(b))
- r=subprocess.run(['docker','run','--rm','--pull=never','-i','--network','none','--user','65532','--cap-drop','ALL','--security-opt','no-new-privileges','--read-only','--cpus','3','--memory','1500m','--pids-limit','150','--tmpfs','/tmp:rw,exec,nosuid,size=1000m,mode=1777','-e','HOME=/tmp','-e','GOCACHE=/tmp/cache','-e','GOPROXY=off','-e','CGO_ENABLED=0','-e','GOTOOLCHAIN=local','-e','GOMAXPROCS=3',images['go'],'sh','-ec','cd /tmp; mkdir build; cd build; tar xf -; go build -buildvcs=false -mod=vendor -trimpath -o /tmp/server ./cmd/server; cat /tmp/server'],input=data.getvalue(),stdout=subprocess.PIPE,check=True,timeout=300)
+ r=subprocess.run(['docker','run','--rm','--pull=never','-i','--network','none','--user','65532','--cap-drop','ALL','--security-opt','no-new-privileges','--read-only','--cpus','3','--memory','1500m','--pids-limit','150','--tmpfs','/tmp:rw,exec,nosuid,size=1000m,mode=1777','-e','HOME=/tmp','-e','GOCACHE=/tmp/cache','-e','GOPROXY=off','-e','CGO_ENABLED=0','-e','GOTOOLCHAIN=local','-e','GOMAXPROCS=3',images['go'],'sh','-ec','cd /tmp; mkdir build; cd build; tar xf -; go build -buildvcs=false -mod=vendor -trimpath ./... && go build -buildvcs=false -mod=vendor -trimpath -o /tmp/server ./cmd/server; cat /tmp/server'],input=data.getvalue(),stdout=subprocess.PIPE,check=True,timeout=300)
  if not r.stdout.startswith(b'\x7fELF'):raise ValueError('missing binary')
  binary=out/'server';binary.write_bytes(r.stdout)
  print('built',binary,hashlib.sha256(r.stdout).hexdigest(),flush=True)

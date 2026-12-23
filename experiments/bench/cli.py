@@ -167,6 +167,9 @@ def make_plan(args):
 
 def timing_info(meta):
     values={"ms":meta["elapsedMs"],"identity":meta["identity"]}
+    for k in ("run", "filesHash"):
+        if meta.get(k):
+            values[k] = meta[k]
     if meta.get("provider")=="opencode":
         values.update({k:meta[k] for k in ("variant","usage","estimatedCny","requests","observedModels")})
     return values
@@ -199,6 +202,8 @@ def prepare(args, plan, job, dest, clients):
         source = args.source.resolve()
         if args.action == "replay":
             original = source/job["id"]
+            orig_files = read(original/"files.json")
+            orig_files_hash = sha(json.dumps(orig_files, sort_keys=True, separators=(",", ":")).encode())
             if (original/"attempt.json").exists():
                 meta = read(original/"attempt.json")
                 if not meta["usable"]:
@@ -206,6 +211,9 @@ def prepare(args, plan, job, dest, clients):
                 expected_provider, sep, expected_model = job["label"].partition(":")
                 if not sep or meta.get("provider") != expected_provider or meta.get("key") != key:
                     raise ValueError("原客户端记录与计划中的渠道或题号不符")
+                if meta.get("filesHash") and meta["filesHash"] != orig_files_hash:
+                    raise ValueError("原客户端记录与封存交付文件摘要不符")
+                req = None
                 if (original/"request.json").exists():
                     req = read(original/"request.json")
                     full = ten.frozen(key)
@@ -216,6 +224,18 @@ def prepare(args, plan, job, dest, clients):
                     if expected_provider != "opencode":
                         if req.get("model") != expected_model or req.get("effort") != plan.get("effort"):
                             raise ValueError("原请求记录与计划型号或档位不符")
+                    if meta.get("run") and req.get("run") and meta["run"] != req["run"]:
+                        raise ValueError("原客户端记录与原请求运行编号不符")
+                if (source/"scores.json").is_file():
+                    orig_scores = read(source/"scores.json")
+                    orig_entry = next((e for e in orig_scores.get("entries", []) if e.get("id") == job["id"]), None)
+                    if orig_entry:
+                        if isinstance(orig_entry.get("ms"), int) and meta.get("elapsedMs") != orig_entry["ms"]:
+                            raise ValueError("原客户端耗时与归档成绩记录不符")
+                        if orig_entry.get("run") and meta.get("run") != orig_entry["run"]:
+                            raise ValueError("原客户端运行编号与归档成绩记录不符")
+                        if orig_entry.get("filesHash") and orig_files_hash != orig_entry["filesHash"]:
+                            raise ValueError("原交付摘要与归档成绩记录不符")
                 if expected_provider == "opencode":
                     spec = plan["opencode"][job["label"]]
                     if (any(meta.get(k) != v for k, v in spec.items())
@@ -231,7 +251,7 @@ def prepare(args, plan, job, dest, clients):
             elif plan.get("origin") == "run":
                 raise RuntimeError("缺少原始客户端记录，未计入复验")
             source = original/"submission"
-            if file_tree(source) != read(original/"files.json"):
+            if file_tree(source) != orig_files:
                 raise ValueError("原交付摘要不符")
         initial = file_tree(source)
         shutil.copytree(source,sub,symlinks=True,ignore=shutil.ignore_patterns(".git"))

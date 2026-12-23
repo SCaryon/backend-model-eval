@@ -122,7 +122,7 @@ def save_workspace(work, dest, initial=None):
             raise ValueError("copy")
         stage.rename(dest/("draft" if draft else "submission"))
     write(dest/("draft-files.json" if draft else "files.json"),files)
-    return True
+    return sha(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
 
 
 def answer(work, text, dest, key, starter, p, client):
@@ -206,7 +206,7 @@ def answer(work, text, dest, key, starter, p, client):
     meta["eventsHash"] = sha(log.read_bytes())
     if meta["usable"]:
         try:
-            save_workspace(work,dest)
+            meta["filesHash"] = save_workspace(work,dest)
         except (ValueError,OSError):
             meta["usable"] = False
             meta["failures"].append("invalid-submission")
@@ -216,7 +216,7 @@ def answer(work, text, dest, key, starter, p, client):
           and not meta.get("timeout") and not meta["reroutes"]):
         # The container has exited, but launch() still owns the mounted workspace.
         try:
-            meta["draftSaved"] = save_workspace(work,dest,initial)
+            meta["draftSaved"] = bool(save_workspace(work,dest,initial))
         except (ValueError,OSError):
             meta["draftSaved"] = False
             meta["draftError"] = "copy-failed"

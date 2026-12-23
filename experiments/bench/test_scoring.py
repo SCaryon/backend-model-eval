@@ -19,7 +19,7 @@ import opencode_meter as m
 import opencode_runner as oc
 import providers
 import scoreboard
-from scoring import MAX_SCORE, SCORING_SHA, STARTER_BASELINES, raw_score_report, score_detail, score_report
+from scoring import MAX_SCORE, SCORING_FILES, SCORING_SHA, STARTER_BASELINES, compute_scoring_sha, raw_score_report, score_detail, score_report
 import ten
 
 
@@ -177,6 +177,15 @@ class ScoringTests(unittest.TestCase):
             },
         })
         self.assertEqual((p["rawScore"], p["score"]), (86, 83))
+        # csms-parking: unused/extra business package compile failure MUST score 0 even if some oracle tests passed
+        self.assertEqual(score_report("csms-parking", {
+            "compliant": True, "passed": False, "points": 2,
+            "checks": {
+                "L0.compliance": True, "L0.compile": False, "L0.legacyAndSelfTests": False,
+                "TestL1_YAMLConfigValidation": True, "TestL1_WithinGraceNoParkingCharge": True,
+            },
+            "diagnostics": {"buildFailed": ["github.com/wolffseb/cli-cpms/internal/broken"]},
+        })[0], 0)
 
     def test_service_interruption_and_independent_performance_scoring(self):
         # Protected file violation on coupon-chaos -> 0 and not misclassified as compile error
@@ -268,6 +277,57 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual({x["name"]: x["score"] for x in c_bd}["performance_latency"], 0)
         self.assertEqual(c_slow, 93)
 
+        # Service unused-package compile failure (detected in self phase) MUST score 0
+        self.assertEqual(score_report("takeout", {
+            "passed": False,
+            "checks": dict(full_takeout_checks, compile=False, **{"self.race": False}),
+            "diagnostics": {"self": {"buildFailed": True, "hasExecutedTests": False}},
+        })[0], 0)
+        self.assertEqual(score_report("coupon-chaos", {
+            "passed": False,
+            "checks": dict(c_full, compile=False, **{"self.race": False}),
+            "diagnostics": {"self": {"buildFailed": True, "hasExecutedTests": False}},
+        })[0], 0)
+
+    def test_service_empty_test_file_and_build_fail_log_parser(self):
+        # Load parse_self_test_log directly from ten_service.py without triggering its CLI body
+        source = (Path(__file__).resolve().parent / "ten_service.py").read_text()
+        ns = {"json": json}
+        fn_src = source[source.index("def parse_self_test_log"):source.index("\n\ndef finish():")]
+        exec(fn_src, ns)
+        parse_log = ns["parse_self_test_log"]
+
+        # 1) Empty `package main` *_test.go -> `[no tests to run]` -> MUST NOT count as executed tests
+        empty_json = "\n".join([
+            json.dumps({"Action": "output", "Package": "demo/cmd/server", "Output": "testing: warning: no tests to run\n"}),
+            json.dumps({"Action": "output", "Package": "demo/cmd/server", "Output": "PASS\n"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server"}),
+        ])
+        r_empty = parse_log(empty_json)
+        self.assertFalse(r_empty["buildFailed"])
+        self.assertFalse(r_empty["hasExecutedTests"])
+        self.assertEqual(r_empty["passedTests"], 0)
+
+        # 2) Unused business package compile failure -> buildFailed=True
+        broken_json = "\n".join([
+            json.dumps({"Action": "build-fail", "ImportPath": "demo/internal/broken"}),
+            json.dumps({"Action": "fail", "Package": "demo/internal/broken", "FailedBuild": "demo/internal/broken"}),
+        ])
+        r_broken = parse_log(broken_json)
+        self.assertTrue(r_broken["buildFailed"])
+        self.assertFalse(r_broken["hasExecutedTests"])
+
+        # 3) Real executed & passing test -> hasExecutedTests=True
+        real_json = "\n".join([
+            json.dumps({"Action": "run", "Package": "demo/cmd/server", "Test": "TestOrderFlow"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server", "Test": "TestOrderFlow"}),
+            json.dumps({"Action": "pass", "Package": "demo/cmd/server"}),
+        ])
+        r_real = parse_log(real_json)
+        self.assertFalse(r_real["buildFailed"])
+        self.assertTrue(r_real["hasExecutedTests"])
+        self.assertEqual(r_real["passedTests"], 1)
+
     def test_split_move_and_B_compile_failures_always_score_zero(self):
         split_checks = {"protected": True, "compile": True, "orders.tests": True, "stock.tests": True, "dispatch.tests": True}
         for i in range(1, 4):
@@ -343,6 +403,32 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual(pub["scoringSha256"], SCORING_SHA)
             self.assertEqual([s["label"] for s in pub["standings"]], ["codex:a@medium"])
 
+        # Modifying any judge adapter (e.g. ten_archive.py) MUST change compute_scoring_sha
+        with tempfile.TemporaryDirectory() as td:
+            copy_dir = Path(td)
+            bench_dir = Path(__file__).resolve().parent
+            for fname in SCORING_FILES:
+                shutil.copyfile(bench_dir / fname, copy_dir / fname)
+            self.assertEqual(compute_scoring_sha(copy_dir), SCORING_SHA)
+            (copy_dir / "ten_archive.py").write_text((copy_dir / "ten_archive.py").read_text() + "\n# adapter change\n")
+            self.assertNotEqual(compute_scoring_sha(copy_dir), SCORING_SHA)
+
+    def test_scoreboard_explains_baseline_normalization(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            plan = {"mode": "run", "tasks": {"B": {}}, "scoringSha256": SCORING_SHA}
+            entries = [{
+                "id": "job-01", "key": "B", "label": "codex:demo", "status": "FAIL",
+                "score": 0, "rawScore": 72, "baselineScore": 72, "ms": 1000,
+                "scoreBreakdown": [
+                    {"name": "regression", "title": "原业务回归测试", "score": 16, "max": 16},
+                    {"name": "cases", "title": "隐藏协议回放与对账用例（8/12）", "score": 56, "max": 84},
+                ],
+            }]
+            scoreboard.render(out, plan, entries, finished=True)
+            html = (out / "index.html").read_text()
+            self.assertIn("原始分 72/100，扣除起始基线 72 分 → 能力分 0/100", html)
+
     def test_replay_rejects_model_swap_and_ledger_tier_drift(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -385,8 +471,34 @@ class ScoringTests(unittest.TestCase):
                 return {"status": "FAIL", "score": 73, "rawScore": 73, "baselineScore": 0, "points": 0}
             with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_judge):
                 rc2 = cli.main(["replay", str(src), "--out", str(root / "re2")])
-            self.assertEqual(rc2, 2)
-            self.assertFalse(read(root / "re2/scores.json")["entries"][0]["matches"])
+            # 3) Same-model replay swap: 30s run replaced with another 3ms attempt -> MUST reject
+            write(src / "scores.json", {
+                "mode": "run", "bankSha256": ten.BANK_SHA, "scoringSha256": SCORING_SHA, "finished": True,
+                "entries": [{"id": "job-01", "key": "ledger-audit", "label": "codex:model-a",
+                             "ms": 30000, "run": "run-30s", "filesHash": hashlib.sha256(json.dumps(file_tree(sub), sort_keys=True, separators=(",", ":")).encode()).hexdigest()}],
+            })
+            # 3a) Different filesHash in attempt.json
+            write(job / "attempt.json", {
+                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
+                "effort": "medium", "usable": True, "elapsedMs": 3, "identity": "matched",
+                "run": "run-3ms", "filesHash": "f" * 64,
+            })
+            with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
+                rc3 = cli.main(["replay", str(src), "--out", str(root / "re3")])
+            self.assertEqual(rc3, 2)
+            self.assertEqual(read(root / "re3/scores.json")["entries"][0]["status"], "INVALID")
+
+            # 3b) Even if filesHash is forged to match, ms/run mismatch against archived scores.json is caught
+            real_fh = hashlib.sha256(json.dumps(file_tree(sub), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            write(job / "attempt.json", {
+                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
+                "effort": "medium", "usable": True, "elapsedMs": 3, "identity": "matched",
+                "run": "run-3ms", "filesHash": real_fh,
+            })
+            with patch.object(cli, "check_system", return_value={}), patch.object(providers, "client", side_effect=AssertionError):
+                rc4 = cli.main(["replay", str(src), "--out", str(root / "re4")])
+            self.assertEqual(rc4, 2)
+            self.assertEqual(read(root / "re4/scores.json")["entries"][0]["status"], "INVALID")
 
     def test_opencode_container_allows_local_bash_and_cgo(self):
         cfg = oc.config(m.profile("opencode:bailian/qwen4-max", None, None))
