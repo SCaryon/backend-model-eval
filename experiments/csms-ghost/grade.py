@@ -80,7 +80,7 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             vendor_hashes.append(f"{rel}:{sha256_bytes(p.read_bytes())}")
         elif not rel.startswith("internal/") and rel not in manifest["protected"]:
             violations.append(f"outside_internal:{rel}")
-        elif rel.startswith("internal/") and rel not in original and not rel.endswith("_test.go"):
+        elif rel.startswith("internal/") and rel not in original and not rel.endswith(".go"):
             violations.append(f"unexpected_internal_file:{rel}")
 
     if len(vendor_hashes) != manifest["vendorFileCount"] or sha256_bytes("\n".join(vendor_hashes).encode()) != manifest["vendorTreeSha256"]:

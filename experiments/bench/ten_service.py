@@ -20,10 +20,10 @@ def finish():
     write(d/'native.json',result)
     print('end',gates,flush=True)
     sys.exit(0)
-def rejected(reason):
+def rejected(reason, check='build'):
     print('build rejected',reason)
-    checks['build']=False
-    diagnostics['build']=reason
+    checks[check]=False
+    diagnostics[check]=reason
     finish()
 def phase(name):
     dest=d/(name+'.json')
@@ -66,7 +66,7 @@ except subprocess.CalledProcessError as exc:
 except (ValueError,FileNotFoundError) as exc:
     if isinstance(exc,FileNotFoundError) and not str(exc.filename).startswith(str(submission)+'/'):raise
     audit.append(str(exc).replace(str(submission)+'/','')[:160])
-    rejected('交付检查未通过')
+    rejected('交付检查未通过', 'protected')
 checks['build']=True
 checks['README']=(submission/'README.md').is_file() and bool((submission/'README.md').read_bytes().strip())
 checks['tests']=any('vendor' not in p.relative_to(submission).parts for p in submission.rglob('*_test.go'))

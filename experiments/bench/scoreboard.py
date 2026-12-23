@@ -9,21 +9,31 @@ STATES = {"WAIT":"等待或开发中","JUDGE":"验收中","INVALID":"无效","AC
 TITLES = {"calibrate":"参考实现校准 · 无模型成绩","grade":"单份交付验收","run":"模型评测"}
 
 
+def item_score(row):
+    if isinstance(row.get("score"), int):
+        return row["score"]
+    return 100 if row.get("status") == "AC" else 0
+
+
 def standings(groups):
-    """Only an accepted answer contributes time. Equal scores share a place."""
+    """Rank by total 0-100 score descending, then elapsed ms of scored tasks ascending."""
     scores = []
     for label, items in groups.items():
-        accepted = [r for r in items if r["status"] == "AC"]
-        counted = len(accepted) + sum(r["status"] == "FAIL" for r in items)
-        timed = all(isinstance(r.get("ms"), int) and r["ms"] >= 0 for r in accepted)
-        scores.append(dict(label=label, total=len(items), ac=len(accepted), counted=counted,
+        graded = [r for r in items if r["status"] in ("AC", "FAIL")]
+        accepted = [r for r in graded if r["status"] == "AC"]
+        total_score = sum(item_score(r) for r in graded)
+        scored_items = [r for r in graded if item_score(r) > 0]
+        timed = all(isinstance(r.get("ms"), int) and r["ms"] >= 0 for r in scored_items)
+        scores.append(dict(label=label, total=len(items), score=total_score, maxScore=len(items) * 100,
+                           fullCount=sum(item_score(r) == 100 for r in graded),
+                           ac=len(accepted), counted=len(graded),
                            invalid=sum(r["status"] == "INVALID" for r in items),
-                           penaltyMs=sum(r["ms"] for r in accepted) if timed else None))
+                           penaltyMs=sum(r["ms"] for r in scored_items) if timed else None))
     # Standalone grades and reference calibrations have no original development clock.
     # Never give an entry missing a time an artificial zero-second advantage.
-    untimed = {s["ac"] for s in scores if s["penaltyMs"] is None}
+    untimed = {s["score"] for s in scores if s["penaltyMs"] is None}
     def key(s):
-        return (not s["counted"], -s["ac"], 0 if s["ac"] in untimed else s["penaltyMs"])
+        return (not s["counted"], -s["score"], 0 if s["score"] in untimed else s["penaltyMs"])
     scores.sort(key=lambda s: (key(s), s["label"]))
     for i, score in enumerate(scores):
         tied = i > 0 and key(scores[i-1]) == key(score)
@@ -72,24 +82,30 @@ def render(out,plan,rows,finished=False):
         display = escape(label)
         if effort and ":" in label:
             display += " · " + escape(effort)
-        elapsed = clock(score["penaltyMs"]) if score["ac"] and score["penaltyMs"] is not None else "—"
+        elapsed = clock(score["penaltyMs"]) if score["score"] and score["penaltyMs"] is not None else "—"
         cells=[]
         for r in items:
             jid=r["id"]
             state=r["status"]
-            value=f" {r['points']}/{TASKS[r['key']]}" if "points" in r else ""
-            title=STATES[state]+value
+            if state in ("AC", "FAIL"):
+                pts = item_score(r)
+                css = "AC" if pts == 100 else ("PART" if pts > 0 else "FAIL")
+                title = f"{pts} / 100"
+            else:
+                css = state
+                title = STATES[state]
             duration = f'<br><small>{clock(r["ms"])}</small>' if "ms" in r else ""
-            cells.append(f'<td><a class="{state}" href="#{jid}">{title}{duration}</a></td>')
+            cells.append(f'<td><a class="{css}" href="#{jid}">{title}{duration}</a></td>')
             proof=[]
             for name,text in (("grade.json","逐项验收"),("files.json","代码摘要"),("attempt.json","运行记录")):
                 if (out/jid/name).is_file():
                     proof.append(f'<a href="{jid}/{name}">{text}</a>')
+            breakdown_txt = " · ".join(f'{b["title"]} {b["score"]}/{b["max"]}' for b in (r.get("scoreBreakdown") or []))
             explanation=r.get("error") or (r.get("benchmark") or {}).get("firstFailure") or " / ".join(r.get("failed",[]))
-            info=escape(metrics(r))
+            info=escape(" · ".join(x for x in (metrics(r), breakdown_txt) if x))
             details.append(f'<article id="{jid}"><strong>{display} · {NAMES[r["key"]]}　{title}</strong>'
                            f'<div>{info}</div><div>{escape(explanation)}</div>{"　".join(proof)}</article>')
-        table.append(f'<tr><td>{rank or "—"}</td><th>{display}</th><td>{count(items)}/{len(items)}</td><td>{elapsed}</td>{"".join(cells)}</tr>')
+        table.append(f'<tr><td>{rank or "—"}</td><th>{display}</th><td>{score["score"]}/{score["maxScore"]}</td><td>{elapsed}</td>{"".join(cells)}</tr>')
     write(out/"scores.json",{"mode":plan["mode"],"bankSha256":plan.get("bankSha256"),"finished":finished,"standings":scores,"entries":rows})
     origin=plan.get("origin",plan["mode"])
     heading=("离线复验 · " if plan["mode"]=="replay" else "")+TITLES[origin]
@@ -104,16 +120,16 @@ header{{background:#112d3b;color:white}}h1{{font-size:24px;margin:0}}p{{margin:6
 section{{overflow:auto}}table{{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left}}
 td,th{{padding:11px 9px;border-bottom:1px solid #e6edf0}}a{{color:#096382}}
 td a{{display:inline-block;text-decoration:none;background:#e9eff4;color:#496377;font-weight:600;padding:4px 9px;border-radius:6px}}
-.AC{{color:#066045;background:#def6ed}}.FAIL{{color:#913a1b;background:#ffe9dd}}.INVALID{{color:#704408;background:#fff1c7}}
+.AC{{color:#066045;background:#def6ed}}.PART{{color:#0c4a6e;background:#e0f2fe}}.FAIL{{color:#913a1b;background:#ffe9dd}}.INVALID{{color:#704408;background:#fff1c7}}
 article{{overflow-wrap:anywhere}}article:target{{border-color:#207db0}}article div,small{{color:#526b7b}}
 input{{font:inherit;padding:5px 10px;border:1px solid #cad6e0;border-radius:7px}}
 @media(max-width:680px){{body{{margin:12px auto;padding:0 8px}}section,article,header{{padding:13px}}}}</style></head>
 <body><header><h1>{heading}</h1><p>{summary} · {escape(plan.get("effort") or "离线")} · {"已完成" if finished else "运行中"}</p></header>
 <section><label>筛选 <input type="search" placeholder="模型或客户端" oninput="for (const r of document.querySelectorAll('tbody tr')) r.hidden=!r.cells[1].innerText.toLowerCase().includes(this.value.toLowerCase())"></label>
-<table><thead><tr><th>{"名次" if finished else "暂列"}</th><th>参评项</th><th>AC</th><th>AC 总用时</th>{columns}</tr></thead><tbody>{''.join(table)}</tbody></table>
-<p>有一份有效判定即排名。先比 AC 题数，同 AC 比通过题的累计开发用时，按毫秒升序。两项相同或同分组缺少计时则并列。未通过、无效、排队和验收均不计时。</p>
-<p>点击题格查看验收详情。各题档位独立，AC 按各题交付条件判定。</p>
-<small>对账三档还需峰值结果正确。磁盘 KV 一档即满足基础交付。Raft 和充电串单需通过全部关卡。</small></section>
+<table><thead><tr><th>{"名次" if finished else "暂列"}</th><th>参评项</th><th>总分</th><th>有效用时</th>{columns}</tr></thead><tbody>{''.join(table)}</tbody></table>
+<p>每题满分 100 分，有一份有效判定即排名。先按总分降序排列，同分按得分题的累计开发毫秒升序排列；两项相同或同分组缺少计时则并列。0 分、无效、排队和验收均不计时。</p>
+<p>点击题格查看各维度得分拆解与验收详情。</p>
+<small>合规/编译未过计 0 分；部分通过按各题细分测试与性能档位折算 1–99 分；全项达标计 100 分。</small></section>
 <p><a href="plan.json">发题计划</a>　<a href="scores.json">全部结果</a></p>{''.join(details)}</body></html>"""
     tmp=out/"index.html.tmp"
     tmp.write_text(page,encoding="utf-8")

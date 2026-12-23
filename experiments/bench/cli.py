@@ -238,7 +238,8 @@ def batch(args, plan, clients):
         row.update(values)
         write(out/row["id"]/"status.json",row)
         refresh()
-        print(row["label"],row["key"],row["status"],row.get("points",""),row.get("error",""),flush=True)
+        score_text = f"{row['score']}/100" if "score" in row else row.get("points","")
+        print(row["label"],row["key"],row["status"],score_text,row.get("error",""),flush=True)
     def grade_one(job):
         dest = out/job["id"]
         verify_launcher(plan)
@@ -247,7 +248,7 @@ def batch(args, plan, clients):
         if args.action=="replay":
             old = read(args.source/job["id"]/"grade.json")
             new = read(dest/"grade.json")
-            result["matches"] = all(old.get(k)==new.get(k) for k in ("passed","level","tier","points","maximum","checks","reviewEvidence"))
+            result["matches"] = all(old.get(k)==new.get(k) for k in ("passed","score","level","tier","points","maximum","checks","reviewEvidence"))
         return result
     with ThreadPoolExecutor(plan["jobs"] if args.action=="run" else 1) as dev, ThreadPoolExecutor(1) as scoring:
         todo={}
