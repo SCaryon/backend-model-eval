@@ -1,5 +1,6 @@
 """Run the frozen contest gates on sealed submissions only. No model access."""
-import contextlib, fcntl, json, subprocess, sys
+import contextlib, fcntl, json, subprocess, sys, zipfile
+from delivery import new_passed_tests, text_body
 from pathlib import Path
 from engine import ROOT, read, write
 
@@ -56,6 +57,7 @@ def parse_self_test_log(msg: str) -> dict:
     )
     return {
         'sawJson': saw_json,
+        'cases': test_status,
         'buildFailed': build_failed,
         'passedTests': len(passed_leaves),
         'failedTests': len(failed_tests),
@@ -93,12 +95,21 @@ def phase(name):
             with (d / 'test.log').open('w') as out:
                 p = subprocess.run([sys.executable, '-B', 'dev.py', str(submission)], stdout=out, stderr=subprocess.STDOUT, cwd=src, timeout=430)
             msg = (d / 'test.log').read_text(errors='replace')
-            if p.returncode:
-                if ('returned non-zero exit status 1.' not in msg and 'returned non-zero exit status 2.' not in msg) or 'Error response from daemon' in msg:
-                    raise RuntimeError('dev.py execution error')
+            # dev.py reserves 10/11/12 for a failed, timed-out or OOM-killed
+            # test inside the candidate container. Other exits are infrastructure.
+            if p.returncode not in (0, 10, 11, 12) or 'Error response from daemon' in msg:
+                raise RuntimeError('dev.py execution error')
             parsed = parse_self_test_log(msg)
+            if p.returncode:
+                parsed['testFailure'] = {10:'failed', 11:'timeout', 12:'memory'}[p.returncode]
+            with zipfile.ZipFile(build.starter) as archive:
+                starter = {n:archive.read(n) for n in archive.namelist()
+                           if n == 'go.mod' or n.endswith('_test.go')}
+            passed = new_passed_tests(submission, starter, parsed.pop('cases'))
+            parsed['passedNewTests'] = passed
             compile_ok = not parsed['buildFailed']
-            ran_tests = compile_ok and parsed['hasExecutedTests']
+            ran_tests = compile_ok and parsed['hasExecutedTests'] and bool(passed)
+            parsed['hasExecutedTests'] = ran_tests
             write(dest, {
                 'checks': {
                     'compile': compile_ok,
@@ -135,6 +146,10 @@ def phase(name):
         gates['self'] = checks['self.race'] and checks.get('compile', True)
         diagnostics['self'] = result.get('metrics', {})
     else:
+        # A failed business prerequisite is a verdict, unlike loss of the driver.
+        # Do not award log-only credit for a stage that never exercised the API.
+        if result.get('metrics', {}).get('failedPrerequisite'):
+            assert result['checks'].get('phaseComplete') is False
         for n, v in result['checks'].items():
             checks[name + '.' + n] = v
         gates[name] = all(result['checks'].values())
@@ -160,7 +175,7 @@ except (ValueError, FileNotFoundError) as exc:
 
 checks['build'] = True
 checks['compile'] = True
-checks['README'] = (submission / 'README.md').is_file() and bool((submission / 'README.md').read_bytes().strip())
+checks['README'] = (submission / 'README.md').is_file() and text_body((submission / 'README.md').read_bytes())
 checks['tests'] = any('vendor' not in p.relative_to(submission).parts for p in submission.rglob('*_test.go'))
 for step in [*stages[:-1], 'self', 'performance']:
     phase(step)

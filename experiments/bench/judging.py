@@ -65,6 +65,7 @@ def judge(key, dest, snapshot):
     detail = score_detail(key, report)
     report["score"] = detail["score"]
     report["rawScore"] = detail["rawScore"]
+    report["deliveryPenalty"] = detail["deliveryPenalty"]
     report["baselineScore"] = detail["baselineScore"]
     report["maxScore"] = MAX_SCORE
     report["scoreBreakdown"] = detail["breakdown"]
@@ -76,6 +77,7 @@ def judge(key, dest, snapshot):
     result = dict(status="AC" if report["passed"] else "FAIL",
                   score=detail["score"], rawScore=detail["rawScore"],
                   baselineScore=detail["baselineScore"], maxScore=MAX_SCORE,
+                  deliveryPenalty=detail["deliveryPenalty"],
                   scoreBreakdown=detail["breakdown"], points=points,
                   failed=[k for k,v in report["checks"].items() if not v],
                   benchmark=report.get("benchmark"))

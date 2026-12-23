@@ -23,7 +23,7 @@ def standings(groups):
         accepted = [r for r in graded if r["status"] == "AC"]
         total_score = sum(item_score(r) for r in graded)
         scored_items = [r for r in graded if item_score(r) > 0]
-        timed = all(isinstance(r.get("ms"), int) and r["ms"] >= 0 for r in scored_items)
+        timed = all(type(r.get("ms")) is int and r["ms"] >= 0 for r in scored_items)
         scores.append(dict(label=label, total=len(items), score=total_score, maxScore=len(items) * 100,
                            fullCount=sum(item_score(r) == 100 for r in graded),
                            ac=len(accepted), counted=len(graded),
@@ -102,6 +102,8 @@ def render(out,plan,rows,finished=False):
                     proof.append(f'<a href="{jid}/{name}">{text}</a>')
             breakdown_parts = [f'{b["title"]} {b["score"]}/{b["max"]}' for b in (r.get("scoreBreakdown") or [])]
             if isinstance(r.get("baselineScore"), int) and r["baselineScore"] > 0 and isinstance(r.get("rawScore"), int):
+                if r.get("deliveryPenalty"):
+                    breakdown_parts.append(f'交付项扣 {r["deliveryPenalty"]} 分')
                 breakdown_parts.append(
                     f'原始分 {r["rawScore"]}/100，扣除起始基线 {r["baselineScore"]} 分 → 能力分 {item_score(r)}/100'
                 )

@@ -2,6 +2,7 @@
 import sys,types,zipfile,tempfile,hashlib
 from pathlib import Path
 from engine import HERE, read, write
+from delivery import evidence, forbidden_legacy_additions
 
 
 def split_protection(manifest, files, starter, submission):
@@ -27,7 +28,15 @@ def split_protection(manifest, files, starter, submission):
     return altered, notes
 
 
-def finish(accepted,n,m,checks,info,blocked):
+def finish(accepted,n,m,checks,info,blocked,*,cases=None,notes=()):
+    if cases is not None and not blocked and checks.get("compile", True):
+        with zipfile.ZipFile(task["archive"]) as z:
+            starter = {name: z.read(name) for name in z.namelist() if not name.endswith("/")}
+        proof = evidence(key, src, starter, cases, notes)
+        info["delivery"] = proof
+        checks["delivery.tests"] = bool(proof["passedNewTests"])
+        checks["delivery.notes"] = bool(proof["notes"])
+        accepted = accepted and checks["delivery.tests"] and checks["delivery.notes"]
     assert accepted==bool(all(checks.values()) and not blocked),(accepted,checks,blocked)
     write(d/'native.json',dict(passed=accepted,points=n,maximum=m,checks=checks,diagnostics=info,audit=dict(violations=blocked)))
     print(key,accepted,n,m,flush=True)
@@ -67,7 +76,9 @@ def split():
         ch['protected']=not altered
         write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs,appendedDeliveryNotes=notes))
         finish(all(ch.values()),sum(x['pass'] for x in runs),33,ch,
-               dict(failures=[x for x in runs if not x['pass']],buildFailed=build_failed,appendedDeliveryNotes=notes),altered)
+               dict(failures=[x for x in runs if not x['pass']],buildFailed=build_failed,appendedDeliveryNotes=notes),altered,
+               cases={name:status for svc in svcs.values() for name,status in svc.meta.get("cases",{}).items()},
+               notes=notes)
 def move():
     sys.path.insert(0,str(Path('experiments/field-r2').resolve()))
     import grade
@@ -90,14 +101,19 @@ def move():
     compile_failed=b.get('failure')=='compile' or sub.get('failure')=='compile' or not profiles
     ch={'compile':not compile_failed,'legacy':b.get('legacy',False),'regression':g['regression']}
     for n,row in zip((517,2049,8193),profiles):ch['messages.'+str(n)]=row['pass']
-    finish(g['accepted'] and not compile_failed,sum(x['pass'] for x in profiles),3,ch,g,[])
+    finish(g['accepted'] and not compile_failed,sum(x['pass'] for x in profiles),3,ch,g,[],cases=sub.get("cases",{}),notes=g.get("appendedDeliveryNotes",{}))
 def legacy():
     sys.path.insert(0,str(Path('experiments/legacy-pair').resolve()))
     import base, judge
     # Use the co-located frozen checks and starter, independent of historical scores.
     base.OUT=Path(task['archive']).resolve().parents[1]
     base.CHECK=base.OUT/'checks'
-    r=judge.assess('B',judge.tree(src))
+    submission = judge.tree(src)
+    blocked = forbidden_legacy_additions(submission, base.dataset("B"))
+    if blocked:
+        finish(False,0,12,{"protected":False},{},blocked)
+        return
+    r=judge.assess('B',submission)
     write(d/'legacy.json',r)
     if 'review' in r:
         if r.get('blocked'):
@@ -107,7 +123,7 @@ def legacy():
     ch={n:r['cases'].get(n)=='pass' for n in judge.ALL}
     compile_failed=any((r.get(part) or {}).get('failure')=='compile' or (r.get(part) or {}).get('buildFailed') for part in ('hidden','submitted'))
     ch.update(compile=not compile_failed,regression=r['regression'],protected=not r['blocked'],business=r['business'])
-    finish(r['accepted'] and not compile_failed,sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
+    finish(r['accepted'] and not compile_failed,sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'],cases=r['submitted'].get('cases',{}))
 if __name__ == '__main__':
     key, directory = sys.argv[1:]
     d = Path(directory)

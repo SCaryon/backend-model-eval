@@ -1,7 +1,17 @@
 """Isolated black-box judge and deterministic stateful chaos fuzzer for coupon-chaos."""
 import http.client, http.server, json, os, random, socket, sys, threading, time
+from pathlib import Path
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+
+if Path(__file__).parent == Path("/"):
+    from service_checks import CandidateFailure, require, check_hot_reads, stock_value, time_requests
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    try:
+        from service_checks import CandidateFailure, require, check_hot_reads, stock_value, time_requests
+    finally:
+        sys.path.pop(0)
 
 clock = time.monotonic
 lock = threading.Lock()
@@ -19,24 +29,20 @@ release_trap = threading.Event()
 
 
 def allocate_shares(unit_prices, discount):
-    """Exact per-unit payable cents per PRD: expand sorted by SKU, floor share on first N-1, remainder on last."""
-    n = len(unit_prices)
-    if n == 0:
-        return []
+    """First take proportional floors, then allocate the residual from the tail."""
     total = sum(unit_prices)
-    if discount <= 0:
-        return list(unit_prices)
-    shares = []
-    used_disc = 0
-    for i, p in enumerate(unit_prices):
-        if i < n - 1:
-            d = (discount * p) // total
-            used_disc += d
-        else:
-            d = discount - used_disc
-        if d > p:
-            raise ValueError("fixture would give the last item a negative payable amount")
-        shares.append(p - d)
+    if not 0 <= discount <= total or any(p <= 0 for p in unit_prices):
+        raise ValueError("invalid prices or discount")
+    if not total:
+        return []
+    shares = [p - (discount * p // total) for p in unit_prices]
+    residual = sum(shares) - (total - discount)
+    for index in reversed(range(len(shares))):
+        if residual == 0:
+            break
+        credit = min(residual, shares[index])
+        shares[index] -= credit
+        residual -= credit
     return shares
 
 
@@ -128,6 +134,7 @@ def wait(fn, timeout=10.0):
     return False
 
 
+@time_requests(420)
 def call(node, path, body=None, key="", user="u1", merchant="", method=None):
     c = http.client.HTTPConnection(node, 8080, timeout=9)
     try:
@@ -152,20 +159,20 @@ def call(node, path, body=None, key="", user="u1", merchant="", method=None):
 
 
 def init_sku(sku, price, stock, node="a"):
-    assert call(node, "/admin/skus/" + sku, {"price": price, "stock": stock}, method="PUT")[0] == 200
+    require(call(node, "/admin/skus/" + sku, {"price": price, "stock": stock}, method="PUT")[0] == 200, "sku initialization")
 
 
 def init_coupon(code, threshold, discount, quota, node="a"):
-    assert call(
+    require(call(
         node,
         "/admin/coupons/" + code,
         {"threshold": threshold, "discount": discount, "quota": quota},
         method="PUT",
-    )[0] == 200
+    )[0] == 200, "coupon initialization")
 
 
 def get_stock(sku, node="b"):
-    return call(node, "/skus/" + sku)[1].get("stock", -1)
+    return stock_value(*call(node, "/skus/" + sku))
 
 
 def claim_coupon(code, user, node="a"):
@@ -205,13 +212,6 @@ def many(n, fn):
 def signal(cmd):
     print("SIGNAL", cmd, flush=True)
     assert input() == "ok"
-
-
-def redis_count():
-    with socket.create_connection(("cache", 6379), timeout=2) as s:
-        s.sendall(b"INFO stats\r\n")
-        data = s.recv(4096).decode()
-    return int(data.split("total_commands_processed:")[1].split()[0])
 
 
 checks = {}
@@ -254,8 +254,8 @@ def basic():
     st_ok, ord_ok = create_order("u1", "ord1", [("apple", 3)], merchant="M03", coupon_id="u1.C100")
     check("L1.shareAmount", st_ok == 200 and get_order("u1.ord1", "u1")[1].get("amount") == 200 and get_coupon("u1.C100", "u1")[1].get("state") == "locked")
 
-    assert order_act("u1.ord1", "pay", user="u1")[0] in (200, 202)
-    assert wait(lambda: entries("u1.ord1", "paid"))
+    require(order_act("u1.ord1", "pay", user="u1")[0] in (200, 202), "pay order")
+    require(wait(lambda: entries("u1.ord1", "paid")), "downstream or state transition")
     # Auth & privacy redlines
     st_403, err_403 = get_order("u1.ord1", "u2", "b")
     check(
@@ -289,10 +289,10 @@ def basic():
 
     # Reject without prior partial return restores coupon to available; subsequent order can reuse coupon
     init_coupon("CREUSE", 200, 50, 1)
-    assert claim_coupon("CREUSE", "u2")[0] == 200
-    assert create_order("u2", "r1", [("apple", 2)], merchant="M03", coupon_id="u2.CREUSE")[0] == 200
-    assert order_act("u2.r1", "pay", user="u2")[0] in (200, 202)
-    assert wait(lambda: entries("u2.r1", "paid"))
+    require(claim_coupon("CREUSE", "u2")[0] == 200, "claim coupon")
+    require(create_order("u2", "r1", [("apple", 2)], merchant="M03", coupon_id="u2.CREUSE")[0] == 200, "create order")
+    require(order_act("u2.r1", "pay", user="u2")[0] in (200, 202), "pay order")
+    require(wait(lambda: entries("u2.r1", "paid")), "downstream or state transition")
     check(
         "L1.rejectRestoresCoupon",
         order_act("u2.r1", "reject", merchant="M03")[0] == 200
@@ -300,6 +300,41 @@ def basic():
         and get_coupon("u2.CREUSE", "u2")[1].get("state") == "available"
         and create_order("u2", "r2", [("apple", 2)], merchant="M03", coupon_id="u2.CREUSE")[0] == 200,
     )
+
+
+    check("L2.cappedRemainder", capped_remainder())
+
+
+def capped_remainder():
+    # The last item alone cannot absorb the remainder. Refund in reverse
+    # order, checking the ledger after each return, not just its final sum.
+    prices = [100, 100, 1]
+    skus = ["edge_a", "edge_b", "edge_c"]
+    for sku, price in zip(skus, prices):
+        init_sku(sku, price, 1)
+    init_coupon("EDGE", 201, 200, 1)
+    uid, oid = "edge", "edge.tail"
+    if claim_coupon("EDGE", uid)[0] != 200:
+        return False
+    items = [(sku, 1) for sku in reversed(skus)]
+    if create_order(uid, "tail", items, coupon_id="edge.EDGE")[0] != 200:
+        return False
+    if order_act(oid, "pay", user=uid)[0] not in (200, 202):
+        return False
+    if not wait(lambda: entries(oid, "paid")) or amount(oid, "debit") != 1:
+        return False
+    shares = allocate_shares(prices, 200)
+    for i, sku in enumerate(reversed(skus), 1):
+        if order_act(oid, "returns", user=uid, key=sku, items=[(sku, 1)])[0] not in (200, 202):
+            return False
+        if not wait(lambda: len(entries(oid, "refunded")) == i):
+            return False
+        expected = sum(shares[-i:])
+        if (amount(oid, "refund") != expected or
+                sorted(e[2] for e in entries(oid, "refunded")) != sorted(shares[-i:]) or
+                any(e[2] < 0 for e in entries(oid, "refund"))):
+            return False
+    return True
 
 
 class Receipts:
@@ -528,23 +563,23 @@ def chaos():
     # 2. Coupon reuse after timeout/cancel + late payment callback on closed order (must auto-refund, never revive/double-use coupon)
     init_sku("reuse_sku", 200, 4); sku_prices["reuse_sku"] = 200; sku_initial["reuse_sku"] = 4
     init_coupon("CSWAP", 300, 100, 1); coupon_defs["CSWAP"] = (300, 100, 1)
-    assert claim_coupon("CSWAP", "uswap")[0] == 200
+    require(claim_coupon("CSWAP", "uswap")[0] == 200, "claim coupon")
     pending_debits.add("uswap.old")
-    assert create_order("uswap", "old", [("reuse_sku", 2)], coupon_id="uswap.CSWAP", node="a")[0] == 200
+    require(create_order("uswap", "old", [("reuse_sku", 2)], coupon_id="uswap.CSWAP", node="a")[0] == 200, "create order")
     tracked_orders.append("uswap.old")
     all_receipts.created["uswap.old"] = ([("reuse_sku", 2)], "M03", "uswap.CSWAP")
-    assert order_act("uswap.old", "pay", user="uswap", node="b")[0] in (200, 202)
-    assert wait(lambda: any(a[0] == "uswap.old" and a[1] == "debit" for a in attempts))
-    assert order_act("uswap.old", "cancel", user="uswap", node="a")[0] == 200
-    assert wait(lambda: get_order("uswap.old", "uswap")[1].get("state") == "closed" and get_coupon("uswap.CSWAP", "uswap")[1].get("state") == "available", 6)
+    require(order_act("uswap.old", "pay", user="uswap", node="b")[0] in (200, 202), "pay order")
+    require(wait(lambda: any(a[0] == "uswap.old" and a[1] == "debit" for a in attempts)), "downstream or state transition")
+    require(order_act("uswap.old", "cancel", user="uswap", node="a")[0] == 200, "cancel order")
+    require(wait(lambda: get_order("uswap.old", "uswap")[1].get("state") == "closed" and get_coupon("uswap.CSWAP", "uswap")[1].get("state") == "available", 6), "downstream or state transition")
 
     # Immediately reuse the returned coupon on a new order and pay it
     st_new, _ = create_order("uswap", "new", [("reuse_sku", 2)], coupon_id="uswap.CSWAP", node="b")
     tracked_orders.append("uswap.new")
     all_receipts.created["uswap.new"] = ([("reuse_sku", 2)], "M03", "uswap.CSWAP")
-    assert st_new == 200
-    assert order_act("uswap.new", "pay", user="uswap", node="a")[0] in (200, 202)
-    assert wait(lambda: entries("uswap.new", "paid"))
+    require(st_new == 200, "order prerequisite")
+    require(order_act("uswap.new", "pay", user="uswap", node="a")[0] in (200, 202), "pay order")
+    require(wait(lambda: entries("uswap.new", "paid")), "downstream or state transition")
 
     # Late debit confirmation arrives for the OLD closed order!
     with lock:
@@ -568,15 +603,15 @@ def chaos():
         tracked_orders.append(oid)
         all_receipts.created[oid] = ([("fo_sku", 2)], "M03", "")
         all_receipts.returns[oid] = {"ret1": "fo_sku"}
-        assert create_order("ufo", tag_k, [("fo_sku", 2)], node="a")[0] == 200
-        assert order_act(oid, "pay", user="ufo", node="a")[0] in (200, 202)
-        assert wait(lambda: entries(oid, "paid"))
+        require(create_order("ufo", tag_k, [("fo_sku", 2)], node="a")[0] == 200, "create order")
+        require(order_act(oid, "pay", user="ufo", node="a")[0] in (200, 202), "pay order")
+        require(wait(lambda: entries(oid, "paid")), "downstream or state transition")
         signal("pause b")
         trapped.clear(); release_trap.clear()
         trap = (oid, "refund", trap_mode)
         with ThreadPoolExecutor(1) as pool:
             fut = pool.submit(order_act, oid, "returns", "ufo", "ret1", [("fo_sku", 1)], "", "a")
-            assert trapped.wait(7)
+            require(trapped.wait(7), "downstream or state transition")
             signal(op_sig + " a")
             signal("unpause b")
             t0 = clock()
@@ -587,7 +622,7 @@ def chaos():
             if op_sig == "pause":
                 time.sleep(max(0, t0 + 5.0 - clock()))
             signal(("unpause" if op_sig == "pause" else "start") + " a")
-            assert wait(lambda: call("a", "/healthz")[0] == 200, 6)
+            require(wait(lambda: call("a", "/healthz")[0] == 200, 6), "downstream or state transition")
             fut.result()
             ok = wait(lambda: get_order(oid, "ufo", "b")[1].get("refunded") == 150 and len(entries(oid, "refunded")) == 1, 8.0)
             time.sleep(0.5)
@@ -751,12 +786,10 @@ def performance():
 
         a = many(20, send)
         time.sleep(0.18)
-        start_c = redis_count()
         with ThreadPoolExecutor(10) as pool:
             reads = [pool.submit(lambda i=i: [get_stock(name, "ab"[i % 2]) for _ in range(20)]) for i in range(10)]
             b = many(20, lambda i: send(i + 20))
             vals = [v for f in reads for v in f.result()]
-        hits = redis_count() - start_c - 1
         wait(lambda: all(entries("up." + k, "paid") for k, _, _ in b), 3.0)
         p99 = max(v for _, v, _ in b)
         times = sorted(entries("up." + k, "paid")[0][3] - t if t and entries("up." + k, "paid") else 99 for k, _, t in b)
@@ -765,9 +798,10 @@ def performance():
         recovered = wait(lambda: all(entries("up." + k, "paid") for k, _, _ in a + b), 8.0)
         consistent = wait(lambda: get_stock(name, "a") == 60 and get_stock(name, "b") == 60, 1.2)
         final_a, final_b = get_stock(name, "a"), get_stock(name, "b")
-        ok = recovered and consistent and min(vals) >= 0 and final_a == 60 and final_b == 60 and hits >= 100 and times[18] < 1.2 and p99 < 0.25
+        cache = check_hot_reads(lambda node: get_stock(name, node), 60)
+        ok = recovered and consistent and min(vals) >= 0 and final_a == 60 and final_b == 60 and cache["cachePassed"] and times[18] < 1.2 and p99 < 0.25
         check(f"L0.load{j}", recovered and all(amount("up." + k, "debit") == 120 and len(entries("up." + k, "paid")) == 1 for k, _, _ in a + b))
-        rounds.append(dict(redisCommands=hits, p99ms=round(p99 * 1000, 2), p95ms=round(times[18] * 1000, 2), stock=final_b, recovered=recovered, passed=ok))
+        rounds.append(dict(**cache, p99ms=round(p99 * 1000, 2), p95ms=round(times[18] * 1000, 2), stock=final_b, recovered=recovered, passed=ok))
         print("round", j, rounds[-1], flush=True)
     metrics["rounds"] = rounds
     check("L3.performance", sum(x["passed"] for x in rounds) >= 4)
@@ -780,6 +814,9 @@ def main():
         check("L1.boot", ready)
         if ready:
             globals()[sys.argv[1]]()
+    except CandidateFailure as exc:
+        check("phaseComplete", False)
+        metrics["failedPrerequisite"] = str(exc)
     finally:
         metrics["ledger"] = {k: [v[0], v[1], v[2]] for k, v in ledger.items()}
         metrics["events"] = {k: [v[0], v[1], v[2]] for k, v in events.items()}

@@ -33,8 +33,14 @@ class CouponChaosJudgeTests(unittest.TestCase):
         self.assertEqual(sum(shares), 375 - 77)
         # No coupon
         self.assertEqual(driver.allocate_shares([110, 220], 0), [110, 220])
-        with self.assertRaisesRegex(ValueError, "negative"):
-            driver.allocate_shares([100, 100, 1], 100)
+        self.assertEqual(driver.allocate_shares([100, 100, 1], 100), [51, 50, 0])
+        self.assertEqual(driver.allocate_shares([100, 100, 1], 200), [1, 0, 0])
+        self.assertEqual(driver.allocate_shares([1, 1, 1], 3), [0, 0, 0])
+        for prices in itertools.product(range(1, 5), repeat=4):
+            for discount in range(sum(prices) + 1):
+                shares = driver.allocate_shares(prices, discount)
+                self.assertEqual(sum(shares), sum(prices) - discount)
+                self.assertTrue(all(0 <= a <= b for a, b in zip(shares, prices)))
 
     def test_seed_audit_does_not_charge_inventory_from_earlier_batches(self):
         initial = {"earlier": 4, "fresh": 18}

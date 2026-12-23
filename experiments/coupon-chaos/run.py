@@ -39,6 +39,7 @@ def trial(mode, phase, binary=None):
         docker("create", "--pull=never", "--network", tag, "--network-alias", k, "--name", name(k), *args, (tag if k in ("a", "b") else images[img]), *cmd)
         if k == "judge":
             docker("cp", str(tmp / "driver.py"), name(k) + ":/driver.py")
+            docker("cp", str(here.parent / "bench/service_checks.py"), name(k) + ":/service_checks.py")
         return docker("start", name(k))
 
     def app(k):
@@ -83,6 +84,7 @@ def trial(mode, phase, binary=None):
 
         p = sp.Popen(["docker", "exec", "-i", name("judge"), "timeout", "420", "python3", "-B", "/driver.py", phase], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
         end = time.time() + 450
+        paused = set()
         out = ""
         while True:
             if time.time() > end:
@@ -96,9 +98,15 @@ def trial(mode, phase, binary=None):
                 _, op, k = line.split()
                 assert op in ("pause", "unpause", "kill", "start") and k in ("a", "b")
                 docker(op, name(k))
+                if op == "pause":
+                    paused.add(k)
+                else:
+                    paused.discard(k)
                 p.stdin.write("ok\n")
                 p.stdin.flush()
         p.wait(timeout=5)
+        for k in paused:
+            docker("unpause", name(k))
         (tmp / "run.log").write_text(out)
         for k in "ab":
             logs = sp.run(["docker", "logs", name(k)], capture_output=True, text=True)

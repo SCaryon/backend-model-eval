@@ -19,13 +19,16 @@ DEFAULT = HERE / "ten_tasks.json"
 OVERLAYS = HERE.parents[1] / ".local/bench-board"
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 FIELDS = ("id", "key", "label", "model", "provider", "status", "attempted", "attempts", "started", "ms",
-          "score", "rawScore", "baselineScore", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
+          "score", "rawScore", "baselineScore","deliveryPenalty", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
           "channel", "variant", "effort", "identity", "businessPassed", "businessTotal")
 TOTALS = ("label", "rank", "score", "maxScore", "fullCount", "ac", "total", "counted", "invalid", "penaltyMs")
 
 
 # Only reviewed check identifiers are public. Never forward diagnostic strings.
 CHECKS = {
+    'delivery.tests': '新增且实际通过的回归测试',
+    'delivery.notes': '交付说明',
+    'basic.L2.cappedRemainder': '单件尾差上限与逐件退款',
     'L0.compile': '全工程编译',
     'L0.compliance': '提交合规性',
     'L0.existingAndSelfTestsWithRace': '原有测试、自测与竞态检测',
@@ -236,6 +239,7 @@ def failure_reason(row, details, source):
                     ("timed-out CDR request remained", "账单请求超时后仍占用连接，重试检查未通过。"),
                     ("charger real-time OCPP hot path stalled", "外部服务或磁盘变慢时，充电桩响应超时。"),
                     ("Get accepted an empty key", "查询时没有拒绝空键。"),
+                    ("no progress in ", "网络分区恢复测试中，一轮读写请求都未成功。"),
                     ("phase part1 had 0 successes", "网络分区后，第一轮读写请求全部失败。"),
                     ("initial Put failed: kv client: unimplemented", "客户端没有实现写入操作，首次写入就失败了。"),
                     ("idle heartbeat count out of Raft protocol bounds", "集群空闲时发送的心跳次数超出允许范围。"),
@@ -452,11 +456,13 @@ def standings(entries):
         scored=[r for r in graded if entry_score(r)>0]
         table.append(dict(label=label,total=len(items),score=total_score,maxScore=len(items)*100,
                           fullCount=sum(entry_score(r)==100 for r in graded),
-                          ac=len(ac),penaltyMs=sum(r["ms"] for r in scored if isinstance(r.get("ms"),int)),
+                          ac=len(ac),penaltyMs=(sum(r["ms"] for r in scored)
+                              if all(type(r.get("ms")) is int and r["ms"] >= 0 for r in scored) else None),
                           counted=len(graded),
                           invalid=sum(r["status"]=="INVALID" for r in items)))
+    untimed = {g["score"] for g in table if g["penaltyMs"] is None}
     def order(g):
-        return (not g["counted"],-g["score"],g["penaltyMs"])
+        return (not g["counted"],-g["score"],0 if g["score"] in untimed else g["penaltyMs"])
     table.sort(key=lambda g:(order(g),g["label"]))
     for i,g in enumerate(table):
         tied = i and order(g)==order(table[i-1])

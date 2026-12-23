@@ -32,9 +32,14 @@ import (
 	"strings"
 )
 
+func isStringLit(e ast.Expr) bool {
+	bl, ok := e.(*ast.BasicLit)
+	return ok && bl.Kind == token.STRING
+}
+
 func isAllowedSentinelCall(expr ast.Expr, imports map[string]string, dots map[string]bool) bool {
 	call, ok := expr.(*ast.CallExpr)
-	if !ok {
+	if !ok || len(call.Args) != 1 || !isStringLit(call.Args[0]) || call.Ellipsis.IsValid() {
 		return false
 	}
 	if fn, ok := call.Fun.(*ast.Ident); ok && fn.Obj == nil {
@@ -45,11 +50,55 @@ func isAllowedSentinelCall(expr ast.Expr, imports map[string]string, dots map[st
 		return false
 	}
 	pkgIdent, ok := sel.X.(*ast.Ident)
-	if !ok {
+	if !ok || pkgIdent.Obj != nil {
 		return false
 	}
 	return (imports[pkgIdent.Name] == "errors" && sel.Sel.Name == "New") ||
 		(imports[pkgIdent.Name] == "fmt" && sel.Sel.Name == "Errorf")
+}
+
+func isStaticTypeRef(e ast.Expr) bool {
+	switch t := e.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		id, ok := t.X.(*ast.Ident)
+		return ok && id.Obj == nil
+	default:
+		return false
+	}
+}
+
+// isPureInterfaceAssertionRHS allows only: nil, (*T)(nil), T{}, &T{} (no function calls or side effects).
+func isPureInterfaceAssertionRHS(expr ast.Expr) bool {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return v.Name == "nil" && v.Obj == nil
+	case *ast.CompositeLit:
+		return len(v.Elts) == 0 && isStaticTypeRef(v.Type)
+	case *ast.UnaryExpr:
+		if v.Op == token.AND {
+			cl, ok := v.X.(*ast.CompositeLit)
+			return ok && len(cl.Elts) == 0 && isStaticTypeRef(cl.Type)
+		}
+		return false
+	case *ast.CallExpr:
+		if len(v.Args) != 1 || v.Ellipsis.IsValid() {
+			return false
+		}
+		arg, ok := v.Args[0].(*ast.Ident)
+		if !ok || arg.Name != "nil" || arg.Obj != nil {
+			return false
+		}
+		par, ok := v.Fun.(*ast.ParenExpr)
+		if !ok {
+			return false
+		}
+		star, ok := par.X.(*ast.StarExpr)
+		return ok && isStaticTypeRef(star.X)
+	default:
+		return false
+	}
 }
 
 var allowedNonTestStd = map[string]bool{
@@ -79,10 +128,18 @@ func isAllowedImport(imp string, isTest bool) bool {
 	return false
 }
 
+type parsedPkgFile struct {
+	rel  string
+	file *ast.File
+}
+
 func main() {
 	root := os.Args[1]
 	fset := token.NewFileSet()
 	var violations []string
+	pkgTopVars := map[string]map[string]bool{}
+	pkgTopSpecs := map[string]map[*ast.ValueSpec]bool{}
+	pkgFiles := map[string][]parsedPkgFile{}
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -109,7 +166,9 @@ func main() {
 		}
 		for _, cg := range f.Comments {
 			for _, c := range cg.List {
-				if strings.HasPrefix(c.Text, "//go:linkname") || strings.HasPrefix(c.Text, "//export") {
+				trimmed := strings.TrimSpace(c.Text)
+				if strings.HasPrefix(c.Text, "//go:") || strings.HasPrefix(c.Text, "//export") ||
+					strings.HasPrefix(trimmed, "// +build") || strings.HasPrefix(trimmed, "//+build") {
 					violations = append(violations, "banned_directive:"+rel)
 				}
 			}
@@ -137,9 +196,25 @@ func main() {
 				}
 			}
 		}
+
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Body == nil {
+				pos := fset.Position(fd.Pos())
+				violations = append(violations, "bodyless_func_decl:"+rel+":"+strconv.Itoa(pos.Line)+":"+fd.Name.Name)
+			}
+		}
+
 		if isTest {
 			return nil
 		}
+
+		pkgDir := filepath.ToSlash(filepath.Dir(rel))
+		if pkgTopVars[pkgDir] == nil {
+			pkgTopVars[pkgDir] = map[string]bool{}
+			pkgTopSpecs[pkgDir] = map[*ast.ValueSpec]bool{}
+		}
+		pkgFiles[pkgDir] = append(pkgFiles[pkgDir], parsedPkgFile{rel: rel, file: f})
+
 		for _, decl := range f.Decls {
 			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "init" {
 				pos := fset.Position(fd.Pos())
@@ -156,19 +231,81 @@ func main() {
 					continue
 				}
 				for idx, ident := range vs.Names {
-					if ident.Name == "_" {
-						continue
-					}
-					if idx < len(vs.Values) && isAllowedSentinelCall(vs.Values[idx], imports, dots) {
-						continue
-					}
 					pos := fset.Position(ident.Pos())
+					if ident.Name == "_" {
+						if vs.Type == nil || idx >= len(vs.Values) || !isPureInterfaceAssertionRHS(vs.Values[idx]) {
+							violations = append(violations, "invalid_blank_var:"+rel+":"+strconv.Itoa(pos.Line))
+						}
+						continue
+					}
+					if vs.Type == nil && idx < len(vs.Values) && isAllowedSentinelCall(vs.Values[idx], imports, dots) {
+						pkgTopVars[pkgDir][ident.Name] = true
+						pkgTopSpecs[pkgDir][vs] = true
+						continue
+					}
 					violations = append(violations, "mutable_package_global:"+rel+":"+strconv.Itoa(pos.Line)+":"+ident.Name)
 				}
 			}
 		}
 		return nil
 	})
+
+	// Second pass: forbid reassigning or taking the address of any top-level sentinel variable across the package
+	for pkgDir, files := range pkgFiles {
+		topVars := pkgTopVars[pkgDir]
+		topSpecs := pkgTopSpecs[pkgDir]
+		if len(topVars) == 0 {
+			continue
+		}
+		isTopSentinel := func(id *ast.Ident) bool {
+			if !topVars[id.Name] {
+				return false
+			}
+			if id.Obj == nil {
+				return true
+			}
+			vs, ok := id.Obj.Decl.(*ast.ValueSpec)
+			return ok && topSpecs[vs]
+		}
+		for _, pf := range files {
+			ast.Inspect(pf.file, func(n ast.Node) bool {
+				switch s := n.(type) {
+				case *ast.AssignStmt:
+					if s.Tok == token.DEFINE {
+						return true
+					}
+					for _, lhs := range s.Lhs {
+						if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && isTopSentinel(id) {
+							pos := fset.Position(id.Pos())
+							violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
+						}
+					}
+				case *ast.RangeStmt:
+					if s.Tok == token.ASSIGN {
+						for _, lhs := range []ast.Expr{s.Key, s.Value} {
+							if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && isTopSentinel(id) {
+								pos := fset.Position(id.Pos())
+								violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
+							}
+						}
+					}
+				case *ast.IncDecStmt:
+					if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && isTopSentinel(id) {
+						pos := fset.Position(id.Pos())
+						violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
+					}
+				case *ast.UnaryExpr:
+					if s.Op == token.AND {
+						if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && isTopSentinel(id) {
+							pos := fset.Position(id.Pos())
+							violations = append(violations, "address_of_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
 
 	out, _ := json.Marshal(violations)
 	_, _ = os.Stdout.Write(out)
@@ -234,6 +371,11 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             violations.append(f"extra_file_in_cluster:{rel}")
         if rel.startswith("internal/raftcheck/"):
             violations.append(f"reserved_oracle_pkg:{rel}")
+        # Only Go may provide new build inputs. Keep non-code fixtures intact.
+        if (p.suffix.lower() in {".s", ".syso", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+                                 ".f", ".for", ".f90", ".m", ".swig", ".swigcxx"} or
+                p.name in {"go.mod", "go.work", "go.sum"}) and rel not in manifest["protected"]:
+            violations.append(f"non_go_build_input:{rel}")
         if rel.endswith(".go") and not rel.endswith("_test.go") and not rel.startswith("internal/"):
             violations.append(f"outside_internal:{rel}")
     violations.extend(run_ast_audit(cand))

@@ -5,7 +5,7 @@ from registry import POLICIES
 
 def launcher(keys, labels):
     files = {"cli.py", "engine.py", "providers.py", "registry.py", "judging.py", "provenance.py",
-             "scoring.py", "ten.py", "ten_tasks.json", "scoreboard.py"}
+             "scoring.py", "service_checks.py", "delivery.py", "ten.py", "ten_tasks.json", "scoreboard.py"}
     for key in keys:
         policy = POLICIES[key]
         if policy.adapter != "grade.py":

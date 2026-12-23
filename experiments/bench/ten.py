@@ -66,7 +66,7 @@ def board_rows(out,plan,rows,finished):
             if row["label"]!=label:
                 continue
             job = out/row["id"]
-            item = {k:row[k] for k in ("key","status","ms","score","rawScore","baselineScore","maxScore","scoreBreakdown",
+            item = {k:row[k] for k in ("key","status","ms","score","rawScore","baselineScore","deliveryPenalty","maxScore","scoreBreakdown",
                                        "points","businessFiles","packages","tests","identity") if k in row}
             item.update(id=slug+"-"+row["id"], provider=provider, label=team, variant=p["variant"],
                         model=p["requested"], channel=p["channel"], maximum=ALL[row["key"]],

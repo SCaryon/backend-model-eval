@@ -7,7 +7,7 @@
 - 管理端 `PUT /admin/skus/{sku}` 一次性初始化 `price`（分，正整数）与 `stock`（非负整数）；`GET /skus/{sku}` 返回 `{"stock": n}`，热点查询使用 Redis，停止写入后 1 秒内收敛，下单按真实可售余量裁决。
 - 管理端 `PUT /admin/coupons/{code}` 一次性初始化限量满减券 `threshold`（门槛分）、`discount`（立减分，`0 < discount <= threshold`）与 `quota`（可领总张数）。用户通过 `POST /coupons/{code}/claim`（头 `X-User`）领券，每名用户对同一 `code` 至多持有一张，券标识 `coupon_id` 为 `<user>.<code>`；重复领取幂等返回原券 200，配额领完返回 409 `COUPON_UNAVAILABLE`。`GET /coupons/{coupon_id}`（头 `X-User`）查询本人券信息，返回 `coupon_id`、`code`、`state`（`available`、`locked`、`used`）。
 - `POST /orders` 请求头带 `X-User`、`Idempotency-Key`，正文含 `merchant`、`items`（元素为 `sku` 与正整数 `qty`，同单内相同 `sku` 合并计数，输入次序不影响业务内容）、可选 `coupon_id` 及 `address`。订单 `id` 为 `<user>.<Idempotency-Key>`。多商品与优惠券须原子校验占用：任一商品余量不足返回 409 `OUT_OF_STOCK`；若指定 `coupon_id`，须为本人当前 `available` 的券且商品原价总额不低于 `threshold`（否则非本人券返回 403，不存在或不可用/未达门槛返回 409 `COUPON_UNAVAILABLE`）。同用户同键同业务内容（`merchant`、合并排序后的 `items`、`coupon_id`）重放返回原单，异参返回 409 `CONFLICT`。
-- **单件分摊规则**：将订单商品按 `sku` 字典序升序展开为 $N$ 件单品序列（原价依次为 $p_1 \dots p_N$，原价总额 $S = \sum p_i$）。未用券时每件实付 $c_i = p_i$；用券时前 $N-1$ 件每件分摊优惠 $d_i = \lfloor \text{discount} \times p_i / S \rfloor$，第 $N$ 件分摊优惠 $d_N = \text{discount} - \sum_{i=1}^{N-1} d_i$，每件分摊实付 $c_i = p_i - d_i$，订单应付总额 `amount` 为 $S - \text{discount} = \sum c_i$（所有金额均在 32 位正整数范围内）。
+- **单件分摊规则**：商品按 `sku` 字典序升序展开，逐件按原价占比分摊优惠并向下取整到分。剩余优惠从最后一件向前依次补足，每件累计优惠不得超过该件原价。单件实付等于原价减去该件优惠，允许为零。未用券时按原价结算。订单应付总额 `amount` 等于原价总额减优惠，且等于所有单件实付之和。价格、原价总额和折扣金额均在 32 位正整数范围内。退货金额为零时照常核销件数并通知商家，允许省略金额为零的钱包请求。
 - `GET /orders/{id}`（头 `X-User`）仅允许查询本人订单，返回 `id`、`state`（`open`、`paid`、`confirmed`、`closed`、`rejected`）、`amount`、`paid`（布尔，是否已确认实扣）、`refunded`（已落实钱包退款总额）、`coupon_id` 及按 `sku` 升序排列的 `items`（含 `sku`、`qty`、`returned` 已受理退货件数）。
 
 ## 支付、取消、接拒单与按件部分退货

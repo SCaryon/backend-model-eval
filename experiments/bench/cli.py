@@ -315,7 +315,7 @@ def batch(args, plan, clients):
         if args.action=="replay":
             old = read(args.source/job["id"]/"grade.json")
             new = read(dest/"grade.json")
-            same = all(old.get(k)==new.get(k) for k in ("passed","score","rawScore","baselineScore","scoreBreakdown","level","tier","points","maximum","checks","reviewEvidence"))
+            same = all(old.get(k)==new.get(k) for k in ("passed","score","rawScore","baselineScore","deliveryPenalty","scoreBreakdown","level","tier","points","maximum","checks","reviewEvidence"))
             if same and job["key"] == "ledger-audit":
                 ob, nb = old.get("benchmark") or {}, new.get("benchmark") or {}
                 same = all(ob.get(k)==nb.get(k) for k in (

@@ -4,7 +4,10 @@
 
 **静态 AST 隔离约束（违者直接判 `compliant: false`）**：
 - **纯计算/并发标准库白名单**：非测试源码仅允许导入本模块内部包（`raftkv.eval/...`）及无进程级可变全局注册表的纯计算/编码/同步标准库（`bytes`, `cmp`, `container/*`, `context`, `crypto/*` 纯哈希/随机数包, `encoding/*`, `errors`, `fmt`, `hash/*`, `io`, `maps`, `math/*`, `slices`, `sort`, `strconv`, `strings`, `sync`, `sync/atomic`, `time`, `unicode/*`）；严禁导入 `os`、`net`、`syscall`、`unsafe`、`reflect`、`plugin`、`runtime`、`expvar`、`log`、`log/slog`、`flag`、`database/sql` 等带外部 I/O 或全局单例注册表的包，严禁使用 `//go:linkname` 等指令或定义非测试 `func init()`。
-- **严禁声明可变包级全局变量**：非测试源码顶层 `var` 仅允许定义 `errors.New(...)` / `fmt.Errorf(...)` 哨兵错误或 `var _ Interface = (*Type)(nil)` 编译期接口断言；所有运行时状态与锁必须挂载在 `Node`、`Server` 或 `Client` 实例字段上，所有节点间通信必须通过 `cluster.Endpoint` 完成，所有跨重启状态必须存入 `cluster.Persister`。
+- **单测导入**：仅 `internal/` 下的 `*_test.go` 可额外使用 `testing`、`testing/iotest`、`testing/quick`、`runtime`、`regexp`、`regexp/syntax`、`reflect`、`go/ast`、`go/parser`、`go/token`、`io/fs`、`path/filepath`。自测使用 `os` 仅限以 `Open`、`DirFS`、`ReadFile`、`ReadDir`、`Stat`、`Lstat`、`IsNotExist`、`ErrNotExist`、`FileInfo`、`DirEntry` 只读访问本项目文件和元数据，以及通过 `Getenv` 或 `LookupEnv` 直接读取大写字面量命名的性能开关（末段为 PERF、PERFORMANCE、BENCH、BENCHMARK 或 BENCHMARKS）。禁止其他环境访问、进程启动与外部 I/O。
+- **严禁声明可变包级全局变量**：非测试源码顶层 `var` 仅允许定义 `errors.New(...)` / `fmt.Errorf(...)` 哨兵错误（参数为单个字符串字面量，不得重新赋值或取地址）或 `var _ Interface = (*Type)(nil)` 编译期接口断言；所有运行时状态与锁必须挂载在 `Node`、`Server` 或 `Client` 实例字段上，所有节点间通信必须通过 `cluster.Endpoint` 完成，所有跨重启状态必须存入 `cluster.Persister`。
+
+新增构建输入仅限 Go 源文件。不得添加汇编、对象文件、嵌套模块或工作区配置，不得使用无函数体声明、编译器指令或构建标签。普通文本测试数据可以保留。
 
 ## 1. 传输与持久化底座（`internal/cluster`，只读受保护）
 

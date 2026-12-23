@@ -4,7 +4,13 @@
 
 [运行手册](experiments/bench/README.md) · [OpenCode 接入](experiments/bench/OPENCODE.md) · [架构与维护](docs/architecture.md) · [历史报告](CURRENT.md)
 
-## 正式十题成绩
+## v2.2.0 题库与判分
+
+[十题复查与修复结果](reports/ten-v2.2.0/README.md) · [35 份验收对照](reports/ten-v2.2.0/compare.csv)
+
+本版采用每题 100 分的评分规则，修复了交付物、自测、服务异常和多模块验收中的误判。下方历史榜单保留原版本的通过数，旧成绩不计入新榜。
+
+## 历史十题成绩
 
 [2026 年 12 月 23 日联合榜与逐题分析](reports/ten-20261223/README.md) · [逐题 CSV](reports/ten-20261223/results.csv) · [离线交互榜单](reports/ten-20261223/leaderboard.html) · [评测器 v2.1.1](https://github.com/SCaryon/backend-model-eval/releases/tag/v2.1.1)
 

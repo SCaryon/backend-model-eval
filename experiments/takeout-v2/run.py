@@ -13,14 +13,16 @@ def trial(mode,phase,binary=None):
  if binary is not None:binary=Path(binary)
  tag='takeout-'+uuid.uuid4().hex[:10]
  name=lambda k:tag+'-'+k
- tmp=Path(tempfile.mkdtemp(prefix='takeout-',dir='/private/tmp'))
+ tmp=Path(tempfile.mkdtemp(prefix='takeout-',dir='/private/tmp' if Path('/private/tmp').is_dir() else None))
  (tmp/'driver.py').write_bytes((here/'driver.py').read_bytes())
  (tmp/'server').write_bytes((binary or work/'server').read_bytes());(tmp/'server').chmod(0o755)
  print(tmp,flush=True)
  def start(k,img,args,cmd):
   docker('create','--pull=never','--network',tag,'--network-alias',k,'--name',name(k),*args,(tag if k in ('a','b') else images[img]),*cmd)
 
-  if k=='judge':docker('cp',str(tmp/'driver.py'),name(k)+':/driver.py')
+  if k=='judge':
+   docker('cp',str(tmp/'driver.py'),name(k)+':/driver.py')
+   docker('cp',str(here.parent/'bench/service_checks.py'),name(k)+':/service_checks.py')
   return docker('start',name(k))
  def app(k):
   env={'CONTROL':mode,'PORT':'8080','ORDER_TTL_MS':'4000','DATABASE_URL':'postgres://postgres@pg/postgres?sslmode=disable','REDIS_URL':'redis://cache:6379','WALLET_BASE_URL':'http://judge:8090','MERCHANT_BASE_URL':'http://judge:8090'}
@@ -41,6 +43,7 @@ def trial(mode,phase,binary=None):
   p=sp.Popen(['docker','exec','-i',name('judge'),'timeout','240','python3','-B','/driver.py',phase],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT,text=True)
   import select
   end=time.time()+300
+  paused=set()
   out=''
   while True:
    if time.time()>end:raise TimeoutError(phase)
@@ -52,8 +55,12 @@ def trial(mode,phase,binary=None):
    if line.startswith('SIGNAL '):
     _,op,k=line.split()
     assert op in ('pause','unpause','kill','start') and k in ('a','b')
-    docker(op,name(k));p.stdin.write('ok\n');p.stdin.flush()
+    docker(op,name(k))
+    if op=='pause':paused.add(k)
+    else:paused.discard(k)
+    p.stdin.write('ok\n');p.stdin.flush()
   p.wait(timeout=5)
+  for k in paused:docker('unpause',name(k))
   (tmp/'run.log').write_text(out)
   for k in 'ab':
    logs=sp.run(['docker','logs',name(k)],capture_output=True,text=True)

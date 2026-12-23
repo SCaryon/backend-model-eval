@@ -32,9 +32,9 @@ def build(candidate=None):
    if p.is_symlink():raise ValueError('symlink')
    if not p.is_file():continue
    n=str(p.relative_to(candidate))
-   if n in files or '.git' in p.parts:continue
+   if n in files or '.git' in p.relative_to(candidate).parts:continue
    if n.startswith('vendor/') or p.name in ('go.mod','go.work','go.sum'):raise ValueError(n)
-   if p.suffix in ('.go','.json','.sql','.txt','.md','.yaml','.html') or 'testdata' in p.parts:files[n]=p.read_bytes()
+   files[n]=p.read_bytes()
   out=Path(tempfile.mkdtemp(prefix='takeout-answers-',dir=work))
  data=io.BytesIO()
  with tarfile.open(fileobj=data,mode='w') as archive:

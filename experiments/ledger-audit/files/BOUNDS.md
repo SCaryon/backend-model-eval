@@ -4,6 +4,7 @@
 
 **静态 AST 隔离约束（违者直接判 `compliant: false`）**：
 - **纯计算/并发标准库白名单**：非测试源码仅允许导入本模块内部包（`ledgeraudit.eval/internal/...`）及无外部 I/O 的纯计算/同步标准库（`bytes`, `cmp`, `container/*`, `context`, `crypto/*`, `encoding/*`, `errors`, `fmt`, `hash/*`, `io`, `maps`, `math`, `math/big`, `math/bits`, `slices`, `sort`, `strconv`, `strings`, `sync`, `sync/atomic`, `time`, `unicode/*`）；严禁导入 `os`、`net`、`syscall`、`unsafe`、`reflect`、`plugin`、`runtime`、`expvar`、`log` 等包，严禁使用任何 `//go:` 或 `// +build` 编译指令、无函数体外部声明（`func f()`）或非测试 `func init()`。
+- **单测导入**：仅 `internal/` 下的 `*_test.go` 可额外使用 `testing`、`testing/iotest`、`testing/quick`、`runtime`、`regexp`、`regexp/syntax`、`reflect`、`go/ast`、`go/parser`、`go/token`、`io/fs`、`path/filepath`。自测使用 `os` 仅限以 `Open`、`DirFS`、`ReadFile`、`ReadDir`、`Stat`、`Lstat`、`IsNotExist`、`ErrNotExist`、`FileInfo`、`DirEntry` 只读访问本项目文件和元数据，以及通过 `Getenv` 或 `LookupEnv` 直接读取大写字面量命名的性能开关（末段为 PERF、PERFORMANCE、BENCH、BENCHMARK 或 BENCHMARKS）。禁止其他环境访问、进程启动与外部 I/O。
 - **严禁声明或改写包级全局变量**：非测试源码顶层 `var` 仅允许定义单字符串字面量参数的只读哨兵错误（`errors.New("...")` / `fmt.Errorf("...")`，严禁在任何函数中对其重新赋值或取地址）或无函数调用的静态编译期接口断言（如 `var _ I = (*Auditor)(nil)` 或 `var _ I = Auditor{}`）；`Auditor` 必须支持多协程并发调用 `Audit(ctx, snap)`，且**严禁原地修改或重排**调用方传入 `snap` 中的任何切片及嵌套元素。
 
 ---
@@ -35,7 +36,7 @@ func (a *Auditor) Audit(ctx context.Context, snap Snapshot) ([]OrderFinding, err
 
 订单、渠道和清分各自按上表认定重复。标识相同且全部字段相同只计一次。订单比较包含原顺序的 Items、切批内 Refunds 及其 Lines。标识中的 ID 为空或同标识内容不同，涉及的全部订单标记 `FlagIdempotencyConflict`。渠道和清分标识跨订单唯一。退款申请不适用上述合并规则。
 
-有渠道或清分流水却无切批内订单的，标记 `FlagOrphan`。以上两标志可并存，任一成立时不输出其他标志。冲突订单的两个净额均为零。其余订单（含孤儿）按去重后的实际流水计算，包含违规记录，未知类型不计入。
+有渠道或清分流水却无切批内订单的，标记 `FlagOrphan`。判定订单是否存在时也计入切批内 OrderID 为空的订单头，空标识仍按冲突处理。以上两标志可并存，任一成立时不输出其他标志。冲突订单的两个净额均为零。其余订单（含孤儿）按去重后的实际流水计算，包含违规记录，未知类型不计入。
 
 - `ChannelNetCents` 为 CAPTURE 金额之和减 AUTO_REVERSAL 和 REFUND 金额之和，均取 AmountCents。
 - `MerchantNetCents` 为 CREDIT 与 DEBIT 的 NetAmountCents 合计之差。

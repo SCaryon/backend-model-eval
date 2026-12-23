@@ -257,7 +257,7 @@ class ScoringTests(unittest.TestCase):
             **{f"basic.{k}": True for k in (
                 "L0.auth", "L0.logs", "L0.remainderExact", "L1.atomicRollback", "L1.confirm",
                 "L1.couponQuota", "L1.rejectRestoresCoupon", "L1.shareAmount", "L1.threshold",
-                "L2.claimQuota", "L2.remainderReturns",
+                "L2.claimQuota", "L2.remainderReturns", "L2.cappedRemainder",
             )},
             "chaos.L1.boot": True, "chaos.phaseComplete": True,
             **{f"chaos.{k}": True for k in (

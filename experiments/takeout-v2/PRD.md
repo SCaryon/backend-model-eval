@@ -16,4 +16,4 @@ confirm 接单，reject 拒单，二者互斥，仅作用于已支付待处理�
 
 ## 本地依赖
 
-钱包 POST /wallet/debits、/wallet/refunds，商家 POST /merchants/{merchant}/events。请求含 order_id、merchant、kind、event_key、cents。kind 为 debit、refund 或商家事件 paid、refunded、rejected。每笔实扣、每笔退款和每个业务事件都需稳定、互不冲突的事件标识。下游仅按 event_key 去重。200 表示已处理，钱包 202 表示尚未确认，可用相同请求重试。断连或超时可能已生效。商家可能临时返回 503 或 429，恢复后必须收齐且同一事件不得重复生效。首次正常支付、每笔完成退款及拒单各产生一次对应通知。关闭后自动退款不发支付成功通知。
+钱包 POST /wallet/debits、/wallet/refunds，商家 POST /merchants/{merchant}/events。请求含 order_id、merchant、kind、event_key、cents。kind 为 debit、refund 或商家事件 paid、refunded、rejected。每笔实扣、每笔退款和每个业务事件都需稳定、互不冲突的事件标识。下游仅按 event_key 去重。200 表示已处理，钱包 202 表示尚未确认，可用相同请求重试。断连或超时可能已生效。商家可能临时返回 503 或 429，恢复后必须收齐且同一事件不得重复生效。首次正常支付、每笔完成退款及拒单各产生一次对应通知。拒单自动退款也须单独发送一次 refunded 通知，同时保留一次 rejected 通知。关闭后自动退款不发支付成功通知。

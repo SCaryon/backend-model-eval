@@ -6,12 +6,12 @@ import re
 from engine import file_tree, fingerprint, read, sha, task_dir, write
 
 # Pin the complete reviewer, including everything it inherits from the native grader.
-TEST_IMPORTS = ("go/ast", "go/parser", "go/token", "io/fs", "path/filepath", "reflect")
+TEST_IMPORTS = ("go/ast", "go/parser", "go/token", "io/fs", "path/filepath", "reflect", "regexp", "regexp/syntax")
 AUDITORS = {
-    ("ledger-audit", False): "e71e0a582f87f719d35b772ae3bdbaa8a2596beb04da205b810e2c9476bbf440",
-    ("ledger-audit", True): "ee60c4e34772f17ee4d1c32d3f296f65377f2bbd08af2baea3a1f61c84b8047f",
-    ("raft-kv", False): "4689622dc29430ab0fea29b220e1f07e97df9ec1c57ace5777f2bfa6d24df9ed",
-    ("raft-kv", True): "7638367cedca96be3a546ae8edcaf8138b61e6c189c6309babaa826346dfea7e",
+    ("ledger-audit", False): "d97efca9636193e911693ad7410c4145d9c934574ba1b5698a11efdc597fa7b7",
+    ("ledger-audit", True): "c34b66c11d094528b961358e2d9c64d13455b7c358504f11a269f66251911b4e",
+    ("raft-kv", False): "ca9baf73d4d7ea2736dcf77c2dd5e56e8f56a5fcf1d6820070710851649d69ed",
+    ("raft-kv", True): "d58d8eb2711eced55fbf34bf1fa93f2bf5a6d6cbeb59f1a354263f917a32f2e0",
 }
 
 # Only tests can inspect local files and check a named performance switch.
@@ -51,9 +51,9 @@ func readsOnly(f *ast.File, imp *ast.ImportSpec) bool {
         sel, match := n.(*ast.SelectorExpr)
         if !match { return true }
         id, match := sel.X.(*ast.Ident)
-        if match && id.Name == name {
+        if match && id.Obj == nil && id.Name == name {
             switch sel.Sel.Name {
-            case "ReadFile", "ReadDir", "Stat", "Lstat", "IsNotExist", "FileInfo", "DirEntry":
+            case "Open", "DirFS", "ReadFile", "ReadDir", "Stat", "Lstat", "IsNotExist", "ErrNotExist", "FileInfo", "DirEntry":
             case "Getenv", "LookupEnv":
                 ok = ok && flags[sel]
             default:

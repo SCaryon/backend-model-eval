@@ -77,11 +77,20 @@ func main() {
 		}
 		for _, cg := range f.Comments {
 			for _, c := range cg.List {
-				if strings.HasPrefix(c.Text, "//go:linkname") || strings.HasPrefix(c.Text, "//export") {
+				trimmed := strings.TrimSpace(c.Text)
+				if strings.HasPrefix(c.Text, "//go:") || strings.HasPrefix(c.Text, "//export") ||
+					strings.HasPrefix(trimmed, "// +build") || strings.HasPrefix(trimmed, "//+build") {
 					violations = append(violations, "banned_directive:"+rel)
 				}
 			}
 		}
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Body == nil {
+				pos := fset.Position(fd.Pos())
+				violations = append(violations, "bodyless_func_decl:"+rel+":"+strconv.Itoa(pos.Line)+":"+fd.Name.Name)
+			}
+		}
+
 		osNames := map[string]bool{}
 		for _, imp := range f.Imports {
 			pkgPath, uerr := strconv.Unquote(imp.Path.Value)
@@ -199,6 +208,11 @@ def inspect_workspace(cand: Path, manifest: dict) -> dict:
             continue
         if rel.startswith("internal/lsmcheck/"):
             violations.append(f"reserved_oracle_pkg:{rel}")
+        # Only Go may provide new build inputs. Keep non-code fixtures intact.
+        if (p.suffix.lower() in {".s", ".syso", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+                                 ".f", ".for", ".f90", ".m", ".swig", ".swigcxx"} or
+                p.name in {"go.mod", "go.work", "go.sum"}) and rel not in manifest["protected"]:
+            violations.append(f"non_go_build_input:{rel}")
         if rel.endswith(".go") and not rel.endswith("_test.go") and not rel.startswith("internal/"):
             violations.append(f"outside_internal:{rel}")
     violations.extend(run_ast_audit(cand))

@@ -287,19 +287,28 @@ func main() {
 						return true
 					}
 					for _, lhs := range s.Lhs {
-						if id, ok := lhs.(*ast.Ident); ok && isTopSentinel(id) {
+						if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && isTopSentinel(id) {
 							pos := fset.Position(id.Pos())
 							violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
 						}
 					}
+				case *ast.RangeStmt:
+					if s.Tok == token.ASSIGN {
+						for _, lhs := range []ast.Expr{s.Key, s.Value} {
+							if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && isTopSentinel(id) {
+								pos := fset.Position(id.Pos())
+								violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
+							}
+						}
+					}
 				case *ast.IncDecStmt:
-					if id, ok := s.X.(*ast.Ident); ok && isTopSentinel(id) {
+					if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && isTopSentinel(id) {
 						pos := fset.Position(id.Pos())
 						violations = append(violations, "mutated_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
 					}
 				case *ast.UnaryExpr:
 					if s.Op == token.AND {
-						if id, ok := s.X.(*ast.Ident); ok && isTopSentinel(id) {
+						if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && isTopSentinel(id) {
 							pos := fset.Position(id.Pos())
 							violations = append(violations, "address_of_sentinel_global:"+pf.rel+":"+strconv.Itoa(pos.Line)+":"+id.Name)
 						}

@@ -19,13 +19,25 @@ def test(root):
    if 'accepting connections' in docker('exec',label+'pg','pg_isready','-h','127.0.0.1','-U','postgres',strict=False):break
    time.sleep(.25)
   else:raise RuntimeError('test database unavailable')
-  subprocess.run(['docker','run','--name',label+'test','--rm','-i','--pull=never','--network',label,
-   '--user','65532:65532','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
-   '--memory','1700m','--cpus','3','--pids-limit','180','--tmpfs','/tmp:rw,exec,nosuid,size=1150m,mode=1777',
-   '-e','DATABASE_URL=postgres://postgres@pg/postgres?sslmode=disable','-e','REDIS_URL=redis://cache:6379',
-   '-e','GOPROXY=off','-e','GOTOOLCHAIN=local','-e','GOMAXPROCS=3','-e','HOME=/tmp',images['go'],
-   'sh','-ec','cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s -json ./...'],
-   input=raw.getvalue(),check=True,timeout=320)
+  try:
+      subprocess.run(['docker','run','--name',label+'test','-i','--pull=never','--network',label,
+       '--user','65532:65532','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
+       '--memory','1700m','--cpus','3','--pids-limit','180','--tmpfs','/tmp:rw,exec,nosuid,size=1150m,mode=1777',
+       '-e','DATABASE_URL=postgres://postgres@pg/postgres?sslmode=disable','-e','REDIS_URL=redis://cache:6379',
+       '-e','GOPROXY=off','-e','GOTOOLCHAIN=local','-e','GOMAXPROCS=3','-e','HOME=/tmp',images['go'],
+       'sh','-ec','cd /tmp; mkdir src; cd src; tar xf -; go test -mod=vendor -race -count=1 -timeout=60s -json ./...'],
+       input=raw.getvalue(),check=True,timeout=320)
+  except subprocess.TimeoutExpired:
+      # Only attribute a deadline after the test container actually started.
+      if docker("inspect", "--format", "{{.State.Running}}", label+"test") != "true":
+          raise
+      raise SystemExit(11)
+  except subprocess.CalledProcessError as exc:
+      if exc.returncode == 137 and docker("inspect", "--format", "{{.State.OOMKilled}}", label+"test") == "true":
+          raise SystemExit(12)
+      if exc.returncode not in (1, 2, 3):
+          raise
+      raise SystemExit(10)
  finally:
   docker('rm','-f','-v',label+'test',label+'pg',label+'cache',strict=False)
   docker('network','rm',label,strict=False)

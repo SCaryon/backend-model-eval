@@ -34,6 +34,14 @@ def find_go_bin() -> str:
     return "go"
 
 
+BUILD_ARTIFACT_SUFFIXES = (".test", ".prof", ".out", ".exe")
+
+
+def ignored_artifacts(directory, names):
+    return [n for n in names if n == ".git" or
+            (n.endswith(BUILD_ARTIFACT_SUFFIXES) and (Path(directory) / n).is_file())]
+
+
 def inspect_workspace(candidate: Path, manifest: dict) -> dict:
     protected = manifest["protected"]
     violations = []
@@ -69,6 +77,8 @@ def inspect_workspace(candidate: Path, manifest: dict) -> dict:
         cur_sha = sha256_bytes(p.read_bytes())
         if rel.startswith("vendor/") and starter_files.get(rel) != cur_sha:
             violations.append(f"unexpected_vendor_file:{rel}")
+            continue
+        if rel not in starter_files and rel.endswith(BUILD_ARTIFACT_SUFFIXES):
             continue
         if not rel.startswith(("internal/", "vendor/")) and starter_files.get(rel) != cur_sha and not (rel.endswith("_test.go") and rel not in starter_files):
             violations.append(f"outside_internal:{rel}")
@@ -222,7 +232,7 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = False, outp
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
-        shutil.copytree(cand, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(cand, work, symlinks=True, ignore=ignored_artifacts)
 
         if not audit["compliant"]:
             report = {

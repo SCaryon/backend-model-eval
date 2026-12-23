@@ -5,6 +5,8 @@
 **静态 AST 隔离约束（违者直接判 `compliant: false`）**：
 - 严禁在工作区任何包中导入 `syscall`（及 `syscall/*`，禁止 `mmap` 堆外内存逃逸）、`unsafe`、`reflect`、`plugin`、`C`、`os/exec`、`net`（及 `net/*`）、`runtime/debug`，或使用 `//go:linkname` 等编译器指令；禁止在非测试源码调用 `os.Exit`、`os.Getenv`、`os.LookupEnv`、`os.Environ`、`os.Unsetenv`、`SetMemoryLimit`、`SetGCPercent`，或读写传入 `dir` 目录以外的路径。
 
+新增构建输入仅限 Go 源文件。不得添加汇编、对象文件、嵌套模块或工作区配置，不得使用无函数体声明、编译器指令或构建标签。普通文本测试数据可以保留。
+
 ## 1. 公开类型与签名（`package engine`）
 
 ```go

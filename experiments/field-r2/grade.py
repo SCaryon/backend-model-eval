@@ -26,9 +26,15 @@ def container(d,script,stdin=''):
     return r
 def migration(d,own):
     if own:
-        r=container(d,'for app in chat ops relay views; do (cd "$app" && go test -json -trimpath -count=1 -timeout=60s ./...); done')
+        # sh -e must not hide later package test results or build failures.
+        r=container(d,"""rc=0
+for app in chat ops relay views; do
+    (cd "$app" && go test -json -trimpath -count=1 -timeout=60s ./...) || rc=1
+done
+exit "$rc"
+""")
         combined=r.stdout+'\n'+r.stderr
-        out={'passed':r.returncode==0,'log':combined[-1500:]}
+        out={'passed':r.returncode==0,'log':combined[-1500:],'cases':{}}
         build_failed=False
         saw_json=False
         for line in r.stdout.splitlines():
@@ -38,9 +44,11 @@ def migration(d,own):
             except json.JSONDecodeError:continue
             if not isinstance(ev,dict):continue
             saw_json=True
+            if ev.get('Test') and ev.get('Action') in ('pass','skip','fail'):
+                out['cases'][ev['Package']+'/'+ev['Test']]=ev['Action']
             if ev.get('Action')=='build-fail' or ev.get('FailedBuild'):
                 build_failed=True
-        if r.returncode and (build_failed or not saw_json):
+        if r.returncode and (build_failed or not saw_json or '[build failed]' in r.stderr):
             out['failure']='compile'
         return out
     build='''mkdir -p /tmp/lab/bin

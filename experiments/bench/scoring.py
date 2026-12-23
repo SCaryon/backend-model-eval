@@ -12,6 +12,8 @@ SCORING_FILES = (
     "registry.py",
     "ten_archive.py",
     "ten_service.py",
+    "service_checks.py",
+    "delivery.py",
 )
 
 
@@ -83,7 +85,7 @@ COUPON_STAGE_CHECKS = {
         "L0.auth", "L0.logs", "L0.remainderExact",
         "L1.atomicRollback", "L1.confirm", "L1.couponQuota",
         "L1.rejectRestoresCoupon", "L1.shareAmount", "L1.threshold",
-        "L2.claimQuota", "L2.remainderReturns",
+        "L2.claimQuota", "L2.remainderReturns", "L2.cappedRemainder",
     ),
     "chaos": (
         "L0.globalLedger", "L0.logs",
@@ -133,7 +135,10 @@ def normalize_score(key: str, raw_score: int) -> tuple[int, int]:
 
 def _stage_score(checks: dict, prefix: str, weight: int, expected: tuple[str, ...]) -> tuple[int, int, int]:
     boot_key = f"{prefix}.L1.boot"
-    if checks.get(boot_key) is False:
+    # A clean log alone gives no evidence that any business operation worked.
+    if checks.get(boot_key) is False or not any(
+        checks.get(f"{prefix}.{k}") for k in expected if k != "L0.logs"
+    ):
         return 0, 0, len(expected)
     observed = [
         k[len(prefix) + 1:] for k in checks
@@ -152,7 +157,9 @@ def _stage_score(checks: dict, prefix: str, weight: int, expected: tuple[str, ..
 
 def _perf_stage_scores(report: dict, corr_weight: int, latency_weight: int) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if checks.get("performance.L1.boot") is False:
+    if checks.get("performance.L1.boot") is False or not any(
+        checks.get(f"performance.L0.load{i}") for i in range(5)
+    ):
         return 0, [
             {"name": "performance_correctness", "title": f"压测账本与日志正确性（0/{len(PERF_CORRECTNESS_CHECKS)}）", "score": 0, "max": corr_weight},
             {"name": "performance_latency", "title": "高并发延迟与缓存达标（0/5 轮）", "score": 0, "max": latency_weight},
@@ -352,6 +359,8 @@ def _score_service(
     breakdown.extend(perf_bd)
     w_readme, w_tests, w_race = self_weights
     self_pts = (w_readme if checks.get("README") else 0) + (w_tests if checks.get("tests") else 0) + (w_race if checks.get("self.race") else 0)
+    if not total:
+        self_pts = 0
     total += self_pts
     breakdown.append({"name": "self", "title": "文档与离线竞态自测", "score": self_pts, "max": sum(self_weights)})
     return total, breakdown
@@ -498,7 +507,16 @@ def score_detail(key: str, report: dict) -> dict:
     """Return baseline-normalized 0-100 ability score alongside raw score and breakdown."""
     raw_score, breakdown = raw_score_report(key, report)
     score, baseline = normalize_score(key, raw_score)
+    # Keep raw business results and the zero-edit baseline unchanged.
+    # Missing submission evidence costs five normalized points per item.
+    checks = report.get("checks") or {}
+    penalty = 0
+    if key in ("split", "move", "B"):
+        missing = sum(checks.get(name) is False for name in ("delivery.tests", "delivery.notes"))
+        penalty = min(score, 5 * missing)
+        score -= penalty
     return {
+        "deliveryPenalty": penalty,
         "score": score,
         "rawScore": raw_score,
         "baselineScore": baseline,
