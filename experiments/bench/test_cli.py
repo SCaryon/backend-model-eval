@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -104,6 +105,58 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(cli.main(["replay",str(self.out),"--out",str(self.dir/"changed")]),2)
                 self.assertEqual(read(self.dir/"changed/scores.json")["entries"][0]["status"],"INVALID")
 
+    def test_denied_command_then_in_workspace_edit_is_one_usable_delivery(self):
+        # Use the real launcher, private hooks.json and grader boundary, never a model.
+        fixture = r"""
+    node - "$2" <<'JS'
+const fs = require('node:fs'), cp = require('node:child_process'), path = require('node:path');
+const log = process.argv[2];
+const file = path.join(path.dirname(log),'home','.gemini','config','hooks.json');
+const hook = JSON.parse(fs.readFileSync(file)).benchmark.PreToolUse[0].hooks[0];
+const send = step => console.log(JSON.stringify({event:'step_update',step_update:step}));
+function call(line,id,expectDenied) {
+  const args = {CommandLine:line,Cwd:process.cwd()};
+  const preview = line.length>512?line.slice(0,512)+'…':line;
+  const tool = {tool_name:'run_command',step_index:id,tool_info:{parameters:{...args,CommandLine:preview}}};
+  send({...tool,state:'ACTIVE'});
+  const input = JSON.stringify({hookEventName:'PreToolUse',toolCall:{name:'run_command',args}});
+  const reply = JSON.parse(cp.execFileSync('/bin/sh',['-c',hook.command],{input}));
+  if ((reply.decision==='deny')!==expectDenied) process.exit(7);
+  if (expectDenied) {
+    if (!reply.reason) process.exit(8);
+    send({...tool,state:'ERROR'});
+    return;
+  }
+  cp.execFileSync('/bin/sh',['-c',line]);
+  send({...tool,state:'DONE'});
+}
+call('ls -la ..; go env GOCACHE',1,true);
+call('curl localhost/'.padEnd(522,'x'),2,true);
+call('printf continued > verification.txt',3,false);
+JS
+"""
+        anchor = '    echo \'{"event":"result"'
+        self.assertEqual(FAKE.count(anchor),1)
+        self.fake.write_text(FAKE.replace(anchor,fixture+anchor))
+        def confirm(key, dest, plan):
+            self.assertEqual((dest/"submission/verification.txt").read_text(),"continued")
+            return {"status":"AC","points":4}
+        with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=confirm):
+            status = cli.main(["run","--task","raft-kv","--model","agy:demo-medium","--out",str(self.out)])
+        job = self.out/"job-01"
+        session = read(job/"request.json")["run"]
+        for suffix in (".json",".denied.jsonl"):
+            self.addCleanup((HERE.parents[1]/".local"/"blocked-commands"/(session+suffix)).unlink,missing_ok=True)
+        self.assertEqual(status,0)
+        attempt = read(job/"attempt.json")
+        self.assertTrue(attempt["usable"])
+        self.assertEqual(attempt["isolation"]["deniedTools"],2)
+        self.assertTrue(attempt["sealed"])
+        self.assertEqual(attempt["alerts"],[])
+        self.assertNotIn("ls -la ..", (job/"events.jsonl").read_text())
+        self.assertNotIn("curl localhost", (job/"events.jsonl").read_text())
+        self.assertEqual(read(self.out/"plan.json")["calls"],1)
+
     def test_official_bank_is_fresh_and_dispatches_identical_inputs(self):
         import lan_board
         bank = cli.ten
@@ -139,6 +192,82 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"正式题库"):
             cli.make_plan(cli.parse(["replay",str(self.out)]))
 
+    def test_desktop_agy_update_does_not_change_active_or_queued_jobs(self):
+        marker = '    echo \'{"event":"result"'
+        source = shlex.quote(str(self.fake))
+        trace = self.dir / "pinned-paths"
+        # Simulate replacing the installation during the first job. A launcher
+        # that reopened the original program would fail on the second one.
+        self.fake.write_text(FAKE.replace(marker,
+            f'    printf "%s\\n" "$0" >> {shlex.quote(str(trace))}\n'
+            f'    printf "#!/bin/sh\\nexit 77\\n" > {source}.new\n'
+            f'    chmod 700 {source}.new && mv {source}.new {source}\n'
+            '    printf delivered > verification.txt\n' + marker))
+        def grade(key, dest, plan):
+            self.assertEqual((dest/"submission/verification.txt").read_text(),"delivered")
+            self.assertEqual(read(dest/"files.json"),file_tree(dest/"submission"))
+            return {"status":"AC","points":4}
+        with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=grade):
+            rc=cli.main(["run","--task","ledger-audit","--task","raft-kv","--jobs","1",
+                         "--model","agy:demo-medium","--out",str(self.out)])
+        self.assertEqual(rc,0)
+        paths=trace.read_text().splitlines()
+        self.assertEqual(len(paths),2)
+        self.assertEqual(paths[0],paths[1])
+        self.assertNotEqual(Path(paths[0]),self.fake)
+        self.assertFalse(Path(paths[0]).exists())
+        self.assertIn("exit 77",self.fake.read_text())
+        receipt=read(self.out/"plan.json")["clients"]["agy"]
+        self.assertTrue(receipt["pinned"])
+        for name in ("job-01","job-02"):
+            meta=read(self.out/name/"attempt.json")
+            self.assertTrue(meta["sealed"] and meta["usable"])
+            self.assertEqual(meta["clientBinary"],dict(before=receipt["binary"],after=receipt["binary"]))
+
+    def test_client_change_is_not_reported_as_model_error(self):
+        marker = '    echo \'{"event":"result"'
+        self.assertEqual(FAKE.count(marker), 1)
+        # Only replace the temporary fixture, never an installed client.
+        self.fake.write_text(FAKE.replace(marker,
+            '    test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true || exit 8\n'
+            '    printf delivered > verification.txt\n'
+            '    printf "#!/bin/sh\\nexit 77\\n" > "$0.new"\n'
+            '    chmod 500 "$0.new"\n    mv -f "$0.new" "$0"\n'
+            + marker))
+        with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=AssertionError):
+            rc=cli.main(["run","--task","ledger-audit","--model","agy:demo-medium","--out",str(self.out)])
+        self.assertEqual(rc, 2)
+        attempt=read(self.out/"job-01/attempt.json")
+        self.assertEqual(attempt["identity"], "matched")
+        self.assertTrue(attempt["completed"])
+        self.assertEqual(attempt["failures"], ["client-binary-changed"])
+        self.assertFalse(attempt["usable"])
+        self.assertTrue(attempt["sealed"])
+        self.assertNotEqual(attempt["clientBinary"]["before"],attempt["clientBinary"]["after"])
+        job=self.out/"job-01"
+        self.assertEqual((job/"submission/verification.txt").read_text(),"delivered")
+        self.assertEqual(read(job/"files.json"),file_tree(job/"submission"))
+        self.assertFalse((job/"grade.json").exists())
+        with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=AssertionError):
+            self.assertEqual(cli.main(["replay",str(self.out),"--out",str(self.dir/"again")]),2)
+        self.assertEqual(read(self.out/"scores.json")["entries"][0]["status"], "INVALID")
+
+    def test_missing_client_after_exit_preserves_completed_codex_delivery(self):
+        self.fake.write_text(FAKE.replace('    cat >/dev/null',
+            '    cat >/dev/null\n    printf submitted > verification.txt\n    mv "$0" "$0.old"'))
+        with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=AssertionError):
+            rc=cli.main(["run","--task","ledger-audit","--model","codex:demo","--out",str(self.out)])
+        self.assertEqual(rc,2)
+        job=self.out/"job-01"
+        meta=read(job/"attempt.json")
+        self.assertEqual(meta["failures"],["client-binary-unavailable"])
+        self.assertIsNone(meta["clientBinary"]["after"])
+        self.assertTrue(meta["sealed"])
+        self.assertFalse(meta["usable"])
+        self.assertEqual((job/"submission/verification.txt").read_text(),"submitted")
+        self.assertEqual(read(job/"files.json"),file_tree(job/"submission"))
+        self.assertIsNone(read(self.out/"scores.json")["standings"][0]["rank"])
+
     def test_invalid_identity_is_not_zero(self):
         self.fake.write_text(FAKE.replace("demo-medium","unexpected-medium"))
         with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):
@@ -148,6 +277,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["entries"][0]["status"],"INVALID")
         self.assertIsNone(result["standings"][0]["rank"])
         self.assertFalse((self.out/"job-01/submission").exists())
+        self.assertFalse(read(self.out/"job-01/attempt.json")["sealed"])
+
+    def test_incomplete_seal_is_never_a_submission(self):
+        self.fake.write_text(FAKE.replace('    cat >/dev/null',
+            '    cat >/dev/null\n    ln -s TASK.md z-link'))
+        with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):
+            rc=cli.main(["run","--task","ledger-audit","--model","codex:demo","--out",str(self.out)])
+        self.assertEqual(rc,2)
+        job=self.out/"job-01"
+        attempt=read(job/"attempt.json")
+        self.assertEqual(attempt["failures"],["submission-seal-failed"])
+        self.assertFalse(attempt["sealed"] or attempt["usable"])
+        self.assertFalse((job/"submission").exists())
+        self.assertFalse((job/"files.json").exists())
 
     def test_grader_failure_not_a_candidate_failure(self):
         (self.dir/"submission").mkdir()

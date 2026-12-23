@@ -3,11 +3,30 @@ import sys,types,zipfile,tempfile,hashlib
 from pathlib import Path
 from engine import HERE, read, write
 
-key, directory = sys.argv[1:]
-d = Path(directory)
-task = read(HERE/'ten_tasks.json')[key]
-src=d/'submission'
-assert not any(f.is_symlink() for f in src.rglob('*'))
+
+def split_protection(manifest, files, starter, submission):
+    """The split task requests acceptance notes. Only the root README can be extended."""
+    altered = [k for k,v in manifest.items()
+               if (not k.endswith('.go') or k.endswith('_test.go')) and files.get(k)!=v]
+    notes = {}
+    name = 'README.md'
+    if name in altered and name in files:
+        sys.path.insert(0, str(HERE.parent/'field-r2'))
+        try:
+            from verify_delivery import appended_docs
+        finally:
+            sys.path.pop(0)
+        before = (starter/name).read_bytes()
+        after = (submission/name).read_bytes()
+        try:
+            notes = appended_docs({name:before}, {name:after})
+        except ValueError:
+            pass  # Deletions, edits and non-text additions remain violations.
+        if name in notes:
+            altered.remove(name)
+    return altered, notes
+
+
 def finish(accepted,n,m,checks,info,blocked):
     assert accepted==bool(all(checks.values()) and not blocked),(accepted,checks,blocked)
     write(d/'native.json',dict(passed=accepted,points=n,maximum=m,checks=checks,diagnostics=info,audit=dict(violations=blocked)))
@@ -30,7 +49,7 @@ def split():
         exec(compile(orig.replace("BASE=ROOT/'.local/split-medium-01'","BASE=Path("+repr(tmp)+")"),str(f),'exec'),iso.__dict__)
         files=iso.files(src)
         assert files==read(d/'files.json')
-        altered=[k for k,v in manifest.items() if (not k.endswith('.go') or k.endswith('_test.go')) and files.get(k)!=v]
+        altered,notes=split_protection(manifest,files,workspace/'starter',src)
         if not all((src/r).is_dir() for r in iso.ROLES):
             finish(False,0,33,{'modules':False},{},altered)
             return
@@ -44,8 +63,9 @@ def split():
         assert len(ch)==33
         ch.update({k+'.tests':bool(s.meta.get('tests')) for k,s in svcs.items()})
         ch['protected']=not altered
-        write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs))
-        finish(all(ch.values()),sum(x['pass'] for x in runs),33,ch,{'failures':[x for x in runs if not x['pass']]},altered)
+        write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs,appendedDeliveryNotes=notes))
+        finish(all(ch.values()),sum(x['pass'] for x in runs),33,ch,
+               dict(failures=[x for x in runs if not x['pass']],appendedDeliveryNotes=notes),altered)
 def move():
     sys.path.insert(0,str(Path('experiments/field-r2').resolve()))
     import grade
@@ -84,4 +104,10 @@ def legacy():
     ch={n:r['cases'].get(n)=='pass' for n in judge.ALL}
     ch.update(regression=r['regression'],protected=not r['blocked'],business=r['business'])
     finish(r['accepted'],sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
-{'split':split,'move':move,'B':legacy}[key]()
+if __name__ == '__main__':
+    key, directory = sys.argv[1:]
+    d = Path(directory)
+    task = read(HERE/'ten_tasks.json')[key]
+    src=d/'submission'
+    assert not any(f.is_symlink() for f in src.rglob('*'))
+    {'split':split,'move':move,'B':legacy}[key]()

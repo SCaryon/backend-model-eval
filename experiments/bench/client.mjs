@@ -13,19 +13,25 @@ const job = JSON.parse(serialized)
 const {provider, executable, key, model, effort, out} = job
 const scope = 'assessment-sandbox'
 const client = {provider, executable, scope}
-const version = () => execFileSync(executable,['--version'],{encoding:'utf8',timeout:15000}).trim()
+const version = () => execFileSync(executable,['--version'],{encoding:'utf8',timeout:15000,
+  env:provider==='agy'?{...process.env,AGY_CLI_DISABLE_AUTO_UPDATE:'true'}:process.env}).trim()
 
 function check() {
+  const binary=hash(executable)
+  if (job.original && hash(job.original)!==binary) throw Error('client changed while copying')
   const session = openSession(client)
   try {
     session.authenticate(executable)
-    console.log(JSON.stringify({version:version(),binary:hash(executable),auth:session.receipt.auth}))
+    const receipt={version:version(),binary,auth:session.receipt.auth}
+    if (hash(executable)!==binary) throw Error('client changed during check')
+    if (job.original) receipt.pinned=true
+    console.log(JSON.stringify(receipt))
   } finally { session.dispose() }
 }
 
 function seal(cwd) {
-  const target = join(out,'submission')
-  const files = {}
+  const target = join(out,'.sealing')
+  const files = Object.create(null)
   fs.mkdirSync(target,{mode:0o700})
   if (fs.lstatSync(cwd).isSymbolicLink()) throw Error('bad workspace')
   for (const file of walk(cwd)) {
@@ -37,6 +43,7 @@ function seal(cwd) {
     fs.copyFileSync(join(cwd,rel),dest,fs.constants.COPYFILE_EXCL)
     files[rel]=hash(dest)
   }
+  fs.renameSync(target,join(out,'submission'))
   write(join(out,'files.json'),files)
 }
 
@@ -76,11 +83,28 @@ async function answer() {
     meta.ended=stamp()
     meta.alerts=session.finish()
     meta.isolation=session.receipt
-    meta.usable=!!(meta.code===0 && meta.completed && !meta.timeout && !meta.failed &&
+    // Keep a completed, isolated delivery even if the client file later changes
+    // or disappears. Archiving alone never authorizes a score.
+    const delivered=!!(meta.code===0 && meta.completed && !meta.timeout && !meta.failed &&
       !meta.invalidLines && !meta.alerts.length && !meta.reroutes.length && meta.sessionHash &&
       meta.identity!=='mismatch' && (provider!=='agy'||meta.identity==='matched') &&
-      hash(executable)===job.binary)
-    if (meta.usable) seal(cwd)
+      !meta.failures.length)
+    meta.sealed=false
+    if (delivered) {
+      try {
+        seal(cwd)
+        meta.sealed=true
+      } catch {
+        meta.failures.push('submission-seal-failed')
+      }
+    }
+    meta.clientBinary={before:job.binary,after:null}
+    try {
+      if (fs.statSync(executable).isFile()) meta.clientBinary.after=hash(executable)
+    } catch { /* An uninstalled client must not erase the attempt record. */ }
+    if (!meta.clientBinary.after) meta.failures.push('client-binary-unavailable')
+    else if (meta.clientBinary.after!==job.binary) meta.failures.push('client-binary-changed')
+    meta.usable=meta.sealed && !meta.failures.length
     write(join(out,'attempt.json'),meta)
   } finally {
     clearTimeout(timer)

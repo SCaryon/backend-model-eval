@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process'
 import {openSession,agyFlags,codexPermissions} from '../runner/isolation.mjs'
 import {read,hash} from '../runner/lib.mjs'
 const clients=read('.local/repair-140-tools.json')
-const files=['.gemini/config/config.json','.gemini/config/mcp_config.json','.gemini/antigravity-cli/jetski_state.pbtxt',
+const files=['.gemini/config/hooks.json','.gemini/config/config.json','.gemini/config/mcp_config.json','.gemini/antigravity-cli/jetski_state.pbtxt',
  '.codex/config.toml','.codex/auth.json'].map(n=>join(process.env.HOME,n))
 function snapshot(){
  return files.map(p=>fs.existsSync(p)?hash(p)+'-'+fs.statSync(p).mtimeMs:null).concat(
@@ -31,6 +31,10 @@ for(const provider of ['agy','codex']){
     const p=spawnSync(exe,[...args,'--input-format','stream-json'],opts)
     assert.equal(p.status,0,'agy empty input startup failed')
     assert.deepEqual(s.finish(),[])
+    if(pass===1){
+     assert.match(fs.readFileSync(s.log,'utf8'),/loaded 1 named hooks? from 1 hooks.json/)
+     assert.equal(s.receipt.toolGate,'tool-denial-v1')
+    }
     assert(!seen.has(s.receipt.projectHash));seen.add(s.receipt.projectHash)
     const folder=join(s.profile,'.gemini')
     const projects=fs.readdirSync(join(folder,'config/projects'))

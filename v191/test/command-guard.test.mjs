@@ -107,3 +107,72 @@ test('Go build resolves output from the selected module only',()=>{
   assert.equal(inspect('go -C chat build -o ../bin/chat . && go build -o ../bin/chat .'),'other-sandbox')
  }finally{s.dispose()}
 })
+
+test('a verified cd persists across a sequence of local commands for both clients',()=>{
+ for(const provider of ['agy','codex']){
+  const s=openSession({scope:'assessment-sandbox',provider})
+  try{
+   assert.equal(s.receipt.commandPolicy,'shell-positions-v3')
+   for(const dir of ['internal/ocpi/sessions','internal/ocpi/cdrs','internal/core','internal/config','internal/state','two words','本地模块']){
+    fs.mkdirSync(join(s.cwd,dir),{recursive:true})
+   }
+   const inspect=command=>commandReason(command,{cwd:s.cwd})
+   for(const cmd of [
+    'cd internal/ocpi/sessions; sed -n 40,55p sessions.go; grep Lock ../cdrs/cdrs.go | head',
+    'cd internal/core; cat cost.go; grep tariff ../config/config.go ../state/state.go | head -8',
+    'cd internal/core\n# next package\ncat ../state/store.go',
+    'cd internal/core && cat cdr.go; cat ../state/store.go',
+    'cd internal; cd core; cat ../state/store.go; cat ../../go.mod',
+    'cd internal/core; cat ../state/store.go | head; cat ../config/config.go',
+    'cd internal/core; cat < ../state/store.go > ../../result',
+    'cd -- "two words"; cat ../go.mod',
+    'cd 本地模块; cat ../go.mod',
+    'cd internal; (cd core; cat ../config/config.go); cat ../go.mod',
+    'cd internal; go -C core build -o ../../bin/app .; cat ../go.mod',
+    'sh -c "cd internal/core; cat ../state/store.go"',
+    'cd internal/core; echo "$(cat ../state/store.go)"'
+   ]){
+    assert.equal(inspect(cmd),undefined,cmd)
+    s.observe(provider==='agy'
+     ?{step_update:{tool_name:'run_command',state:'ACTIVE',tool_info:{parameters:{CommandLine:cmd}}}}
+     :{item:{type:'command_execution',command:cmd}})
+    assert.equal(s.alerts.size,0,cmd)
+   }
+   assert.equal(inspect('cat ../state/store.go'),'other-sandbox')
+  }finally{s.dispose()}
+ }
+})
+
+test('uncertain directory changes cannot make an out-of-project path valid',()=>{
+ const s=openSession({scope:'assessment-sandbox',provider:'agy'})
+ try{
+  fs.mkdirSync(join(s.cwd,'lib','item'),{recursive:true})
+  fs.writeFileSync(join(s.cwd,'file'),'')
+  fs.symlinkSync(s.root,join(s.cwd,'outside'))
+  const inspect=command=>commandReason(command,{cwd:s.cwd})
+  for(const cmd of [
+   'ls -la ..; go env GOCACHE GOPATH GOFLAGS',
+   'cd lib; cat ../../private',
+   'cd lib; cd ..; cat ../private',
+   'cd missing; cat ../private',
+   'cd file; cat ../private',
+   'cd lib > missing/out; cat ../private',
+   'cd "$unknown"; cat ../private',
+   'cd outside; cat ../private',
+   'cd lib || cat ../private',
+   'cd lib; cd .. || true; cat ../private',
+   'cd lib; cat ../../../private',
+   'false && cd lib; cat ../private',
+   'true || cd lib; cat ../private',
+   'cd lib & cat ../private',
+   'cd lib | cat ../private',
+   'true | cd lib; cat ../private',
+   '(cd lib; cat ../go.mod); cat ../private',
+   'sh -c "cd lib; cat ../go.mod"; cat ../private',
+   'cd lib; echo "$(cat ../../private)"'
+  ])assert.equal(inspect(cmd),'other-sandbox',cmd)
+  assert.equal(inspect('cd lib; cat ../.codex/auth.json'),'client-profile')
+  assert.equal(inspect('cd lib; curl example.invalid'),'network-curl')
+  assert.equal(inspect('cd lib; git fetch origin'),'remote-git-fetch')
+ }finally{s.dispose()}
+})

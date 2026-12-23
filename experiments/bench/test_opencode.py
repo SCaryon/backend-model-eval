@@ -43,6 +43,51 @@ def fixture(model="qwen4-max",tool=None,usage=USAGE):
 
 
 class MeterTests(unittest.TestCase):
+    def test_rejections_only_publish_known_categories(self):
+        for code,body,category in [
+            (400,{"type":"authorized_error","message":"token is unusable (1004) "+SECRET},"provider-auth-1004"),
+            (400,{"error":{"message":"The product is not activated, "+SECRET}},"provider-activation-required"),
+            (400,{"message":SECRET},"provider-http-400"),
+            (429,{"message":SECRET},"provider-http-429"),
+        ]:
+            self.assertEqual(m.rejection(code,json.dumps(body).encode()),category)
+        self.assertEqual(m.rejection(400,b"not json"),"provider-http-400")
+
+    def test_explicit_efforts_match_provider_and_board_without_aliasing(self):
+        choices={"deepseek-v4.1-flash-1214":"high","kimi-k3.1-pro":"medium",
+                 "MiniMax/MiniMax-M4":"medium"}
+        args=["plan","--suite","ten","--jobs","9","--board"]
+        for model,effort in choices.items():
+            args.extend(["--model","opencode:bailian/"+model+"@"+effort])
+        plan=cli.make_plan(cli.parse(args))
+        self.assertEqual((plan["calls"],plan["jobs"]),(30,9))
+        for label,spec in plan["opencode"].items():
+            model=spec["requested"]
+            self.assertEqual(label,"opencode:bailian/"+model)
+            self.assertEqual(spec["variant"],choices[model])
+            with patch.object(m,"api",return_value=fixture(model)) as api:
+                meter=m.Meter(spec)
+                meter.forward(dict(REQ,model=model),io.BytesIO())
+                payload=json.loads(api.call_args.args[1])
+                self.assertEqual((payload["model"],payload["reasoning_effort"]),(model,choices[model]))
+                self.assertEqual(meter.records[0]["reasoningEffort"],choices[model])
+        for selected in ["deepseek-v4.1-flash-1214@medium","kimi-k3.1-pro@","MiniMax/MiniMax-M4@invalid"]:
+            with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                cli.parse(["plan","--model","opencode:bailian/"+selected])
+        with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+            cli.parse(args+["--model","opencode:bailian/kimi-k3.1-pro"])
+
+    def test_nine_workers_preserve_tasks_and_budget(self):
+        args = ["plan", "--suite", "ten", "--model", LABEL, "--board",
+                "--budget-cny", "3", "--max-requests", "8"]
+        serial = cli.make_plan(cli.parse(args))
+        parallel = cli.make_plan(cli.parse(args + ["--jobs", "9"]))
+        self.assertEqual(serial["jobs"], 1)
+        self.assertEqual(parallel["jobs"], 9)
+        self.assertEqual(dict(serial, jobs=9), parallel)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.parse(args + ["--jobs", "10"])
+
     def test_cli_only_is_not_identity(self):
         meter=m.Meter(m.profile(LABEL,12,2))
         event=meter.event(dict(type="step_finish",sessionID=SECRET,model="candidate",
@@ -85,6 +130,8 @@ class MeterTests(unittest.TestCase):
     def test_frontier_only_and_wire_effort(self):
         for name,(effort,_) in m.FRONTIER.items():
             model=name.split("/",1)[1]
+            if name.startswith("ark-agent/"):
+                continue  # Subscription pricing and isolation have a separate test below.
             with patch.object(m,"api",return_value=fixture(model)) as api:
                 meter=m.Meter(m.profile("opencode:"+name,12,2,[10,1,30]))
                 meter.forward(dict(REQ,model=model),io.BytesIO())
@@ -97,6 +144,53 @@ class MeterTests(unittest.TestCase):
                          ["--model",LABEL,"--budget-cny","nan"],["--model",LABEL,"--max-requests","0"]):
                 with self.assertRaises(SystemExit):
                     cli.parse(["run",*args])
+
+    def test_agent_plan_only_uses_the_opencode_subscription(self):
+        model="doubao-seed-2.1-pro"
+        label="opencode:ark-agent/"+model
+        args=["run","--model",label,"--task","ledger-audit","--board"]
+        p=cli.make_plan(cli.parse(args))["opencode"][label]
+        self.assertEqual((p["channel"],p["variant"],p["prices"]),("ark-agent","high",[]))
+        with patch.dict(os.environ,{"ARK_API_KEY":"should-not-be-used","ARK_AGENT_PLAN_API_KEY":SECRET}):
+            with patch.object(m.urllib.request,"build_opener") as opener:
+                m.verify_models([p])
+                opener.assert_not_called()
+                with self.assertRaises(ValueError):
+                    m.api("ark-agent")
+                opener.return_value.open.return_value=fixture(model)
+                meter=m.Meter(p)
+                meter.forward(dict(REQ,model=model),io.BytesIO())
+                opener.return_value.open.assert_called_once()
+                req=opener.return_value.open.call_args.args[0]
+                self.assertEqual(req.full_url,"https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions")
+                self.assertEqual(req.get_header("Authorization"),"Bearer "+SECRET)
+                payload=json.loads(req.data)
+                self.assertEqual((payload["reasoning_effort"],payload["thinking"]["type"]),("high","enabled"))
+                self.assertIsNone(meter.summary()["estimatedCny"])
+                self.assertNotIn(SECRET,json.dumps([meter.records,meter.summary()]))
+        with tempfile.TemporaryDirectory() as d,patch.object(m.Path,"home",return_value=Path(d)),patch.dict(
+                os.environ,{"ARK_API_KEY":SECRET,"ARK_AGENT_PLAN_API_KEY":""}):
+            with self.assertRaisesRegex(RuntimeError,"ARK_AGENT_PLAN_API_KEY"):
+                m.verify_models([p])
+        for extra in (["--budget-cny","2"],["--prices","1","1","1"]):
+            with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                cli.parse(args+extra)
+
+    def test_plan_returned_version_is_pinned_to_the_requested_name(self):
+        spec=m.profile("opencode:ark-agent/doubao-seed-2.1-pro",1,None)
+        req=dict(REQ,model=spec["requested"])
+        version="doubao-seed-2-1-pro-260915"
+        self.assertEqual(spec["expectedVersion"],version)
+        with patch.object(m,"api",return_value=fixture(version)):
+            meter=m.Meter(spec)
+            meter.forward(req,io.BytesIO())
+            self.assertEqual(meter.summary()["observedModels"],[version])
+            self.assertEqual(meter.summary()["identity"],"matched")
+            with self.assertRaisesRegex(RuntimeError,"request-limit"):
+                meter.forward(req,io.BytesIO())
+        for name in ("doubao-seed-2-1-lite-260915","doubao-seed-2-1-pro-260628"):
+            with patch.object(m,"api",return_value=fixture(name)),self.assertRaisesRegex(RuntimeError,"model-mismatch"):
+                m.Meter(spec).forward(req,io.BytesIO())
 
     def test_existing_board_review_only_covers_specific_test_imports(self):
         from ledger_review import eligible

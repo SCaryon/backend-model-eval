@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 from engine import HERE, ROOT, read
 from registry import POLICIES
 import opencode_runner as oc
-from opencode_meter import profile
 
 
 def program(provider):
@@ -39,9 +39,20 @@ class SessionProvider:
     def configure(self, plan, args, label):
         pass
 
-    def check(self, plan):
+    def check(self, plan, resources):
         config = {"provider":self.name, "executable":program(self.name)}
-        verified = client("check", config)
+        check = config
+        if self.name == "agy":
+            # One private executable for the entire batch. An installer replacing
+            # the desktop copy must not affect this or any queued assignment.
+            source = Path(config["executable"])
+            folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="bench-agy-"))
+            pinned = Path(folder) / source.name
+            shutil.copyfile(source, pinned)
+            pinned.chmod(0o500)
+            config["executable"] = str(pinned)
+            check = dict(config, original=str(source))
+        verified = client("check", check)
         return {**config, "binary":verified["binary"]}, verified
 
     def launch(self, plan, job, task, dest, runtime):
@@ -53,11 +64,11 @@ class SessionProvider:
 
 class OpenCodeProvider:
     def configure(self, plan, args, label):
-        spec = profile(label, args.max_requests, args.budget_cny, args.prices)
+        spec = args.oc_specs[label].copy()
         spec["configHash"] = oc.digest(oc.config(spec))
         plan.setdefault("opencode", {})[label] = spec
 
-    def check(self, plan):
+    def check(self, plan, resources):
         receipt = oc.check(list(plan["opencode"].values()))
         return receipt, receipt
 

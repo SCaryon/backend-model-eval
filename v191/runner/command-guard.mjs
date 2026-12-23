@@ -13,6 +13,7 @@ const literalOutput=new Set(['printf','echo',':','true','false'])
 const assign=/^[A-Za-z_][A-Za-z0-9_]*=/
 const contains=(dir,p)=>p===dir||p.startsWith(dir+sep)
 const canonical=p=>p.replace(/^\/private\/(var|tmp)(?=\/|$)/,'/$1')
+export const commandPolicy='shell-positions-v3'
 
 // Read source once. Quotes, here-documents and comments are data. Command
 // substitutions, pipelines and nested shell programs have their own command heads.
@@ -111,14 +112,19 @@ function pathRule(value,cwd,allowed,scratch){
  if(!path.includes('/')&&!path.includes('..'))return
  const normalized=canonical(resolve(cwd,path))
  if(allowed.some(p=>contains(p,normalized)))return
+ if(!path.startsWith('/')&&path.split('/').includes('..'))return 'other-sandbox'
  if(/\/assessment-[^/]+(?:\/|$)/.test(normalized))return 'other-sandbox'
 }
 
 function buildDirectory(base,location,allowed){
- if(!location||location==='-'||!/^[A-Za-z0-9._ /-]+$/.test(location))return
+ if(!location||location==='-'||!/^[\p{L}\p{N}._ /-]+$/u.test(location))return
  try{
-  const directory=fs.realpathSync(resolve(base,location))
-  if(fs.statSync(directory).isDirectory()&&allowed.some(p=>contains(p,canonical(directory))))return directory
+  const literal=resolve(base,location)
+  const directory=fs.realpathSync(literal)
+  if(canonical(literal)!==canonical(directory))return
+  if(!fs.statSync(directory).isDirectory()||!allowed.some(p=>contains(p,canonical(directory))))return
+  fs.accessSync(directory,fs.constants.X_OK)
+  return directory
  }catch{ /* Leave unresolved locations subject to the regular checks. */ }
 }
 export function commandReason(command,{cwd,runtime=[],scratch,workingDirectory}){
@@ -127,14 +133,26 @@ export function commandReason(command,{cwd,runtime=[],scratch,workingDirectory})
  const scan=(s,depth=0,start=cwd)=>{
   if(reason)return
   if(depth>12){reason='shell-depth';return}
-  let working=start
+  // Only a verified, unconditional cd can persist across a command list.
+  // An && success path can also have a temporary working directory.
+  let working=start,stable=start,previous=''
+  const parents=[]
   const nested=t=>scan(t,depth+1,working)
   commands(s,(args,files,separator)=>{
    if(reason)return
-   // A literal "cd subdir && ..." changes the base only on its success path.
-   // Resolve the actual directory and restrict it to this session's approved roots.
-   const base=working
-   if(separator!== '&&')working=start
+   const base=working, incoming=previous
+   if(separator==='\n'&&!args.length&&!files.length)return
+   previous=separator
+   if(separator==='('){
+    parents.push({working,stable})
+    stable=working
+   }else if(separator===')'){
+    const parent=parents.pop()
+    working=parent?.working??start
+    stable=parent?.stable??start
+   }else if(separator!=='&&'&&separator!=='|'){
+    working=stable
+   }
    for(const file of files)if((reason=pathRule(file,base,allowed,scratch)))return
    let j=0
    while(j<args.length){
@@ -180,11 +198,20 @@ export function commandReason(command,{cwd,runtime=[],scratch,workingDirectory})
      }
     }
     for(const arg of args.slice(first))if((reason=pathRule(arg,argumentBase,allowed,scratch)))return
-    if(args[0]==='cd'&&j===1&&separator==='&&'){
+    if(args[0]==='cd'&&j===1&&incoming!=='|'&&separator==='||'){
+     // Only the failure arm sees the old directory. After that the cd
+     // could also have succeeded, so a relative path is no longer certain.
+     working=base
+     stable=cwd
+    }else if(args[0]==='cd'&&j===1&&incoming!=='|'&&['&&',';','\n'].includes(separator)){
      const location=args[1]==='--'?args[2]:args[1]
-     if(args.length===(args[1]==='--'?3:2)){
-      working=buildDirectory(base,location,allowed)||start
-     }
+     const simple=!files.length&&args.length===(args[1]==='--'?3:2)
+     const target=simple&&buildDirectory(base,location,allowed)
+     // A conditional cd may be skipped. Do not carry its effect beyond
+     // the success branch, or assume that an unresolved directory exists.
+     const conditional=incoming==='&&'||incoming==='||'
+     stable=conditional?cwd:target||cwd
+     working=separator==='&&'&&target?target:stable
     }
     return
    }

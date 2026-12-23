@@ -12,6 +12,7 @@ const open=provider=>openSession({scope,provider})
 const dir=()=>fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'check-isolation-'))
 
 test('fresh profiles have no inherited app, cache, temp or workspace files',()=>{
+ const desktopUpdate=process.env.AGY_CLI_DISABLE_AUTO_UPDATE
  const sessions=[open('codex'),open('codex'),open('agy'),openSession({scope:'assessment-review',provider:'agy'})]
  try{
   for(const field of ['HOME','CODEX_HOME','XDG_CACHE_HOME','XDG_CONFIG_HOME','GOCACHE','TMPDIR']){
@@ -19,6 +20,8 @@ test('fresh profiles have no inherited app, cache, temp or workspace files',()=>
    for(const s of sessions)assert(s.env[field].startsWith(s.root+'/'))
   }
   for(const s of sessions){
+   assert.equal(s.env.AGY_CLI_DISABLE_AUTO_UPDATE,s.receipt.provider==='agy'?'true':undefined)
+   assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE,desktopUpdate)
    assert.equal(fs.statSync(s.root).mode&0o077,0)
    assert(!fs.existsSync(join(s.profile,'.gemini')))
    assert(!fs.existsSync(join(s.env.CODEX_HOME,'sessions')))

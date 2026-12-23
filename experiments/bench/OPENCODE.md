@@ -10,22 +10,58 @@
 python3 -B experiments/bench/install_opencode.py
 ```
 
-百炼使用北京地域按量密钥，读取 `DASHSCOPE_API_KEY`，未设置则读取 `~/.config/backend-model-eval/dashscope.key`。方舟使用 `ARK_API_KEY` 或同目录的 `ark.key`。密钥文件只放一行，权限设为 0600，父目录建议 0700。不要把密钥写到仓库、命令行参数、题面或配置快照中。
+百炼使用北京地域按量密钥，读取 `DASHSCOPE_API_KEY`，未设置则读取 `~/.config/backend-model-eval/dashscope.key`。方舟按量服务使用 `ARK_API_KEY` 或同目录的 `ark.key`。Agent Plan 使用下方的独立配置。密钥文件只放一行，权限设为 0600，父目录建议 0700。不要把密钥写到仓库、命令行参数、题面或配置快照中。
+
+## 方舟 Agent Plan
+
+[方舟官方 OpenCode 配置](https://console.volcengine.com/ark/region%3Acn-beijing/docs/agent-plan-personal-opencode)使用专属地址 `https://ark.cn-beijing.volces.com/api/plan/v3`。本项目通过 OpenCode 作答，宿主机为隔离容器转发该工具的请求。只使用 `ARK_AGENT_PLAN_API_KEY` 或 `~/.config/backend-model-eval/ark-agent.key`，不读取按量密钥，不回退按量地址，不使用自动路由。适用范围以对应套餐支持的 OpenCode 场景为准。
+
+下列两条命令不发题。`check` 只核对本机密钥和运行环境，不向套餐发送通用模型列表请求。需要实测时按用户指定范围将 `plan` 换成 `run`。套餐按额度抵扣，不传 `--prices` 或 `--budget-cny`，人民币估算留空。
+
+```sh
+python3 -B experiments/bench/cli.py plan --model opencode:ark-agent/doubao-seed-2.1-pro --task ledger-audit --board
+python3 -B experiments/bench/cli.py check --model opencode:ark-agent/doubao-seed-2.1-pro --task ledger-audit
+```
+
+模型请求名为 `doubao-seed-2.1-pro`，最高档 `high`。服务端可能返回已核验版本 `doubao-seed-2-1-pro-260915`。保留原始回报名，只接受这一版本或精确请求名。其他版本须重新核对。
+
+## 豆包截断续写
+
+豆包 Seed 2.1 Pro 的方舟 Agent Plan 和方舟按量入口都支持续写。两种入口始终分开。只有上游明确以 `finish_reason=length` 结束、流已完整关闭、用量齐全且型号与会话均通过校验时，才使用 OpenCode 的 `--session` 在原容器内继续。续写告知发生截断，要求继续原任务，提示长内容分多次写入。首轮题面保持不变，续写不带业务或验收提示。截断回复中的工具调用整组丢弃，即便某段参数碰巧已经能解析，也不会执行。此前已完成的写入仍在工作区中。
+
+- 一次作答最多自动续写 2 次，仍只有一个题格、一份交付、一段连续的 45 分钟计时。`plan.json` 的 `maxContinuations` 为上限，`attempt.json` 的 `continuations` 为实际次数。`events.jsonl` 的 `continuation` 只记录序号、触发类型和时间，不写会话原始 ID。
+- 续写可能增加上游请求和费用或消耗套餐额度。每次请求累计到原有用量，原有请求和金额预算不重置。`plan` 中的作答次数按题目和模型组合计算。
+- 最后一条回复必须正常结束且客户端成功交卷。连续截断超过上限时保留 `output-limit`。会话变化、预算不足、用量缺失或超时不会自动另起一题。旧版中断后已销毁的容器无法找回。
+- 两次续写用完仍发生截断，且模型、会话和计量正常时，评测器会在清理前保存有变化的工作区。仅在本机 `job-*/draft/`、`draft-files.json` 中保留已经落盘的文件与摘要。`attempt.json` 的 `draftSaved` 记录是否成功保存。草稿不作为正式提交，不自动评分或公开。
+- 其他型号的截断策略不变。普通完成、传输中断和服务错误都不会被当作截断续写。
 
 ## 型号与计量
 
-以下是本版冻结的旗舰及最高推理档。每次请求固定发送该档位，不自动降档或切换模型。`--effort` 仅控制 Codex 和 agy。切换型号前需复核上架情况、思考档位、计费与回归用例，修改 `opencode_meter.py` 的 `FRONTIER`。
+下表列出默认档位。可用 `型号@档位` 显式选择已核验的其他档位，不自动降档或切换模型。`--effort` 仅控制 Codex 和 agy。切换型号前需复核上架情况、思考档位、计费与回归用例，修改 `opencode_meter.py` 的 `FRONTIER`。
 
-| --model | 最高档 | 每百万 Token 估价，元（输入 / 缓存命中 / 含思考的输出） |
+| --model | 默认档 | 每百万 Token 估价，元（输入 / 缓存命中 / 含思考的输出） |
 |---|---|---|
 | `opencode:bailian/qwen4-max` | xhigh | 10 / 10 / 30，缓存按未打折输入价保守估计 |
+| `opencode:bailian/deepseek-v4.1-flash-1214` | max | 2 / 0.04 / 8，按忙时估计 |
 | `opencode:bailian/deepseek-v4-pro-0813` | max | 9 / 0.9 / 27，按 Pro 旗舰忙时价 |
 | `opencode:bailian/glm-5.4` | max | 8 / 1.6 / 28 |
 | `opencode:bailian/kimi-k3.1-pro` | max | 13 / 1.3 / 68 |
 | `opencode:bailian/MiniMax/MiniMax-M4` | max | 5 / 0.3 / 20 |
+| `opencode:ark-agent/doubao-seed-2.1-pro` | high | Agent Plan 专属密钥，按套餐额度抵扣 |
 | `opencode:ark/doubao-seed-2-1-pro-260915` | high | 需另配方舟密钥及当前适用的价格 |
 
 单型号可用 `--prices 输入价 缓存命中价 输出价` 覆盖估算。计价按未命中输入、命中输入和完整输出三部分求和。忽略免费额度、促销、时段及实际结算差异，请以账单为准。可查阅[百炼价格](https://help.aliyun.com/zh/model-studio/model-pricing)、[缓存计价](https://help.aliyun.com/zh/model-studio/context-cache)、[千问思考强度](https://help.aliyun.com/zh/model-studio/qwen4-max)、[深度思考](https://help.aliyun.com/zh/model-studio/deep-thinking)、[DeepSeek](https://help.aliyun.com/zh/model-studio/deepseek-api)、[Kimi](https://help.aliyun.com/zh/model-studio/kimi-api)和[方舟参数表](https://console.volcengine.com/ark/region%3Acn-beijing/docs/model-parameter-support)。
+
+## 显式选择档位
+
+下列命令只预览 30 份作答，不请求推理。Kimi K3.1 Pro 和 MiniMax M4 可选 `@medium`，DeepSeek V4.1 Flash 1214 可选 `@high`。根据 [DeepSeek 的档位说明](https://api-docs.deepseek.com/guides/thinking_mode/)，其 Medium 请求会映射为 High，所以本项目拒绝把 1214 登记成 Medium。MiniMax 需要先在北京区模型广场开通[文本模型直供服务](https://help.aliyun.com/zh/model-studio/minimax-api-by-minimax)。
+
+```sh
+python3 -B experiments/bench/cli.py plan --suite ten --jobs 9 --board \
+  --model opencode:bailian/deepseek-v4.1-flash-1214@high \
+  --model opencode:bailian/kimi-k3.1-pro@medium \
+  --model opencode:bailian/MiniMax/MiniMax-M4@medium
+```
 
 ## 验证与发题
 
@@ -36,7 +72,7 @@ python3 -B experiments/bench/cli.py plan --model opencode:bailian/qwen4-max --su
 python3 -B experiments/bench/cli.py check --model opencode:bailian/qwen4-max --suite ten
 ```
 
-下面的 `run` 会产生按量调用。每个组合一次，单题限时 45 分钟。OpenCode 默认串行，支持两路作答和串行判题。默认不设金额或请求次数上限，发送给上游的请求不附加输出 Token 限制。服务端仍有自身上限。可选 `--max-requests` 限制单题请求数，`--budget-cny` 按估算费用预留单次输入和最多 12,288 个输出 Token。显式设置金额限制会压缩长推理可用空间，触顶未交付时记为无效。
+下面的 `run` 会产生按量调用。每个组合一次，单题限时 45 分钟。OpenCode 默认串行。用 `--jobs 9` 可让同一批次最多九份工单同时作答，谁先交卷就先进入串行验收。增加并发不会增加题数或轮数，实际吞吐受机器负载和厂商限流影响。默认不设金额或请求次数上限，发送给上游的请求不附加输出 Token 限制。服务端仍有自身上限。可选 `--max-requests` 限制单题请求数，`--budget-cny` 按估算费用预留单次输入和最多 12,288 个输出 Token。显式设置金额限制会压缩长推理可用空间，触顶未交付时记为无效。
 
 ```sh
 python3 -B experiments/bench/cli.py run --model opencode:bailian/qwen4-max --task ledger-audit --board
@@ -44,16 +80,17 @@ python3 -B experiments/bench/cli.py run --model opencode:bailian/qwen4-max --tas
 
 - 可重复传入 `--model`。默认四题，指定 `--task` 时仅发所选题目。将上例的 `--task ledger-audit` 换为 `--suite ten` 可发全部十题。独立评测项目也包含全部十题和局域网榜。
 - `--board` 将公开字段另存到 `.local/bench-board/`，仅合并同一正式题库的新作答。每个型号旁显示思考强度。单题也参加排名，未跑题目不计失败或验收进度。仅计每题首次有效交付，同题补测不会累计两次。按通过题数降序、通过题累计作答毫秒升序排列，同分同用时并列。用量保留在本机作答证据中，榜单只展示结果和用时。
-- 三方对账沿用原榜的 `test-only-imports` 复核。仅当初判问题全部是已有规则覆盖的测试文件导入时，使用与原榜三份复核相同摘要的审查器，对全部原文件执行自测、竞态、业务和峰值验收。保留初判 `grade-original.json`、复核证据 `review-ledger.json` 和原作答用时。
+- 三方对账和 Raft KV 统一使用 [测试文件导入复核](README.md)。复核保留原始文件、作答用时和初判记录。仅测试代码中的指定只读导入可以进入复核，仍需通过全部正式验收。
 - 局域网榜从空榜开始，以当前题库的清单摘要区分批次。可用 `python3 -B experiments/bench/lan_board.py --snapshot .local/十题榜.html` 导出当前合并结果。批次的 `index.html` 仅列本批，`replay` 只复验已封存的有效提交，不重新调用模型。
 - 每次作答只挂载临时题包和只读工具。Docker 禁用网络，模型请求经容器内回环地址和标准输入输出由宿主转发至固定地址。禁止检索外网、MCP、其他助手、跨目录读取和任意终端命令。允许工作区读写搜索、`gofmt -w .` 和离线 `go test ./...`。部分多模块工程需由外部裁判完成全量测试。
-- 每个作答目录保留 `request.json`、去敏的 `events.jsonl` 和 `attempt.json`。仅使用服务端返回的实际型号。缺报标为 unreported，改派、会话更换、计量不完整或输出截断标为 INVALID。用量以每次 API 返回为主，CLI 的 step_finish 仅用于核对，避免重复计算缓存和思考。不会把密钥、原始提示、工具正文或思考内容写入事件记录。
+- 每个作答目录保留 `request.json`、去敏的 `events.jsonl` 和 `attempt.json`。仅使用服务端返回的实际型号。缺报标为 unreported，改派、会话更换、计量不完整或未成功恢复的输出截断标为 INVALID。用量以每次 API 返回为主，CLI 的 step_finish 仅用于核对，避免重复计算缓存和思考。不会把密钥、原始提示、工具正文或思考内容写入事件记录。
 
 ## 离线回归与旧协议
 
 ```sh
 python3 -B experiments/bench/test_cli.py
 BENCH_TEST_DOCKER=1 python3 -B experiments/bench/test_opencode.py
+BENCH_TEST_DOCKER=1 python3 -B experiments/bench/test_opencode_resume.py
 python3 -B experiments/bench/test_lan_board.py
 ```
 

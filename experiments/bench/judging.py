@@ -56,7 +56,7 @@ def judge(key, dest, snapshot):
     reviewed = None
     if policy.review and not report["passed"]:
         reviewer = importlib.import_module(policy.review)
-        reviewed = reviewer.review(dest, snapshot)
+        reviewed = reviewer.review(dest, snapshot, key=key)
         if reviewed:
             reviewer.publish_review(dest, reviewed)
             report = read(grade)

@@ -49,7 +49,7 @@ def files():
     for name in ("experiments/repo-triage/sandbox.mjs",
                  "v191/medium/plan.mjs","v191/medium/flags.json"):
         yield name, ROOT/name
-    for module in ("box","collect","contract","isolation","command-guard","judge","lib","metadata","plan"):
+    for module in ("box","collect","contract","isolation","command-guard","tool-policy","judge","lib","metadata","plan"):
         path = ROOT/"v191/runner"/(module+".mjs")
         yield path.relative_to(ROOT).as_posix(),path
 

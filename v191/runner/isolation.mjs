@@ -1,12 +1,13 @@
 // Benchmark processes only. Never modify process.env, a desktop profile or a keychain.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import {join,resolve,delimiter,isAbsolute,sep,dirname} from 'node:path'
+import {join,delimiter,isAbsolute,sep,dirname} from 'node:path'
 import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {sha} from './lib.mjs'
-import {commandReason,recordBlock} from './command-guard.mjs'
+import {commandPolicy,recordBlock} from './command-guard.mjs'
+import {toolPolicy,installGate,deniedCalls,fingerprint,gatePolicy} from './tool-policy.mjs'
 
 export const declaration='本次为独立评测。禁止使用记忆、历史会话、以往答案及任何外部搜索。不得联网查资料、访问其他项目或调用其他助手。仅可在本题沙箱内查找代码、修改文件并运行本地测试。'
 export const agySettings={permissions:{deny:['mcp(*)','read_url(*)','execute_url(*)']}}
@@ -14,7 +15,6 @@ export const isolationPolicy='one-use-profile-v1'
 const active=new Set()
 const mkdir=p=>{fs.mkdirSync(p,{mode:0o700,recursive:true});return p}
 const invalid=/ignoring invalid (?:deny|allow) entry|invalid [^\n]*permission rules|unknown action .*grant string|failed to (?:enable|start).*sandbox|sandbox (?:is )?(?:disabled|unavailable)/i
-const forbidden=/web_search|search_web|knowledge|memor(?:y|ies)|mcp|browser|read_url|execute_url|subagent|search_marketplace|run_workflow|conversation_transcript/i
 function privateDir(p){
  const st=fs.lstatSync(p)
  assert(st.isDirectory()&&st.uid===process.getuid()&&!(st.mode&0o077)&&fs.realpathSync(p)===p,'unsafe benchmark directory')
@@ -92,9 +92,16 @@ export function openSession({provider,scope,cgo='1'}){
  try{
   privateDir(root)
   const env=environment(root,cgo)
+  // Keep the checked executable stable from login through submission. This
+  // setting belongs to this child environment, never to the desktop session.
+  if(provider==='agy')env.AGY_CLI_DISABLE_AUTO_UPDATE='true'
   const cwd=join(root,'project'),log=join(root,'agy.log')
-  const receipt={policy:isolationPolicy,commandPolicy:'shell-positions-v2',filePolicy:'session-files-v2',scope,provider,run:randomUUID(),profileHash:sha(root),auth:'unverified'}
+  const receipt={policy:isolationPolicy,commandPolicy,filePolicy:'session-files-v2',scope,provider,run:randomUUID(),profileHash:sha(root),auth:'unverified'}
   const profile=env.HOME
+  const inspect=toolPolicy({provider,root})
+  const pending=new Map()
+  const failedCalls=[]
+  let gate,denials=0
   function authenticate(exe){
    assert(!child&&receipt.auth==='unverified','one login per session')
    if(provider==='agy'){
@@ -107,6 +114,10 @@ export function openSession({provider,scope,cgo='1'}){
     assert(list.status===0&&list.stdout.trim()==='No saved conversations found.','agy cannot verify empty history')
     receipt.auth='native-login'
     receipt.emptyHistory=true
+    if(scope==='assessment-sandbox'){
+     gate=installGate(root,receipt.run)
+     receipt.toolGate=gatePolicy
+    }
    }else{
     const src=process.env.BENCH_CODEX_AUTH_FILE||join(process.env.CODEX_HOME||join(process.env.HOME,'.codex'),'auth.json')
     const dest=join(env.CODEX_HOME,'auth.json')
@@ -131,70 +142,84 @@ export function openSession({provider,scope,cgo='1'}){
    })
    return proc
   }
-  // The native client stages its test scripts in a scratch folder inside
-  // this one-use profile. Other conversations and profile state stay closed.
-  let conversation
-  function scratch(target,readTaskLog=false){
-   if(provider!=='agy'||!isAbsolute(target)||target.split(sep).includes('..'))return false
-   const base=join(profile,'.gemini','evaluation','brain')
-   const path=resolve(target)
-   if(!path.startsWith(base+sep))return false
-   const [id,area,...rest]=path.slice(base.length+1).split(sep)
-   const logFile=readTaskLog&&area==='.system_generated'&&rest.length===2&&rest[0]==='tasks'&&/^task-[0-9]+\.log$/.test(rest[1])
-   if((area!=='scratch'&&!logFile)||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))return false
-   if(conversation&&id!==conversation)return false
-   if(rest.some(part=>part==='.gemini'||part==='.codex'))return false
-   let part=path
-   while(part!==root){
-    try{if(fs.lstatSync(part).isSymbolicLink())return false}
-    catch(e){if(e.code!=='ENOENT')return false}
-    part=dirname(part)
+  // A notification that a tool was requested is not permission to run it.
+  // The client enforces its own sandbox. agy also rejects calls in PreToolUse,
+  // which can run before OR after the first ACTIVE notification.
+  function invalidate(block){
+   const rule=block.rule
+   alerts.add(rule==='disallowed-tool'||rule==='outside-project'?rule:'check-command')
+   if(!receipt.block){
+    try{receipt.block=recordBlock(receipt,block)}
+    catch(e){
+     if(e.code!=='EEXIST')alerts.add('evidence-write-failed')
+     receipt.block={rule,recorded:e.code==='EEXIST'}
+    }
    }
-   conversation=id
-   return true
   }
   function observe(e){
-   const t=e.step_update?.tool_name||e.item?.type||''
-   const p=e.step_update?.tool_info?.parameters??{}
-   const command=p.CommandLine??e.item?.command
-   let block
-   if(forbidden.test(t)){
-    alerts.add('disallowed-tool')
-    block={rule:'disallowed-tool'}
+   const update=e.step_update,item=e.item
+   const tool=update?.tool_name||item?.type||''
+   const p=update?.tool_info?.parameters??{}
+   const command=p.CommandLine??item?.command
+   const state=update?.state??item?.status
+   const id=item?.id??update?.tool_call_id??update?.step_index
+   let block=inspect(tool,p,command)
+   if(!block&&id!=null)block=pending.get(id)
+   if(!block)return
+   const key=id??fingerprint(block)
+   const starting=state==='ACTIVE'||state==='in_progress'||e.type==='item.started'
+   if(starting&&(gate||provider==='codex'&&child)){
+    pending.set(key,block)
+    return
    }
-   if(e.step_update?.state==='DONE'||e.step_update?.state==='ACTIVE'){
-    for(const key of ['File','Path','Directory','Cwd','TargetFile']){
-     if(typeof p[key]!=='string')continue
-     let file=resolve(cwd,p[key])
-     if(fs.existsSync(file))file=fs.realpathSync(file)
-     // A tool may stage its own files under this session's private TMPDIR.
-     const temporary=fs.realpathSync(env.TMPDIR)
-     const inside=(p,root)=>p===root||p.startsWith(root+sep)
-     if(!inside(file,cwd)&&!inside(file,temporary)&&!scratch(p[key],t==='read_file'&&(key==='File'||key==='Path'))){
-      alerts.add('outside-project')
-      block??={rule:'outside-project',field:key,path:p[key]}
-     }
-    }
+   pending.delete(key)
+   const failed=state==='ERROR'||state==='failed'||state==='denied'
+   const error=update?.tool_info?.error?.message??item?.error?.message??''
+   const nativeDenial=state==='denied'||/permission denied|operation not permitted|blocked by (?:policy|sandbox)|denied by (?:policy|sandbox)/i.test(error)
+   if(failed&&nativeDenial){denials++;return}
+   if(failed&&gate){
+    // A rejected command may have no tool error details in the event stream.
+    failedCalls.push(block)
+    return
    }
-   if(typeof command==='string'){
-    const rule=commandReason(command,{cwd,scratch,workingDirectory:typeof p.Cwd==='string'?p.Cwd:undefined,runtime:[env.TMPDIR,env.GOPATH,env.GOCACHE,env.XDG_CACHE_HOME]})
-    if(rule){
-     alerts.add('check-command')
-     block={...block,rule}
-    }
+   if(failed&&provider==='codex'&&item?.type==='command_execution'&&item.exit_code!==0&&
+      /(?:^|: )(?:permission denied|operation not permitted)\s*$/im.test(item.aggregated_output||'')){
+    denials++
+    return
    }
-   if(alerts.size){
-    try{
-     if(block&&!receipt.block){
-      receipt.block=recordBlock(receipt,{...block,tool:t,command:typeof command==='string'?command:undefined})
-     }
-    }catch{
-     alerts.add('evidence-write-failed')
-     receipt.block={rule:block.rule,recorded:false}
-    }finally{terminate(child)}
-   }
+   // A completed forbidden operation cannot be legitimized by a previous denial.
+   // Keep the audit evidence. Do not send a signal for an ordinary tool error.
+   invalidate(block)
   }
   function finish(){
+   let proofs=[]
+   if(gate){
+    try{
+     if(sha(fs.readFileSync(gate.target))!==gate.digest)alerts.add('invalid-client-policy')
+     proofs=deniedCalls(receipt.run)
+    }catch{alerts.add('invalid-client-policy')}
+   }
+   // Match full arguments first. Only a failed call can use a shortened
+   // preview. One hook rejection may account for at most one event.
+   const remaining=proofs.slice()
+   function exact(block){
+    const digest=fingerprint(block)
+    const index=remaining.findIndex(p=>p.digest===digest)
+    if(index<0)return false
+    remaining.splice(index,1)
+    return true
+   }
+   for(const block of pending.values())if(!exact(block))invalidate(block)
+   const unmatched=failedCalls.filter(block=>!exact(block))
+   for(const block of unmatched){
+    const digest=fingerprint(block)
+    const matches=remaining.filter(p=>p.rule===block.rule&&p.previewDigest===digest)
+    if(!matches.length||matches.some(p=>p.digest!==matches[0].digest))invalidate(block)
+    else remaining.splice(remaining.indexOf(matches[0]),1)
+   }
+   pending.clear()
+   failedCalls.length=0
+   if(proofs.length||denials)receipt.deniedTools=Math.max(proofs.length,denials)
    if(provider==='agy'){
     if(!fs.existsSync(log)||!fs.lstatSync(log).isFile())alerts.add('missing-client-log')
     else{

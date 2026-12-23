@@ -1,6 +1,6 @@
 # 后端模型评测
 
-用十个 Go 工程测试模型能否修复线上故障、完成存量需求，并在并发、故障和资源限制下保持业务正确。支持 Codex、Gemini（agy）和 OpenCode。
+用十个 Go 工程测试模型能否修复线上故障、完成存量需求，并在并发、故障和资源限制下保持业务正确。支持 Codex、agy（Gemini、Claude）和 OpenCode。
 
 [运行手册](experiments/bench/README.md) · [OpenCode 接入](experiments/bench/OPENCODE.md) · [架构与维护](docs/architecture.md) · [历史报告](CURRENT.md)
 

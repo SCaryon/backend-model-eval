@@ -1,6 +1,7 @@
 """Launch isolated model attempts, grade delivered code or replay a frozen batch."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as PoolTimeout
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import math
@@ -19,14 +20,14 @@ from registry import CONTROLS
 from providers import PROVIDERS
 from provenance import launcher, verify_launcher
 from judging import judge
-from opencode_meter import FRONTIER, profile as oc_profile
+from opencode_meter import AGENT_PLAN, FRONTIER, profile as oc_profile
 
 
 def profile(text):
     provider, sep, model = text.partition(":")
     if provider == "opencode":
         try:
-            oc_profile(text,1,1)
+            oc_profile(text,None,None)
         except ValueError as e:
             raise argparse.ArgumentTypeError(str(e)+"。可选 "+"、".join(FRONTIER)) from e
         return text
@@ -55,7 +56,8 @@ def parse(argv):
             sub.add_argument("--max-requests",type=int,help="可选，OpenCode 每题最多模型请求数")
             sub.add_argument("--budget-cny",type=float,help="可选，OpenCode 每题人民币估算上限")
             sub.add_argument("--prices",nargs=3,type=float,metavar=("INPUT","CACHE","OUTPUT"),help="单型号每百万 Token 人民币价格")
-            sub.add_argument("--model", type=profile, action="append", required=(cmd == "run"))
+            sub.add_argument("--model", type=profile, action="append", required=(cmd == "run"),
+                             help="可重复，OpenCode 可用 型号@档位 显式选择已登记的思考强度")
             sub.add_argument("--effort", default="medium", choices=("low","medium","high","xhigh"))
         if cmd in ("run", "plan"):
             sub.add_argument("--board", action="store_true", help="接入十题实时榜，按实际交付计分")
@@ -75,15 +77,19 @@ def parse(argv):
         if ((args.budget_cny is not None and (not math.isfinite(args.budget_cny) or args.budget_cny<=0))
                 or (args.max_requests is not None and args.max_requests<=0)):
             p.error("请指定正数预算和请求上限")
-        if getattr(args,"jobs",1)>2:
-            p.error("OpenCode 批次最多两路并发")
+        if getattr(args,"jobs",1)>9:
+            p.error("OpenCode 批次最多九路并发")
+        args.oc_specs = {}
         try:
             for label in oc_models:
                 spec=oc_profile(label,args.max_requests,args.budget_cny,args.prices)
-                if not spec["prices"] and args.action=="run":
+                args.oc_specs[label.partition("@")[0]] = spec
+                if not spec["prices"] and spec["channel"]!=AGENT_PLAN and args.action=="run":
                     p.error("该型号没有内置价格，请用 --prices 指定输入、缓存、输出单价")
         except ValueError as exc:
             p.error(str(exc))
+        # Keep the effort in the receipt. The board appends it once to the label.
+        args.model = [m.partition("@")[0] for m in models]
     if getattr(args,"jobs",1) <= 0:
         p.error("并发数必须为正")
     for field in ("task", "model"):
@@ -153,7 +159,7 @@ def make_plan(args):
         plan["openCodeMaxRequests"]=count*args.max_requests if args.max_requests else None
         plan["openCodeBudgetCny"]=count*args.budget_cny if args.budget_cny else None
         if len(models)==len(plan["opencode"]):
-            plan["effort"]="各型号最高思考强度"
+            plan["effort"]=" / ".join(dict.fromkeys(spec["variant"] for spec in plan["opencode"].values()))
     return plan
 
 
@@ -293,11 +299,16 @@ def main(argv=None):
             if p.returncode:errors.append(key)
         return int(bool(errors))
     plan["system"]=check_system()
+    with ExitStack() as resources:
+        return run_checked(args, plan, resources)
+
+
+def run_checked(args, plan, resources):
     clients={}
     for name in getattr(args,"model",None) or []:
         provider=name.split(":",1)[0]
         if provider in clients:continue
-        clients[provider], receipt = PROVIDERS[provider].check(plan)
+        clients[provider], receipt = PROVIDERS[provider].check(plan, resources)
         plan.setdefault("clients",{})[provider] = receipt
     if args.action=="check":
         print(json.dumps({"tasks":list(plan["tasks"]),"system":plan["system"],"clients":plan.get("clients",{})},indent=2))
