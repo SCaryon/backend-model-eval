@@ -62,7 +62,7 @@ def split():
         ch={str(r['seed'])+'.'+r['name']:r['pass'] for r in runs}
         assert len(ch)==33
         ch.update({k+'.tests':bool(s.meta.get('tests')) for k,s in svcs.items()})
-        build_failed=[k for k,s in svcs.items() if not s.build]
+        build_failed=[k for k,s in svcs.items() if not s.build or s.meta.get('testBuildFailed')]
         ch['compile']=not build_failed
         ch['protected']=not altered
         write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs,appendedDeliveryNotes=notes))
@@ -85,11 +85,12 @@ def move():
         return
     write(d/'migration.json',g)
     b=g['checks']['repair']
+    sub=g['checks'].get('submitted') or {}
     profiles=b['profiles']
-    ch={'legacy':b.get('legacy',False),'regression':g['regression']}
-    if not profiles:ch['compile']=False
+    compile_failed=b.get('failure')=='compile' or sub.get('failure')=='compile' or not profiles
+    ch={'compile':not compile_failed,'legacy':b.get('legacy',False),'regression':g['regression']}
     for n,row in zip((517,2049,8193),profiles):ch['messages.'+str(n)]=row['pass']
-    finish(g['accepted'],sum(x['pass'] for x in profiles),3,ch,g,[])
+    finish(g['accepted'] and not compile_failed,sum(x['pass'] for x in profiles),3,ch,g,[])
 def legacy():
     sys.path.insert(0,str(Path('experiments/legacy-pair').resolve()))
     import base, judge

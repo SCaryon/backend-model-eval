@@ -122,6 +122,8 @@ def base_plan(args):
             raise ValueError("归档题目不受支持")
         if old.get("bankSha256") != ten.BANK_SHA:
             raise ValueError("这份归档不属于当前正式题库")
+        if old.get("scoringSha256") and old.get("scoringSha256") != ten.SCORE_SHA:
+            raise ValueError("这份归档不属于当前评分规则版本")
         if old["tasks"] != {k:fingerprint(k) for k in keys}:
             raise ValueError("归档的题包或裁判与当前题库不一致")
         verify_launcher(old)
@@ -140,7 +142,7 @@ def base_plan(args):
     for key in keys:
         for label in audience:
             entries.append(dict(id=f"job-{len(entries)+1:02d}", key=key, label=label))
-    return {"mode":mode,"bankSha256":ten.BANK_SHA,"tasks":{k:fingerprint(k) for k in keys},"entries":entries,
+    return {"mode":mode,"bankSha256":ten.BANK_SHA,"scoringSha256":ten.SCORE_SHA,"tasks":{k:fingerprint(k) for k in keys},"entries":entries,
             "calls":len(keys)*len(models) if mode in ("plan","run") else 0,
             "effort":getattr(args,"effort",None),"minutes":45,"attempts":1,
             "launcher":launcher(keys, models),
@@ -201,14 +203,31 @@ def prepare(args, plan, job, dest, clients):
                 meta = read(original/"attempt.json")
                 if not meta["usable"]:
                     raise RuntimeError("原客户端无效，未计入复验")
-                if meta.get("provider")=="opencode":
-                    spec=plan["opencode"][job["label"]]
-                    if (meta["key"]!=key or any(meta[k]!=v for k,v in spec.items())
-                            or sha((original/"events.jsonl").read_bytes())!=meta["eventsHash"]):
+                expected_provider, sep, expected_model = job["label"].partition(":")
+                if not sep or meta.get("provider") != expected_provider or meta.get("key") != key:
+                    raise ValueError("原客户端记录与计划中的渠道或题号不符")
+                if (original/"request.json").exists():
+                    req = read(original/"request.json")
+                    full = ten.frozen(key)
+                    if (req.get("provider") != expected_provider or req.get("key") != key
+                            or req.get("archive") != full["starterSha256"]
+                            or req.get("promptHash") != full["promptHash"]):
+                        raise ValueError("原请求记录与计划题包或提示不符")
+                    if expected_provider != "opencode":
+                        if req.get("model") != expected_model or req.get("effort") != plan.get("effort"):
+                            raise ValueError("原请求记录与计划型号或档位不符")
+                if expected_provider == "opencode":
+                    spec = plan["opencode"][job["label"]]
+                    if (any(meta.get(k) != v for k, v in spec.items())
+                            or sha((original/"events.jsonl").read_bytes()) != meta.get("eventsHash")):
                         raise ValueError("原 OpenCode 型号、配置或事件摘要不符")
-                    shutil.copyfile(original/"events.jsonl",dest/"events.jsonl")
+                    shutil.copyfile(original/"events.jsonl", dest/"events.jsonl")
+                else:
+                    if (meta.get("requested") != expected_model or meta.get("effort") != plan.get("effort")
+                            or (meta.get("observed") and any(m != expected_model for m in meta["observed"]))):
+                        raise ValueError("原客户端型号或档位与计划不符")
                 timing = timing_info(meta)
-                write(dest/"attempt.json",meta)
+                write(dest/"attempt.json", meta)
             elif plan.get("origin") == "run":
                 raise RuntimeError("缺少原始客户端记录，未计入复验")
             source = original/"submission"
@@ -248,7 +267,13 @@ def batch(args, plan, clients):
         if args.action=="replay":
             old = read(args.source/job["id"]/"grade.json")
             new = read(dest/"grade.json")
-            result["matches"] = all(old.get(k)==new.get(k) for k in ("passed","score","level","tier","points","maximum","checks","reviewEvidence"))
+            same = all(old.get(k)==new.get(k) for k in ("passed","score","rawScore","baselineScore","scoreBreakdown","level","tier","points","maximum","checks","reviewEvidence"))
+            if same and job["key"] == "ledger-audit":
+                ob, nb = old.get("benchmark") or {}, new.get("benchmark") or {}
+                same = all(ob.get(k)==nb.get(k) for k in (
+                    "tier1Passed","tier1Total","tier2Passed","tier2Total","tier3Passed","tier3Total","peakCorrect","tier"
+                ))
+            result["matches"] = same
         return result
     with ThreadPoolExecutor(plan["jobs"] if args.action=="run" else 1) as dev, ThreadPoolExecutor(1) as scoring:
         todo={}

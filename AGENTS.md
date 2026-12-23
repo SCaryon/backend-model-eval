@@ -32,4 +32,4 @@ python3 -B experiments/bench/cli.py check --task ledger-audit --model opencode:b
 
 实测时将对应预览命令的 `plan` 换成 `run`，保留其他参数。`check` 不接收 `--board`。仅在用户要求完整十题时，将单题参数替换为 `--suite ten`。
 
-`--board` 把结果写入 `.local/bench-board/`，由 [lan_board.py](experiments/bench/lan_board.py) 按正式题库摘要读取。单题也上榜，未跑题目不算失败。同型号、同档、同题只计首次有效交付。模型名旁标注实际思考档位。按 AC 数降序、通过题累计作答毫秒升序排名。保留其他会话正在写入的批次，不手改成绩。需要离线联合榜时运行 `python3 -B experiments/bench/lan_board.py --snapshot output/十题联合榜.html`。
+`--board` 把结果写入 `.local/bench-board/`，由 [lan_board.py](experiments/bench/lan_board.py) 按正式题库摘要与评分规则摘要双校验读取。单题也上榜，未跑题目不算失败。同型号、同档、同题只计首次有效交付。模型名旁标注实际思考档位。每题采用基线归一化百分制（满分 100 分，总分 1000 分），按总分降序、得分题累计作答毫秒升序排名。保留其他会话正在写入的批次，不手改成绩。需要离线联合榜时运行 `python3 -B experiments/bench/lan_board.py --snapshot output/十题联合榜.html`。

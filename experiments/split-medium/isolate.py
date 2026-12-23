@@ -42,6 +42,7 @@ cd /stage/old
 go build -trimpath -buildvcs=false -o /tmp/old .
 cd /stage/new
 echo BUILDING_MODULE >&2
+go build -trimpath -buildvcs=false ./...
 go build -trimpath -buildvcs=false -o /tmp/ref .
 echo COMPILED >&2
 cd /tmp
@@ -108,12 +109,15 @@ class Service:
                 logs=data.decode(errors='replace')
                 if self.proc.returncode not in (0,43):raise Infra(self.role+' docker exit '+str(self.proc.returncode)+self.err.read_text(errors='replace')[-330:])
                 cases={}
+                test_build_failed=False
                 for line in logs.splitlines():
                     try:x=json.loads(line)
                     except Exception:continue
+                    if isinstance(x,dict) and (x.get('Action')=='build-fail' or x.get('FailedBuild')):
+                        test_build_failed=True
                     if isinstance(x,dict) and x.get('Test') and x.get('Action') in ['pass','fail','skip']:
                         cases[x['Package']+'/'+x['Test']]=x['Action']
-                self.meta.update(tests=self.proc.returncode==0,cases=cases)
+                self.meta.update(tests=self.proc.returncode==0,cases=cases,testBuildFailed=test_build_failed)
                 if self.proc.returncode:self.meta['testDiagnostic']=logs[-2800:]
             else:self.proc.wait(timeout=10)
         finally:

@@ -6,7 +6,7 @@ import sys
 
 from engine import HERE, ROOT, docker_ready, file_tree, read, write
 from registry import POLICIES
-from scoring import MAX_SCORE, score_report
+from scoring import MAX_SCORE, score_detail
 from ten import inputs, frozen
 
 
@@ -62,17 +62,21 @@ def judge(key, dest, snapshot):
             reviewer.publish_review(dest, reviewed)
             report = read(grade)
             verify()
-    score, breakdown = score_report(key, report)
-    report["score"] = score
+    detail = score_detail(key, report)
+    report["score"] = detail["score"]
+    report["rawScore"] = detail["rawScore"]
+    report["baselineScore"] = detail["baselineScore"]
     report["maxScore"] = MAX_SCORE
-    report["scoreBreakdown"] = breakdown
+    report["scoreBreakdown"] = detail["breakdown"]
     write(grade, report)
     points = report.get("level", report.get("tier", report.get("points")))
     if (type(points) is not int or not 0 <= points <= policy.maximum
             or report.get("maximum", policy.maximum) != policy.maximum):
         raise ValueError("裁判未返回有效分数")
-    result = dict(status="AC" if report["passed"] else "FAIL", score=score, maxScore=MAX_SCORE,
-                  scoreBreakdown=breakdown, points=points,
+    result = dict(status="AC" if report["passed"] else "FAIL",
+                  score=detail["score"], rawScore=detail["rawScore"],
+                  baselineScore=detail["baselineScore"], maxScore=MAX_SCORE,
+                  scoreBreakdown=detail["breakdown"], points=points,
                   failed=[k for k,v in report["checks"].items() if not v],
                   benchmark=report.get("benchmark"))
     if reviewed:

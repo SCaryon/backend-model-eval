@@ -27,10 +27,14 @@ def container(d,script,stdin=''):
 def migration(d,own):
     if own:
         r=container(d,'for app in chat ops relay views; do (cd "$app" && go test -trimpath -count=1 -timeout=60s ./...); done')
-        return {'passed':r.returncode==0,'log':(r.stdout+'\n'+r.stderr)[-1500:]}
+        combined=r.stdout+'\n'+r.stderr
+        out={'passed':r.returncode==0,'log':combined[-1500:]}
+        if r.returncode and '[build failed]' in combined:
+            out['failure']='compile'
+        return out
     build='''mkdir -p /tmp/lab/bin
 for app in chat ops relay views;do
-  ( cd "$app" && go build -trimpath -o /tmp/lab/bin/"$app" . )
+  ( cd "$app" && go build -trimpath ./... && go build -trimpath -o /tmp/lab/bin/"$app" . )
 done
 python3 -B -I -'''
     verifier=(HERE/'accept.py').read_text().split("if __name__==")[0]+'''

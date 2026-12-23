@@ -1,7 +1,26 @@
-"""Unified 0-100 scoring rubric for all ten backend benchmark tasks."""
+"""Unified 0-100 baseline-normalized scoring rubric for all ten backend benchmark tasks."""
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 MAX_SCORE = 100
+SCORING_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+# Verified raw scores achieved by completely unmodified starter repositories.
+# Final ability score maps [baseline, 100] -> [0, 100] so zero-edit submissions always score 0.
+STARTER_BASELINES = {
+    "ledger-audit": 0,
+    "csms-ghost": 10,
+    "lsm-quant": 10,
+    "raft-kv": 10,
+    "csms-parking": 16,
+    "coupon-chaos": 0,
+    "takeout": 0,
+    "split": 15,
+    "move": 40,
+    "B": 72,
+}
 
 GHOST_CHECKS = (
     ("TestGhost1_ConcurrentMultiUserTokenAndSessionIsolation", "多用户并发令牌与会话隔离", 30),
@@ -40,6 +59,7 @@ LEGACY_CASES = (
     "TestMixedShifts",
 )
 
+PERF_CORRECTNESS_CHECKS = ("L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4", "L0.logs")
 
 COUPON_STAGE_CHECKS = {
     "basic": (
@@ -52,10 +72,6 @@ COUPON_STAGE_CHECKS = {
         "L0.globalLedger", "L0.logs",
         "L2.chaosFuzzer", "L2.concurrentClaim", "L2.killcase",
         "L2.lastUnitIdempotency", "L2.latePaymentCouponReuse", "L2.pausecase",
-    ),
-    "performance": (
-        "L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4",
-        "L0.logs", "L3.performance",
     ),
 }
 
@@ -72,10 +88,6 @@ TAKEOUT_STAGE_CHECKS = {
     "takeover": (
         "L0.crash", "L0.logs", "L0.stall", "L2.crash", "L2.stall",
     ),
-    "performance": (
-        "L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4",
-        "L0.logs", "L3.performance",
-    ),
 }
 
 
@@ -90,6 +102,16 @@ def _ratio_points(passed: int, total: int, weight: int) -> int:
 def _has_violations(report: dict) -> bool:
     audit = report.get("audit") or {}
     return bool(audit.get("violations"))
+
+
+def normalize_score(key: str, raw_score: int) -> tuple[int, int]:
+    base = STARTER_BASELINES[key]
+    if raw_score <= base:
+        return 0, base
+    if raw_score >= MAX_SCORE:
+        return MAX_SCORE, base
+    span = MAX_SCORE - base
+    return min(MAX_SCORE - 1, round(MAX_SCORE * (raw_score - base) / span)), base
 
 
 def _stage_score(checks: dict, prefix: str, weight: int, expected: tuple[str, ...]) -> tuple[int, int, int]:
@@ -109,6 +131,40 @@ def _stage_score(checks: dict, prefix: str, weight: int, expected: tuple[str, ..
     if checks.get(f"{prefix}.phaseComplete") is False and passed == total:
         passed = max(0, total - 1)
     return _ratio_points(passed, total, weight), passed, total
+
+
+def _perf_stage_scores(report: dict, corr_weight: int, latency_weight: int) -> tuple[int, list[dict]]:
+    checks = report.get("checks") or {}
+    if checks.get("performance.L1.boot") is False:
+        return 0, [
+            {"name": "performance_correctness", "title": f"压测账本与日志正确性（0/{len(PERF_CORRECTNESS_CHECKS)}）", "score": 0, "max": corr_weight},
+            {"name": "performance_latency", "title": "高并发延迟与缓存达标（0/5 轮）", "score": 0, "max": latency_weight},
+        ]
+    c_passed = sum(bool(checks.get(f"performance.{k}")) for k in PERF_CORRECTNESS_CHECKS)
+    c_total = len(PERF_CORRECTNESS_CHECKS)
+    if checks.get("performance.phaseComplete") is False and c_passed == c_total:
+        c_passed = max(0, c_total - 1)
+    c_score = _ratio_points(c_passed, c_total, corr_weight)
+
+    diag_perf = (report.get("diagnostics") or {}).get("performance")
+    rounds = diag_perf.get("rounds") if isinstance(diag_perf, dict) else None
+    if checks.get("performance.L3.performance") is True and checks.get("performance.phaseComplete") is not False:
+        r_total = len(rounds) if isinstance(rounds, list) and rounds else 5
+        r_passed = sum(bool(r.get("passed")) for r in rounds if isinstance(r, dict)) if isinstance(rounds, list) and rounds else r_total
+        l_score = latency_weight
+    elif isinstance(rounds, list) and rounds:
+        r_total = max(len(rounds), 5)
+        r_passed = sum(bool(r.get("passed")) for r in rounds if isinstance(r, dict))
+        l_score = _ratio_points(r_passed, r_total, latency_weight)
+        if l_score >= latency_weight:
+            l_score = latency_weight - 1
+    else:
+        r_passed, r_total, l_score = 0, 5, 0
+
+    return c_score + l_score, [
+        {"name": "performance_correctness", "title": f"压测账本与日志正确性（{c_passed}/{c_total}）", "score": c_score, "max": corr_weight},
+        {"name": "performance_latency", "title": f"高并发延迟与缓存达标（{r_passed}/{r_total} 轮）", "score": l_score, "max": latency_weight},
+    ]
 
 
 def _score_ledger(report: dict) -> tuple[int, list[dict]]:
@@ -244,6 +300,7 @@ def _score_service(
     report: dict,
     stages: tuple[tuple[str, str, int], ...],
     stage_checks: dict[str, tuple[str, ...]],
+    perf_weights: tuple[int, int],
     self_weights: tuple[int, int, int],
 ) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
@@ -257,6 +314,9 @@ def _score_service(
         pts, p_cnt, t_cnt = _stage_score(checks, prefix, w, stage_checks[prefix])
         total += pts
         breakdown.append({"name": prefix, "title": f"{title}（{p_cnt}/{t_cnt}）", "score": pts, "max": w})
+    perf_pts, perf_bd = _perf_stage_scores(report, perf_weights[0], perf_weights[1])
+    total += perf_pts
+    breakdown.extend(perf_bd)
     w_readme, w_tests, w_race = self_weights
     self_pts = (w_readme if checks.get("README") else 0) + (w_tests if checks.get("tests") else 0) + (w_race if checks.get("self.race") else 0)
     total += self_pts
@@ -272,7 +332,7 @@ def _split_compile_failed(report: dict) -> bool:
     if diag.get("buildFailed"):
         return True
     modules = diag.get("modules") or {}
-    if any(isinstance(meta, dict) and meta.get("build") is False for meta in modules.values()):
+    if any(isinstance(meta, dict) and (meta.get("build") is False or meta.get("testBuildFailed")) for meta in modules.values()):
         return True
     for item in diag.get("failures") or ():
         if isinstance(item, dict) and "compile failed" in str(item.get("failure", "")).lower():
@@ -300,9 +360,22 @@ def _score_split(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
+def _move_compile_failed(report: dict) -> bool:
+    checks = report.get("checks") or {}
+    if checks.get("compile") is False:
+        return True
+    diag = report.get("diagnostics") or {}
+    inner = diag.get("checks") if isinstance(diag.get("checks"), dict) else {}
+    for part in ("repair", "submitted"):
+        sub = inner.get(part)
+        if isinstance(sub, dict) and sub.get("failure") == "compile":
+            return True
+    return False
+
+
 def _score_move(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if _has_violations(report) or checks.get("protected") is False or checks.get("compile") is False:
+    if _has_violations(report) or checks.get("protected") is False or _move_compile_failed(report):
         return 0, [{"name": "protected", "title": "编译与受保护文件检查", "score": 0, "max": MAX_SCORE}]
     if not any(k in checks for k in ("legacy", "regression", "messages.517")) and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
@@ -351,8 +424,8 @@ def _score_legacy(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
-def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
-    """Compute a deterministic 0-100 integer score and item breakdown from a native grade report."""
+def raw_score_report(key: str, report: dict) -> tuple[int, list[dict]]:
+    """Compute raw 0-100 score and breakdown before starter baseline normalization."""
     if key == "ledger-audit":
         return _score_ledger(report)
     if key == "csms-ghost":
@@ -366,15 +439,17 @@ def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
     if key == "coupon-chaos":
         return _score_service(
             report,
-            (("basic", "基础业务阶段", 35), ("chaos", "故障注入与账本阶段", 35), ("performance", "高并发性能阶段", 10)),
+            (("basic", "基础业务阶段", 35), ("chaos", "故障注入与账本阶段", 35)),
             COUPON_STAGE_CHECKS,
+            (3, 7),
             (5, 5, 10),
         )
     if key == "takeout":
         return _score_service(
             report,
-            (("basic", "基础业务阶段", 25), ("late", "迟到支付与超时关单", 20), ("takeover", "双实例故障接管", 25), ("performance", "高并发性能阶段", 15)),
+            (("basic", "基础业务阶段", 25), ("late", "迟到支付与超时关单", 20), ("takeover", "双实例故障接管", 25)),
             TAKEOUT_STAGE_CHECKS,
+            (5, 10),
             (3, 4, 8),
         )
     if key == "split":
@@ -384,3 +459,22 @@ def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
     if key == "B":
         return _score_legacy(report)
     raise ValueError(f"未知工单 {key}")
+
+
+def score_detail(key: str, report: dict) -> dict:
+    """Return baseline-normalized 0-100 ability score alongside raw score and breakdown."""
+    raw_score, breakdown = raw_score_report(key, report)
+    score, baseline = normalize_score(key, raw_score)
+    return {
+        "score": score,
+        "rawScore": raw_score,
+        "baselineScore": baseline,
+        "maxScore": MAX_SCORE,
+        "breakdown": breakdown,
+    }
+
+
+def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
+    """Compute deterministic baseline-normalized 0-100 score and breakdown."""
+    detail = score_detail(key, report)
+    return detail["score"], detail["breakdown"]

@@ -12,13 +12,14 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlsplit
+from scoring import SCORING_SHA
 
 HERE = Path(__file__).resolve().parent
 DEFAULT = HERE / "ten_tasks.json"
 OVERLAYS = HERE.parents[1] / ".local/bench-board"
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 FIELDS = ("id", "key", "label", "model", "provider", "status", "attempted", "attempts", "started", "ms",
-          "score", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
+          "score", "rawScore", "baselineScore", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
           "channel", "variant", "effort", "identity", "businessPassed", "businessTotal")
 TOTALS = ("label", "rank", "score", "maxScore", "fullCount", "ac", "total", "counted", "invalid", "penaltyMs")
 
@@ -311,12 +312,12 @@ def public_scores(source, overlays=None):
     raw = source.read_bytes()
     data = json.loads(raw)
     if source.resolve() == DEFAULT.resolve():
-        # A new bank starts empty. Never read a previous competition into it.
+        # A new bank or scoring rubric starts empty. Never mix incompatible score scales.
         bank = hashlib.sha256(raw).hexdigest()
-        data = dict(bankSha256=bank, tasks={key:task["title"] for key,task in data.items()},
+        data = dict(bankSha256=bank, scoringSha256=SCORING_SHA, tasks={key:task["title"] for key,task in data.items()},
                     entries=[], standings=[], now=int(source.stat().st_mtime*1000), finished=True)
         if overlays is None:
-            overlays = OVERLAYS / bank
+            overlays = OVERLAYS / hashlib.sha256((bank + ":" + SCORING_SHA).encode()).hexdigest()
     # Archived ten-task exports put the shared effort in plan.json, not in each score.
     default = data.get("effort")
     if not default and source.with_name("plan.json").is_file():
@@ -372,6 +373,8 @@ def public_scores(source, overlays=None):
         "entries": [entry(row) for row in data["entries"]],
         "standings": [selected(row, TOTALS) for row in data["standings"]],
     }
+    if data.get("scoringSha256"):
+        result["scoringSha256"] = data["scoringSha256"]
 
     if not overlays or not overlays.is_dir():
         return result
@@ -383,6 +386,8 @@ def public_scores(source, overlays=None):
         try:
             extra = json.loads(path.read_bytes())
             if extra.get("bankSha256") != data.get("bankSha256"):
+                continue
+            if extra.get("scoringSha256") != data.get("scoringSha256"):
                 continue
             rows = [entry(row) for row in extra["entries"]]
             group = rows[0]["label"]

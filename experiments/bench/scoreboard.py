@@ -106,7 +106,7 @@ def render(out,plan,rows,finished=False):
             details.append(f'<article id="{jid}"><strong>{display} · {NAMES[r["key"]]}　{title}</strong>'
                            f'<div>{info}</div><div>{escape(explanation)}</div>{"　".join(proof)}</article>')
         table.append(f'<tr><td>{rank or "—"}</td><th>{display}</th><td>{score["score"]}/{score["maxScore"]}</td><td>{elapsed}</td>{"".join(cells)}</tr>')
-    write(out/"scores.json",{"mode":plan["mode"],"bankSha256":plan.get("bankSha256"),"finished":finished,"standings":scores,"entries":rows})
+    write(out/"scores.json",{"mode":plan["mode"],"bankSha256":plan.get("bankSha256"),"scoringSha256":plan.get("scoringSha256"),"finished":finished,"standings":scores,"entries":rows})
     origin=plan.get("origin",plan["mode"])
     heading=("离线复验 · " if plan["mode"]=="replay" else "")+TITLES[origin]
     summary=f'{len(groups)} 组 · {len(plan["tasks"])} 题 · {count(rows)} 份通过 · {sum(r["status"]=="INVALID" for r in rows)} 份无效'
