@@ -50,18 +50,51 @@ function status(exe,args,cwd,env){
 function agyStorage(profile){
  return ['--gemini_dir',join(profile,'.gemini'),'--app_data_dir','evaluation']
 }
+function isRealGoSdkRoot(sdkRoot, home){
+ if(!sdkRoot||sdkRoot===home)return false
+ const realHome=fs.existsSync(home)?fs.realpathSync(home):home
+ const gopaths=new Set([join(realHome,'go')])
+ for(const p of (process.env.GOPATH||'').split(delimiter)){
+  if(!p||!isAbsolute(p))continue
+  try{gopaths.add(fs.realpathSync(p))}catch{gopaths.add(p)}
+ }
+ for(const gp of gopaths){
+  if(sdkRoot===gp||sdkRoot.startsWith(gp+sep)||gp.startsWith(sdkRoot+sep))return false
+ }
+ // A real GOROOT has VERSION (go1.x...), pkg/tool, src/runtime/proc.go, and never GOPATH's pkg/mod or src/<host>.
+ try{
+  const ver=fs.readFileSync(join(sdkRoot,'VERSION'),'utf8').trim()
+  if(!/^go\d+\.\d+/.test(ver))return false
+  if(!fs.statSync(join(sdkRoot,'pkg','tool')).isDirectory())return false
+  if(!fs.statSync(join(sdkRoot,'src','runtime','proc.go')).isFile())return false
+  const stdMod=join(sdkRoot,'src','go.mod')
+  if(fs.existsSync(stdMod)&&!/^module std\b/m.test(fs.readFileSync(stdMod,'utf8')))return false
+  if(fs.existsSync(join(sdkRoot,'pkg','mod')))return false
+  for(const host of ['github.com','gitlab.com','bitbucket.org','gopkg.in','golang.org']){
+   if(fs.existsSync(join(sdkRoot,'src',host)))return false
+  }
+  return true
+ }catch{return false}
+}
 function userGoSdk(){
  const home=process.env.HOME
  if(!home)return null
+ const realHome=fs.existsSync(home)?fs.realpathSync(home):home
  const cand=process.env.GO_BIN
  const bins=[...(cand?[dirname(cand)]:[]),...(process.env.PATH||'').split(delimiter)]
  for(const dir of bins){
   if(!dir||!isAbsolute(dir))continue
   const exe=join(dir,'go')
   if(!fs.existsSync(exe))continue
-  if(!dir.startsWith(home+sep))return null
-  const sdkRoot=dirname(dir)
-  if(dir.endsWith(sep+'bin')&&fs.existsSync(join(sdkRoot,'src'))&&sdkRoot!==home)return {bin:dir,root:sdkRoot}
+  let realExe
+  try{
+   realExe=fs.realpathSync(exe)
+   if(!fs.statSync(realExe).isFile())continue
+  }catch{continue}
+  const realBin=dirname(realExe)
+  if(!realBin.startsWith(realHome+sep))return null
+  const sdkRoot=dirname(realBin)
+  if(realBin.endsWith(sep+'bin')&&isRealGoSdkRoot(sdkRoot,realHome))return {bin:realBin,root:sdkRoot}
  }
  return null
 }

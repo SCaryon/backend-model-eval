@@ -1,10 +1,16 @@
 """Assemble starter.zip from vendored Go dependencies and compile isolated Go binaries."""
-import hashlib, io, os, subprocess, sys, tarfile, tempfile, zipfile
+import hashlib, io, os, shutil, subprocess, sys, tarfile, tempfile, zipfile
 from pathlib import Path
 from run import PHASES, here, images, trial, work
 
 starter = here / "starter.zip"
 vendor_donor = here.parent / "takeout-v2/starter.zip"
+
+
+def _gofmt_bytes(raw: bytes) -> bytes:
+    gofmt = shutil.which("gofmt") or "gofmt"
+    p = subprocess.run([gofmt], input=raw, capture_output=True, check=True)
+    return p.stdout
 
 
 def prepare():
@@ -13,7 +19,10 @@ def prepare():
     with zipfile.ZipFile(vendor_donor) as z:
         for n in z.namelist():
             if n in ("go.mod", "go.sum") or (n.startswith("vendor/") and not n.endswith("/")):
-                entries[n] = z.read(n)
+                raw = z.read(n)
+                if n.startswith("vendor/") and n.endswith(".go"):
+                    raw = _gofmt_bytes(raw)
+                entries[n] = raw
     for doc in ("TASK.md", "PRD.md", "BOUNDS.md"):
         entries[doc] = (here / doc).read_bytes()
     with zipfile.ZipFile(starter, "w", compression=zipfile.ZIP_DEFLATED) as z:

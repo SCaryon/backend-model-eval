@@ -41,6 +41,44 @@ LEGACY_CASES = (
 )
 
 
+COUPON_STAGE_CHECKS = {
+    "basic": (
+        "L0.auth", "L0.logs", "L0.remainderExact",
+        "L1.atomicRollback", "L1.confirm", "L1.couponQuota",
+        "L1.rejectRestoresCoupon", "L1.shareAmount", "L1.threshold",
+        "L2.claimQuota", "L2.remainderReturns",
+    ),
+    "chaos": (
+        "L0.globalLedger", "L0.logs",
+        "L2.chaosFuzzer", "L2.concurrentClaim", "L2.killcase",
+        "L2.lastUnitIdempotency", "L2.latePaymentCouponReuse", "L2.pausecase",
+    ),
+    "performance": (
+        "L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4",
+        "L0.logs", "L3.performance",
+    ),
+}
+
+TAKEOUT_STAGE_CHECKS = {
+    "basic": (
+        "L0.auth", "L0.debit", "L0.logs", "L0.refunds", "L0.stock",
+        "L1.atomic", "L1.confirm", "L1.idempotency",
+        "L1.refundConflict", "L1.refundExceeded", "L1.reject",
+        "L2.concurrentRefund", "L2.reverseOrder",
+    ),
+    "late": (
+        "L0.late", "L0.logs", "L1.cancel", "L1.timeout",
+    ),
+    "takeover": (
+        "L0.crash", "L0.logs", "L0.stall", "L2.crash", "L2.stall",
+    ),
+    "performance": (
+        "L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4",
+        "L0.logs", "L3.performance",
+    ),
+}
+
+
 def _ratio_points(passed: int, total: int, weight: int) -> int:
     if total <= 0 or passed <= 0:
         return 0
@@ -54,19 +92,20 @@ def _has_violations(report: dict) -> bool:
     return bool(audit.get("violations"))
 
 
-def _stage_score(checks: dict, prefix: str, weight: int) -> tuple[int, int, int]:
+def _stage_score(checks: dict, prefix: str, weight: int, expected: tuple[str, ...]) -> tuple[int, int, int]:
     boot_key = f"{prefix}.L1.boot"
     if checks.get(boot_key) is False:
-        return 0, 0, 1
-    items = [
-        v for k, v in checks.items()
+        return 0, 0, len(expected)
+    observed = [
+        k[len(prefix) + 1:] for k in checks
         if k.startswith(prefix + ".") and k not in (f"{prefix}.phaseComplete", boot_key)
     ]
-    if not items:
+    all_keys = tuple(dict.fromkeys((*expected, *observed)))
+    if not all_keys:
         ok = bool(checks.get(boot_key)) and checks.get(f"{prefix}.phaseComplete", True) is not False
         return (weight, 1, 1) if ok else (0, 0, 1)
-    passed = sum(bool(v) for v in items)
-    total = len(items)
+    passed = sum(bool(checks.get(f"{prefix}.{k}")) for k in all_keys)
+    total = len(all_keys)
     if checks.get(f"{prefix}.phaseComplete") is False and passed == total:
         passed = max(0, total - 1)
     return _ratio_points(passed, total, weight), passed, total
@@ -201,7 +240,12 @@ def _score_parking(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
-def _score_service(report: dict, stages: tuple[tuple[str, str, int], ...], self_weights: tuple[int, int, int]) -> tuple[int, list[dict]]:
+def _score_service(
+    report: dict,
+    stages: tuple[tuple[str, str, int], ...],
+    stage_checks: dict[str, tuple[str, ...]],
+    self_weights: tuple[int, int, int],
+) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
     if _has_violations(report) or checks.get("protected") is False or checks.get("build") is False:
         return 0, [{"name": "build", "title": "交付合规与离线编译", "score": 0, "max": MAX_SCORE}]
@@ -210,7 +254,7 @@ def _score_service(report: dict, stages: tuple[tuple[str, str, int], ...], self_
     breakdown = []
     total = 0
     for prefix, title, w in stages:
-        pts, p_cnt, t_cnt = _stage_score(checks, prefix, w)
+        pts, p_cnt, t_cnt = _stage_score(checks, prefix, w, stage_checks[prefix])
         total += pts
         breakdown.append({"name": prefix, "title": f"{title}（{p_cnt}/{t_cnt}）", "score": pts, "max": w})
     w_readme, w_tests, w_race = self_weights
@@ -220,10 +264,26 @@ def _score_service(report: dict, stages: tuple[tuple[str, str, int], ...], self_
     return total, breakdown
 
 
+def _split_compile_failed(report: dict) -> bool:
+    checks = report.get("checks") or {}
+    if checks.get("compile") is False:
+        return True
+    diag = report.get("diagnostics") or {}
+    if diag.get("buildFailed"):
+        return True
+    modules = diag.get("modules") or {}
+    if any(isinstance(meta, dict) and meta.get("build") is False for meta in modules.values()):
+        return True
+    for item in diag.get("failures") or ():
+        if isinstance(item, dict) and "compile failed" in str(item.get("failure", "")).lower():
+            return True
+    return False
+
+
 def _score_split(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if _has_violations(report) or checks.get("protected") is False or checks.get("modules") is False:
-        return 0, [{"name": "protected", "title": "模块完整性与受保护文件检查", "score": 0, "max": MAX_SCORE}]
+    if _has_violations(report) or checks.get("protected") is False or checks.get("modules") is False or _split_compile_failed(report):
+        return 0, [{"name": "protected", "title": "模块编译与受保护文件检查", "score": 0, "max": MAX_SCORE}]
     scenario_keys = [k for k in checks if k.startswith(("1.", "2.", "3."))]
     if not scenario_keys and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
@@ -262,10 +322,22 @@ def _score_move(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
+def _legacy_compile_failed(report: dict) -> bool:
+    checks = report.get("checks") or {}
+    if checks.get("compile") is False:
+        return True
+    diag = report.get("diagnostics") or {}
+    for part in ("hidden", "submitted"):
+        sub = diag.get(part)
+        if isinstance(sub, dict) and (sub.get("failure") == "compile" or sub.get("buildFailed")):
+            return True
+    return False
+
+
 def _score_legacy(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
-    if _has_violations(report) or checks.get("protected") is False:
-        return 0, [{"name": "protected", "title": "受保护文件检查", "score": 0, "max": MAX_SCORE}]
+    if _has_violations(report) or checks.get("protected") is False or _legacy_compile_failed(report):
+        return 0, [{"name": "protected", "title": "编译与受保护文件检查", "score": 0, "max": MAX_SCORE}]
     if not any(k in checks for k in LEGACY_CASES) and report.get("passed"):
         return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     reg_pts = 16 if checks.get("regression") else 0
@@ -295,12 +367,14 @@ def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
         return _score_service(
             report,
             (("basic", "基础业务阶段", 35), ("chaos", "故障注入与账本阶段", 35), ("performance", "高并发性能阶段", 10)),
+            COUPON_STAGE_CHECKS,
             (5, 5, 10),
         )
     if key == "takeout":
         return _score_service(
             report,
             (("basic", "基础业务阶段", 25), ("late", "迟到支付与超时关单", 20), ("takeover", "双实例故障接管", 25), ("performance", "高并发性能阶段", 15)),
+            TAKEOUT_STAGE_CHECKS,
             (3, 4, 8),
         )
     if key == "split":

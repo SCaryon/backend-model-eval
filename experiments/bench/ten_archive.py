@@ -62,10 +62,12 @@ def split():
         ch={str(r['seed'])+'.'+r['name']:r['pass'] for r in runs}
         assert len(ch)==33
         ch.update({k+'.tests':bool(s.meta.get('tests')) for k,s in svcs.items()})
+        build_failed=[k for k,s in svcs.items() if not s.build]
+        ch['compile']=not build_failed
         ch['protected']=not altered
         write(d/'split.json',dict(modules={k:s.meta for k,s in svcs.items()},runs=runs,appendedDeliveryNotes=notes))
         finish(all(ch.values()),sum(x['pass'] for x in runs),33,ch,
-               dict(failures=[x for x in runs if not x['pass']],appendedDeliveryNotes=notes),altered)
+               dict(failures=[x for x in runs if not x['pass']],buildFailed=build_failed,appendedDeliveryNotes=notes),altered)
 def move():
     sys.path.insert(0,str(Path('experiments/field-r2').resolve()))
     import grade
@@ -102,8 +104,9 @@ def legacy():
             return
         raise RuntimeError(r['review'])
     ch={n:r['cases'].get(n)=='pass' for n in judge.ALL}
-    ch.update(regression=r['regression'],protected=not r['blocked'],business=r['business'])
-    finish(r['accepted'],sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
+    compile_failed=any((r.get(part) or {}).get('failure')=='compile' or (r.get(part) or {}).get('buildFailed') for part in ('hidden','submitted'))
+    ch.update(compile=not compile_failed,regression=r['regression'],protected=not r['blocked'],business=r['business'])
+    finish(r['accepted'] and not compile_failed,sum(ch[n] for n in judge.ALL),12,ch,r,r['blocked'])
 if __name__ == '__main__':
     key, directory = sys.argv[1:]
     d = Path(directory)

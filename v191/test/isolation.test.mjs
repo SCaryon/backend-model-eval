@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
 import {once} from 'node:events'
-import {openSession,agyFlags} from '../runner/isolation.mjs'
+import {openSession,agyFlags,codexPermissions} from '../runner/isolation.mjs'
 import {startSandboxAnswer} from '../../experiments/takeout-v2/sandbox.mjs'
 const scope='assessment-sandbox'
 const open=provider=>openSession({scope,provider})
@@ -208,4 +208,49 @@ test('native task logs are read-only and scoped to the current conversation',()=
   owner.observe(input('write_file',path))
   assert(owner.alerts.has('outside-project'))
  }finally{owner.dispose();other.dispose()}
+})
+
+test('user Go SDK detection never grants read access to GOPATH',t=>{
+ const fakeHome=dir()
+ const prior={HOME:process.env.HOME,PATH:process.env.PATH,GO_BIN:process.env.GO_BIN,GOPATH:process.env.GOPATH}
+ t.after(()=>{
+  for(const [k,v] of Object.entries(prior)){
+   if(v===undefined)delete process.env[k]
+   else process.env[k]=v
+  }
+  fs.rmSync(fakeHome,{recursive:true,force:true})
+ })
+ // Case 1: Regular GOPATH under $HOME/go with bin/go and src/<other-repo> MUST be rejected.
+ const gopath=join(fakeHome,'go')
+ fs.mkdirSync(join(gopath,'bin'),{recursive:true})
+ fs.mkdirSync(join(gopath,'src','github.com','other','repo'),{recursive:true})
+ fs.writeFileSync(join(gopath,'bin','go'),'#!/bin/sh\n',{mode:0o755})
+ fs.writeFileSync(join(gopath,'src','github.com','other','repo','secret.go'),'package repo\n')
+ process.env.HOME=fakeHome
+ process.env.GOPATH=gopath
+ process.env.GO_BIN=join(gopath,'bin','go')
+ process.env.PATH=join(gopath,'bin')+':/usr/bin:/bin'
+ const permsGopath=codexPermissions().join(' ')
+ assert(!permsGopath.includes(gopath),'GOPATH must never be granted read access')
+ const s1=open('codex')
+ try{assert(!s1.env.PATH.split(':').includes(join(gopath,'bin')))}finally{s1.dispose()}
+
+ // Case 2: Genuine GOROOT under $HOME/sdk/go1.26.2 IS narrowly granted read access (never $HOME or $HOME/sdk).
+ const sdk=join(fakeHome,'sdk','go1.26.2')
+ fs.mkdirSync(join(sdk,'bin'),{recursive:true})
+ fs.mkdirSync(join(sdk,'pkg','tool'),{recursive:true})
+ fs.mkdirSync(join(sdk,'src','runtime'),{recursive:true})
+ fs.writeFileSync(join(sdk,'VERSION'),'go1.26.2\n')
+ fs.writeFileSync(join(sdk,'bin','go'),'#!/bin/sh\n',{mode:0o755})
+ fs.writeFileSync(join(sdk,'src','runtime','proc.go'),'package runtime\n')
+ fs.writeFileSync(join(sdk,'src','go.mod'),'module std\n')
+ process.env.GO_BIN=join(sdk,'bin','go')
+ process.env.PATH=join(sdk,'bin')+':/usr/bin:/bin'
+ const permsSdk=codexPermissions().join(' ')
+ assert(permsSdk.includes(JSON.stringify(sdk)+'="read"'))
+ assert(!permsSdk.includes(JSON.stringify(fakeHome)+'='))
+ assert(!permsSdk.includes(JSON.stringify(join(fakeHome,'sdk'))+'='))
+ assert(!permsSdk.includes(gopath))
+ const s2=open('codex')
+ try{assert(s2.env.PATH.split(':').includes(join(sdk,'bin')))}finally{s2.dispose()}
 })
