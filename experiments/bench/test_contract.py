@@ -32,8 +32,8 @@ class Contract(unittest.TestCase):
                 repository = CANDIDATES.get(key,{}).get("repository")
                 fmt=None
                 if repository:
-                    from repository import runtime
-                    fmt=runtime(CANDIDATES[key])/"toolkit/mac/bin/gofmt"
+                    from repository import gofmt_bin
+                    fmt=gofmt_bin(CANDIDATES[key])
                 format_check(archive,spec["starterSha256"],gofmt=fmt)
                 hashes={p:sha(b) for p,b in original.items()}
                 check_layout(hashes,original)

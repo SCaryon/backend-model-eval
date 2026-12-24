@@ -254,3 +254,68 @@ test('user Go SDK detection never grants read access to GOPATH',t=>{
  const s2=open('codex')
  try{assert(s2.env.PATH.split(':').includes(join(sdk,'bin')))}finally{s2.dispose()}
 })
+
+test('repository toolkit sets identical offline Go env for agy and codex and keeps GOPATH read-only for agy tools',async t=>{
+ const {launchAnswer}=await import('../../experiments/repo-triage/sandbox.mjs')
+ const {hash,sha}=await import('../runner/lib.mjs')
+ const root=dir()
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
+ const srcDir=join(root,'starter')
+ fs.mkdirSync(srcDir)
+ fs.writeFileSync(join(srcDir,'TASK.md'),'修好未读提醒。\n')
+ const archive=join(root,'starter.zip')
+ spawnSync('/usr/bin/zip',['-q','-r',archive,'.'],{cwd:srcDir})
+ const kitSrc=join(root,'kit')
+ fs.mkdirSync(join(kitSrc,'host','bin'),{recursive:true})
+ fs.mkdirSync(join(kitSrc,'mods','example.com'),{recursive:true})
+ fs.writeFileSync(join(kitSrc,'host','bin','go'),'#!/bin/sh\necho go1.27.5-fixture\n',{mode:0o755})
+ fs.writeFileSync(join(kitSrc,'mods','example.com','dep.go'),'package dep\n',{mode:0o444})
+ const toolkit=join(root,'sdk.tar')
+ spawnSync('/usr/bin/tar',['-cf',toolkit,'host','mods'],{cwd:kitSrc})
+ const toolkitSha=sha(hash(toolkit)+'\n')
+
+ const sessions=[]
+ try{
+  for(const provider of ['codex','agy']){
+   let capturedEnv,capturedArgs
+   const res=launchAnswer(
+    {scope,provider,key:'mention-live',model:'mock',effort:'medium',executable:'/mock',toolkit,toolkitSha},
+    [{key:'mention-live',archive,fingerprint:hash(archive)}],
+    (_,args,opts)=>{
+     capturedArgs=args
+     capturedEnv=opts.env
+     return {stdin:{on(){},end(){}}}
+    },
+    ''
+   )
+   sessions.push(res)
+   assert.equal(capturedEnv.GOROOT,join(capturedEnv.GOPATH,'host'))
+   assert.equal(capturedEnv.GOMODCACHE,join(capturedEnv.GOPATH,'mods'))
+   assert.equal(capturedEnv.GOWORK,'auto')
+   assert.equal(capturedEnv.CGO_ENABLED,'0')
+   assert.equal(capturedEnv.PATH.split(':')[0],join(capturedEnv.GOROOT,'bin'))
+   const goOut=spawnSync(join(capturedEnv.GOROOT,'bin','go'),['version'],{cwd:res.cwd,env:capturedEnv,encoding:'utf8'})
+   assert.equal(goOut.status,0)
+   assert.equal(goOut.stdout.trim(),'go1.27.5-fixture')
+   if(provider==='codex'){
+    assert(capturedArgs.join(' ').includes(JSON.stringify(capturedEnv.GOPATH)+'="write"'))
+   }else{
+    const modFile=join(capturedEnv.GOPATH,'mods','example.com','dep.go')
+    res.session.observe({step_update:{tool_name:'read_file',state:'DONE',tool_info:{parameters:{Path:modFile}}}})
+    res.session.observe({step_update:{tool_name:'run_command',state:'DONE',tool_info:{parameters:{CommandLine:join(capturedEnv.GOROOT,'bin','go')+' build ./...'}}}})
+    assert.equal(res.session.alerts.size,0)
+    res.session.observe({step_update:{tool_name:'write_file',state:'DONE',tool_info:{parameters:{TargetFile:modFile}}}})
+    assert(res.session.alerts.has('outside-project'))
+   }
+  }
+  // Cross-session GOPATH access must still be blocked for agy.
+  const otherMod=join(sessions[0].homeDir,'go','mods','example.com','dep.go')
+  const agyFresh=open('agy')
+  try{
+   agyFresh.observe({step_update:{tool_name:'read_file',state:'DONE',tool_info:{parameters:{Path:otherMod}}}})
+   assert(agyFresh.alerts.has('outside-project'))
+  }finally{agyFresh.dispose()}
+ }finally{
+  for(const s of sessions)s.dispose()
+ }
+})

@@ -4,15 +4,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
 from prepare import HERE, ROOT, SPEC, REV, ARCHIVE, recreate
 import sys
 sys.path.insert(0,str(ROOT/'experiments/bench'))
+from engine import file_tree, files_digest, write
 from go_checks import IMAGE
 
 GO="1.27.5"
@@ -23,8 +26,25 @@ def run(*args,**options):
     return subprocess.run(list(map(str,args)),check=True,**options)
 
 
-def toolchain(target,osname,env):
-    ident=f"golang.org/toolchain@v0.0.1-go{GO}.{osname}-arm64"
+def host_platform():
+    osname = {"darwin": "darwin", "linux": "linux"}.get(sys.platform)
+    raw_arch = platform.machine().lower()
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(raw_arch)
+    if not osname or not arch:
+        raise RuntimeError(f"当前平台暂不支持离线工具链准备: {sys.platform}/{raw_arch}")
+    return osname, arch
+
+
+def container_arch(image=IMAGE):
+    raw = run("docker", "image", "inspect", "-f", "{{.Architecture}}", image, capture_output=True, text=True).stdout.strip().lower()
+    arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "amd64", "x86_64": "amd64"}.get(raw)
+    if not arch:
+        raise RuntimeError(f"不支持的构建容器架构: {raw}")
+    return arch
+
+
+def toolchain(target,osname,arch,env):
+    ident=f"golang.org/toolchain@v0.0.1-go{GO}.{osname}-{arch}"
     src=json.loads(run("go","mod","download","-json",ident,env=env,capture_output=True).stdout)
     if src["Version"]!=ident.split("@")[1] or not src.get("Sum"):
         raise ValueError("Go 工具链校验失败")
@@ -39,13 +59,55 @@ def toolchain(target,osname,env):
             p.rename(p.with_name("go.mod"))
 
 
+def deterministic_tar(source_dir, members, dest_tar):
+    """Pack members in deterministic sorted order with zeroed timestamps and ownership."""
+    with tarfile.open(dest_tar, "w") as tf:
+        for top in members:
+            base = source_dir / top
+            items = [base, *sorted(base.rglob("*"))]
+            for p in items:
+                rel = p.relative_to(source_dir).as_posix()
+                st = p.lstat()
+                if p.is_symlink():
+                    raise ValueError("工具链打包不允许符号链接: " + rel)
+                ti = tarfile.TarInfo(rel)
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                if p.is_dir():
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    tf.addfile(ti)
+                elif p.is_file():
+                    ti.type = tarfile.REGTYPE
+                    ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                    ti.size = st.st_size
+                    with p.open("rb") as fp:
+                        tf.addfile(ti, fp)
+
+
+def runtime_spec_payload(seed, target_arch):
+    return {
+        "goVersion": GO,
+        "baseImage": IMAGE,
+        "containerArch": target_arch,
+        "database": PG,
+        "sourceCommit": REV,
+        "starterSha256": SPEC["starterSha256"],
+        "seedI18nSha256": files_digest(file_tree(seed / "server/i18n")),
+        "seedTemplatesSha256": files_digest(file_tree(seed / "server/templates")),
+    }
+
+
 def prepare_runtime(root,archive):
-    if sys.platform!="darwin" or os.uname().machine!="arm64":
-        raise RuntimeError("当前离线作答工具链只校准了 Apple Silicon")
+    host_os, host_arch = host_platform()
     if any(root.iterdir()):
         raise ValueError("请使用空目录，避免改变已封存的构建环境")
     for image in [IMAGE,PG]:
         run("docker","image","inspect",image,stdout=subprocess.DEVNULL)
+    target_arch = container_arch(IMAGE)
     kit=root/"toolkit"
     kit.mkdir(mode=0o755)
     seed=root/"seed"
@@ -59,19 +121,21 @@ def prepare_runtime(root,archive):
         env=dict(HOME=t,PATH=os.environ["PATH"],GOENV="off",GOPATH=t,GOCACHE=str(tmp/"cache"),
                  GOMODCACHE=str(tmp/"modules"),GOTOOLCHAIN="local",GOPROXY="https://proxy.golang.org",
                  GOSUMDB="sum.golang.org",GOAUTH="off",CGO_ENABLED="0",GOMAXPROCS="5")
-        toolchain(kit/"mac","darwin",env)
-        toolchain(kit/"go","linux",env)
+        toolchain(kit/"host",host_os,host_arch,env)
+        toolchain(kit/"go","linux",target_arch,env)
         server=seed/"server"
-        env.update(GOMODCACHE=str(kit/"mods"),GOROOT=str(kit/"mac"),GOWORK=str(server/"go.work"))
-        for platform in ("darwin","linux"):
-            run(kit/"mac/bin/go","list","-deps","-test","./...","./public/...",cwd=server,
-                stdout=subprocess.DEVNULL,env=dict(env,GOOS=platform))
+        env.update(GOMODCACHE=str(kit/"mods"),GOROOT=str(kit/"host"),GOWORK=str(server/"go.work"))
+        for goos, goarch in dict.fromkeys(((host_os, host_arch), ("linux", target_arch))):
+            run(kit/"host/bin/go","list","-deps","-test","./...","./public/...",cwd=server,
+                stdout=subprocess.DEVNULL,env=dict(env,GOOS=goos,GOARCH=goarch))
         run("chmod","-R","a+rX",kit,seed)
-        run("tar","-cf",root/"sdk.tar","mac","mods",cwd=kit,env=dict(os.environ,COPYFILE_DISABLE="1"))
+        deterministic_tar(kit, ("host", "mods"), root/"sdk.tar")
         h=hashlib.sha256()
         with (root/"sdk.tar").open('rb') as f:
             for b in iter(lambda:f.read(1<<20),b""):h.update(b)
         (root/"toolkit.sha256").write_text(h.hexdigest()+"\n")
+        # Write a deterministic cross-machine runtime descriptor (excluding volatile docker commit IDs).
+        write(root/"runtime-spec.json", runtime_spec_payload(seed, target_arch))
         # Only pinned upstream is used to warm the compiler cache. No submission
         # or user profile enters the image. Future builds use disposable layers.
         name="mm-prepare-"+secrets.token_hex(8)

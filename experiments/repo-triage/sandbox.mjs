@@ -68,7 +68,8 @@ export function launchAnswer(job,inputs,spawnClient=spawn,suffix=''){
    }finally{
     execFileSync('/usr/bin/find',[env.GOPATH,'-type','d','-exec','/bin/chmod','u+w','{}','+'],{timeout:120000})
    }
-   env.GOROOT=join(env.GOPATH,'mac')
+   const hostRoot=join(env.GOPATH,'host')
+   env.GOROOT=fs.existsSync(join(hostRoot,'bin','go'))?hostRoot:join(env.GOPATH,'mac')
    env.GOMODCACHE=join(env.GOPATH,'mods')
    env.PATH=join(env.GOROOT,'bin')+':'+env.PATH
    env.GOWORK='auto'

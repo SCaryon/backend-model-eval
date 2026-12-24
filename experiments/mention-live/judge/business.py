@@ -8,7 +8,10 @@ import time
 from service import Cluster, OLD, NEW, Wrong, Unavailable
 from wire import same_json
 
-GROUPS=("history","channel","direct","mixed","members","read","thread","rolling","restart")
+GROUPS=("history","channel","direct","mixed","members","read","thread","rolling","restart","scale")
+SCALE_POSTS=4096
+SCALE_REFRESH_ROUNDS=12
+SCALE_MAX_POST_ROWS=24576
 
 
 def equal(actual,expected,label):
@@ -426,9 +429,9 @@ class Chat:
         for _ in range(2):
             self.observe(self.rooms["away"],(1,0),[self.away_retained],[self.away_deleted],self.absent)
 
-    def alive(self,port=OLD):
+    def alive(self,port=OLD,*,force_write=False):
         room=self.primary
-        if self.probe and time.monotonic()-self.last_write>=.35:
+        if self.probe and (force_write or self.last_write==0 or time.monotonic()-self.last_write>=.35):
             # An independent writer and recipient isolate the canary from the
             # measured unread history while exercising the same write path.
             witness=self.send(port,self.probe,"check")
@@ -457,10 +460,12 @@ class Chat:
 
     def transition(self,action,active=OLD):
         # Keep reading real chat data while the other version starts/stops.
+        # Force at least one deterministic canary write per phase so fast hosts
+        # never fail witness counting due to wall-clock scheduling jitter.
         self.last_write=0
         with ThreadPoolExecutor(1) as changes:
             pending=changes.submit(action)
-            self.alive(active)
+            self.alive(active,force_write=True)
             while not pending.done():
                 time.sleep(.12)
                 self.alive(active)
@@ -571,14 +576,17 @@ class Chat:
         self.seed_root=self.send(OLD,room,self.a)
         self.thread_root=self.seed_root[0]
         self.seed_reply=self.send(OLD,room,self.a,self.thread_root)
-        self.expect(room,(2,2),[self.seed_root,self.seed_reply],[],roots=(1,1),port=OLD)
+        self.seed_reply_keep=self.send(OLD,room,self.a,self.thread_root)
+        self.expect(room,(3,3),[self.seed_root,self.seed_reply,self.seed_reply_keep],[],roots=(1,1),port=OLD)
         self.remove(OLD,self.seed_reply)
-        self.visible(OLD,room,1,[self.seed_root],[self.seed_reply])
+        self.visible(OLD,room,1,[self.seed_root,self.seed_reply_keep],[self.seed_reply])
 
     def thread(self):
         room=self.rooms["thread"]
         root=self.seed_root
-        self.recovered((room,(1,1),[root],[self.seed_reply]))
+        self.recovered((room,(2,2),[root,self.seed_reply_keep],[self.seed_reply],1,(1,1)))
+        self.remove(NEW,self.seed_reply_keep)
+        self.expect(room,(1,1),[root],[self.seed_reply,self.seed_reply_keep],roots=(1,1))
         reply=self.send(NEW,room,self.a,root[0])
         self.expect(room,(2,2),[root,reply],[],roots=(1,1))
         plain=self.send(NEW,room,"plain",root[0])
@@ -675,6 +683,53 @@ class Chat:
         self.upgrade()
         self.recovered((room,(1,1),[later],[first]))
 
+    def seed_scale(self):
+        room=self.primary
+        self.scale_tpl=self.send(OLD,room,"bulk-seed")
+        # Clone SCALE_POSTS ordinary unread posts from a real Mattermost post row
+        # using jsonb_populate_record so every non-null column matches schema exactly.
+        tpl_id=self.scale_tpl[0]
+        self.c.sql(f"""
+            INSERT INTO posts
+            SELECT (jsonb_populate_record(
+                t,
+                to_jsonb(t) || jsonb_build_object(
+                    'id', 'sc' || lpad(g::text, 24, '0'),
+                    'message', 'bulk history ' || g::text
+                )
+            )).*
+            FROM posts t
+            CROSS JOIN generate_series(1, {SCALE_POSTS}) AS g
+            WHERE t.id = '{tpl_id}';
+            UPDATE channels
+               SET totalmsgcount = totalmsgcount + {SCALE_POSTS},
+                   totalmsgcountroot = totalmsgcountroot + {SCALE_POSTS}
+             WHERE id = '{room}';
+            ANALYZE posts;
+            ANALYZE channelmembers;
+            ANALYZE channels;
+        """)
+        time.sleep(.02)
+        self.scale_ghost=self.send(OLD,room,self.a)
+        self.remove(OLD,self.scale_ghost)
+        self.scale_keep=self.send(OLD,room,self.a)
+        self.visible(OLD,room,1,[self.scale_keep],[self.scale_ghost])
+
+    def scale(self):
+        room=self.rooms["scale"]
+        expected=(SCALE_POSTS+2,1)
+        self.recovered((room,expected,[self.scale_keep],[self.scale_ghost]))
+        # Let PostgreSQL flush any recovery-phase table read counters before measuring steady refreshes.
+        time.sleep(1.1)
+        before=self.c.posts_reads()
+        for _ in range(SCALE_REFRESH_ROUNDS):
+            self.badge(NEW,room,1,expected)
+        time.sleep(1.1)
+        after=self.c.posts_reads()
+        scanned=after-before
+        if scanned>SCALE_MAX_POST_ROWS:
+            raise Wrong(f"常规刷新扫描历史消息过多 posts_rows={scanned}>{SCALE_MAX_POST_ROWS}")
+        self.visible(NEW,room,1,[self.scale_keep],[self.scale_ghost])
 
 
 def scenario(exe,src,cache,name):
@@ -685,6 +740,8 @@ def scenario(exe,src,cache,name):
                 app.seed()
             if name=="thread":
                 app.seed_thread()
+            if name=="scale":
+                app.seed_scale()
             if name=="rolling":
                 app.overlap=app.send(OLD,app.primary,app.a)
                 app.expect(app.primary,(1,1),[app.overlap],[],port=OLD)
@@ -705,7 +762,7 @@ def verify(exe,src,cache):
     # One database and both processes per case. Failures never become input
     # for the next case. The order is stable for scoring and offline replay.
     with ThreadPoolExecutor(2) as pool:
-        # Begin the two quiet-window cases together. Result order is fixed.
-        order=sorted(GROUPS,key=lambda name:name not in ("history","rolling"))
+        # Begin the quiet-window cases together. Result order is fixed.
+        order=sorted(GROUPS,key=lambda name:name not in ("history","rolling","scale"))
         work={name:pool.submit(scenario,exe,src,cache,name) for name in order}
         return {name:work[name].result() for name in GROUPS}

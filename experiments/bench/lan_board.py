@@ -37,6 +37,7 @@ CHECKS = {
     "business.thread": "讨论串未读和点名",
     "business.rolling": "混合部署、回退和重新升级",
     "business.restart": "重启后保留真实未读",
+    "business.scale": "大量历史未读下的常规刷新开销",
     'delivery.tests': '新增且实际通过的回归测试',
     'delivery.notes': '交付说明',
     'basic.L2.cappedRemainder': '单件尾差上限与逐件退款',

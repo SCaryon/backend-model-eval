@@ -137,9 +137,105 @@ class RepositoryTrial(unittest.TestCase):
             (src/"server/go.mod").write_bytes((src/"server/go.mod").read_bytes()+b"\n// build inputs may change\n")
             evidence={}
             exe=Path(t)/"binary"
-            self.assertTrue(repository.build(CANDIDATES[self.key],src,exe,evidence))
+            # Strict mode (default for mention-live) rejects broken extra packages.
+            self.assertFalse(repository.build(CANDIDATES[self.key],src,exe,evidence))
             self.assertFalse(evidence["allPackagesBuilt"])
+            # Diagnostic-only mode preserves the built entry binary.
+            relaxed={**CANDIDATES[self.key],"requireAllPackagesBuild":False}
+            evidence2={}
+            self.assertTrue(repository.build(relaxed,src,exe,evidence2))
+            self.assertFalse(evidence2["allPackagesBuilt"])
             self.assertEqual(exe.read_bytes()[:4],b"\x7fELF")
+
+    def test_changed_go_packages_and_build_gate_enforcement(self):
+        import repository, subprocess
+        with tempfile.TemporaryDirectory() as t:
+            src=Path(t)/"sub"
+            (src/"server/channels/app").mkdir(parents=True)
+            (src/"server/public/model").mkdir(parents=True)
+            (src/"server/vendor/dep").mkdir(parents=True)
+            (src/"server/channels/app/post.go").write_text("package app\n// modified\n")
+            (src/"server/public/model/post.go").write_text("package model\n// unchanged\n")
+            (src/"server/vendor/dep/x.go").write_text("package dep\n")
+            original={
+                "server/channels/app/post.go": b"package app\n",
+                "server/public/model/post.go": b"package model\n// unchanged\n",
+            }
+            pkgs=repository.changed_go_packages(src,original,"server")
+            self.assertEqual(pkgs,["./channels/app"])
+            spec=dict(CANDIDATES[self.key])
+            exe=Path(t)/"out.bin"
+            fake_elf=b"\x7fELF"+b"\x00"*16
+            with patch.object(repository,"builder",return_value="sha256:"+"a"*64):
+                # Exit 44 (broken extra package): rejected when requireAllPackagesBuild=True, accepted when False
+                with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],44,fake_elf,b"broken pkg")):
+                    diag={}
+                    self.assertFalse(repository.build(spec,src,exe,diag,changed_packages=pkgs))
+                    self.assertFalse(diag["allPackagesBuilt"])
+                    self.assertEqual(diag["stage"],"extra-packages")
+                    diag_relaxed={}
+                    self.assertTrue(repository.build({**spec,"requireAllPackagesBuild":False},src,exe,diag_relaxed,changed_packages=pkgs))
+                    self.assertFalse(diag_relaxed["allPackagesBuilt"])
+                # Exit 45 (broken existing tests in changed package): rejected when compileChangedTests=True
+                with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],45,fake_elf,b"broken test")):
+                    diag_t={}
+                    self.assertFalse(repository.build(spec,src,exe,diag_t,changed_packages=pkgs))
+                    self.assertFalse(diag_t["changedTestsBuilt"])
+                    self.assertEqual(diag_t["stage"],"changed-tests")
+                # Exit 0: passes and writes binary
+                with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],0,fake_elf,b"")):
+                    diag_ok={}
+                    self.assertTrue(repository.build(spec,src,exe,diag_ok,changed_packages=pkgs))
+                    self.assertTrue(diag_ok["allPackagesBuilt"] and diag_ok["changedTestsBuilt"])
+
+    def test_cross_machine_bank_hash_ignores_volatile_builder_id(self):
+        import zipfile
+        spec=CANDIDATES[self.key]
+        # Every repository business group MUST be registered in lan_board.CHECKS.
+        for g in spec["groups"]:
+            self.assertIn("business."+g, lan_board.CHECKS)
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            archive=root/"starter.zip"
+            with zipfile.ZipFile(archive,"w") as z:
+                z.writestr("TASK.md","demo")
+            fake_sha=sha(archive.read_bytes())
+            def make_cache(name,bid,kit):
+                c=root/name
+                (c/"seed/server/i18n").mkdir(parents=True)
+                (c/"seed/server/templates").mkdir(parents=True)
+                (c/"seed/server/i18n/en.json").write_text("{}")
+                (c/"seed/server/templates/a.html").write_text("<p/>")
+                (c/"old").write_bytes(b"\x7fELF-deterministic-old")
+                write(c/"runtime-spec.json",{"goVersion":"1.27.5","starterSha256":fake_sha})
+                (c/"builder.id").write_text(bid+"\n")
+                (c/"toolkit.sha256").write_text(kit+"\n")
+                return c
+            c1=make_cache("host-mac","sha256:"+"1"*64,"a"*64)
+            c2=make_cache("host-linux","sha256:"+"2"*64,"b"*64)
+            fake_spec={**spec,"starterSha256":fake_sha}
+            rel_archive=Path(".local/bench-candidates")/self.key/fake_sha/"starter.zip"
+            (root/rel_archive).parent.mkdir(parents=True,exist_ok=True)
+            (root/rel_archive).write_bytes(archive.read_bytes())
+            (root/"experiments"/self.key/"judge").mkdir(parents=True,exist_ok=True)
+            write(root/"experiments"/self.key/"candidate.json",fake_spec)
+            (root/"experiments"/self.key/"judge/business.py").write_text("# fixture\n")
+            (root/"experiments/bench").mkdir(parents=True,exist_ok=True)
+            for mod in ("repository.py","go_checks.py","intake.py","wire.py"):
+                (root/"experiments/bench"/mod).write_bytes((HERE/mod).read_bytes())
+            with patch.dict(ten.CANDIDATES,{self.key:fake_spec}), patch.object(ten,"ROOT",root):
+                with patch.dict(os.environ,{"MM_BUILD_CACHE":str(c1)}):
+                    t1=ten.frozen(self.key)
+                with patch.dict(os.environ,{"MM_BUILD_CACHE":str(c2)}):
+                    t2=ten.frozen(self.key)
+                self.assertEqual(t1["runtime"],t2["runtime"])
+                self.assertNotIn("builder.id",t1["runtime"])
+                self.assertNotIn("toolkit.sha256",t1["runtime"])
+                # Changing deterministic runtime-spec.json or old binary MUST change digest.
+                (c2/"old").write_bytes(b"\x7fELF-different")
+                with patch.dict(os.environ,{"MM_BUILD_CACHE":str(c2)}):
+                    t3=ten.frozen(self.key)
+                self.assertNotEqual(t1["runtime"],t3["runtime"])
 
     def test_group_evidence_must_match_actual_checks(self):
         groups=CANDIDATES[self.key]["groups"]

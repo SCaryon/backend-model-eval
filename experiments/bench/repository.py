@@ -9,8 +9,9 @@ import sys
 import tempfile
 import uuid
 
-from engine import ROOT, sha, write
+from engine import ROOT, file_tree, sha, write
 from go_checks import source_tar, IMAGE
+from intake import archive_files
 from registry import CANDIDATES
 from ten import frozen
 
@@ -18,6 +19,12 @@ from ten import frozen
 def runtime(spec):
     data = spec["runtime"]
     return Path(os.environ.get(data["env"],ROOT/data["default"])).resolve()
+
+
+def gofmt_bin(spec):
+    root = runtime(spec)
+    host = root / "toolkit/host/bin/gofmt"
+    return host if host.is_file() else (root / "toolkit/mac/bin/gofmt")
 
 
 def builder(spec):
@@ -30,23 +37,50 @@ def builder(spec):
 def preflight(key, *, answering):
     spec=CANDIDATES[key]
     frozen(key)
+    root = runtime(spec)
+    for local_name in spec.get("runtime", {}).get("localFiles", ()):
+        if not (root / local_name).exists():
+            raise ValueError("缺少本地构建缓存文件 " + local_name)
     image=builder(spec)
     subprocess.run(["docker","image","inspect",image,IMAGE,spec["database"]],
                    stdout=subprocess.DEVNULL,check=True,timeout=40)
     if answering:
         digest=hashlib.sha256()
-        with (runtime(spec)/"sdk.tar").open("rb") as f:
+        with (root/"sdk.tar").open("rb") as f:
             for block in iter(lambda:f.read(1<<20),b""):
                 digest.update(block)
-        if digest.hexdigest()!=(runtime(spec)/"toolkit.sha256").read_text().strip():
+        if digest.hexdigest()!=(root/"toolkit.sha256").read_text().strip():
             raise ValueError("离线工具链与冻结版本不符")
     return image
 
 
-def build(spec,src,exe,diagnostic=None):
+def changed_go_packages(src, original, directory):
+    """Return sorted Go package paths relative to `directory` whose .go files were added or edited."""
+    current = file_tree(src)
+    prefix = directory.strip("/") + "/" if directory and directory != "." else ""
+    pkgs = set()
+    for name, digest in current.items():
+        if not name.endswith(".go") or (prefix and not name.startswith(prefix)):
+            continue
+        if name in original and sha(original[name]) == digest:
+            continue
+        rel = name[len(prefix):]
+        parts = Path(rel).parts
+        if "vendor" in parts or ".git" in parts:
+            continue
+        parent = Path(rel).parent.as_posix()
+        pkgs.add("." if parent in ("", ".") else "./" + parent)
+    return sorted(pkgs)
+
+
+def build(spec,src,exe,diagnostic=None,*,changed_packages=()):
     # No mounts or host daemon socket. Each build inherits a clean copy of the
     # trusted upstream build cache. Changes are confined to its disposable layer.
     name="repo-compile-"+uuid.uuid4().hex
+    require_all = bool(spec.get("requireAllPackagesBuild"))
+    compile_tests = bool(spec.get("compileChangedTests")) and bool(changed_packages)
+    build_targets = list(spec["buildTargets"])
+    test_targets = list(changed_packages) if compile_tests else []
     cmd=["docker","run","--rm","-i","--name",name,"--pull=never","--network","none",
          "--cap-drop=ALL","--security-opt=no-new-privileges","--user=65532:65532",
          "--cpus=6","--memory=5300m","--pids-limit=850","-w","/tmp",
@@ -55,15 +89,27 @@ def build(spec,src,exe,diagnostic=None):
         cd /tmp/submission
         tar --no-same-owner -xf -
         cd "$1" || exit 41
-        entry=$2; shift 2
+        entry=$2; target_count=$3; shift 3
+        targets=""
+        i=0
+        while [ "$i" -lt "$target_count" ]; do
+            targets="$targets $1"
+            shift
+            i=$((i + 1))
+        done
         go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/answer "$entry" >&2 || exit 43
         test -f /tmp/answer || exit 43
-        # Report failures outside the service's dependency graph separately.
         diagnostic=0
-        timeout -k 5 120 go build -buildvcs=false -trimpath -o /dev/null "$@" >&2 || diagnostic=44
+        # shellcheck disable=SC2086
+        timeout -k 5 120 go build -buildvcs=false -trimpath -o /dev/null $targets >&2 || diagnostic=44
+        if [ "$diagnostic" -eq 0 ] && [ "$#" -gt 0 ]; then
+            for pkg in "$@"; do
+                timeout -k 5 120 go test -buildvcs=false -trimpath -c -o /dev/null "$pkg" >&2 || { diagnostic=45; break; }
+            done
+        fi
         cat /tmp/answer
         exit "$diagnostic"
-        ''',"compile",spec["directory"],spec["entry"],*spec["buildTargets"]]
+        ''',"compile",spec["directory"],spec["entry"],str(len(build_targets)),*build_targets,*test_targets]
     try:
         proc=subprocess.run(cmd,input=source_tar(src),capture_output=True,timeout=600)
     except subprocess.TimeoutExpired:
@@ -76,14 +122,20 @@ def build(spec,src,exe,diagnostic=None):
         if any(x in proc.stderr.lower() for x in (b"no space left on device",b"out of memory",b"signal: killed")):
             raise RuntimeError("容器构建资源不足")
         return False
-    if proc.returncode not in (0,44):
+    if proc.returncode not in (0,44,45):
         raise RuntimeError("构建容器异常，退出码 "+str(proc.returncode))
     if not proc.stdout.startswith(b"\x7fELF"):
         return False
     if diagnostic is not None:
-        diagnostic.update(allPackagesBuilt=proc.returncode==0)
+        diagnostic.update(allPackagesBuilt=proc.returncode!=44,changedTestsBuilt=proc.returncode!=45)
         if proc.returncode==44:
             diagnostic.update(stage="extra-packages",stderr=proc.stderr[-2048:].decode("utf-8",errors="replace"))
+        elif proc.returncode==45:
+            diagnostic.update(stage="changed-tests",stderr=proc.stderr[-2048:].decode("utf-8",errors="replace"))
+    if proc.returncode==44 and require_all:
+        return False
+    if proc.returncode==45 and compile_tests:
+        return False
     exe.write_bytes(proc.stdout)
     exe.chmod(0o755)
     return True
@@ -94,13 +146,16 @@ def evaluate(key,dest):
     if spec.get("repository") is not True:
         raise ValueError("非仓库级试题")
     preflight(key,answering=False)
+    task=frozen(key)
+    original=archive_files(ROOT/task["archive"],task["starterSha256"])
     submitted=dest/"submission"
+    changed_pkgs=changed_go_packages(submitted,original,spec["directory"])
     checks=dict(compile=False)
     report=dict(passed=False,points=0,maximum=len(spec["groups"]),checks=checks,groups={})
     with tempfile.TemporaryDirectory(prefix="grade-repository-") as work:
         exe=Path(work)/"application"
-        diagnostic={}
-        if not build(spec,submitted,exe,diagnostic):
+        diagnostic={"changedPackages": changed_pkgs}
+        if not build(spec,submitted,exe,diagnostic,changed_packages=changed_pkgs):
             report["diagnostics"]=diagnostic
             return report
         report["diagnostics"]=diagnostic
