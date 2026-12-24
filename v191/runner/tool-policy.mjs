@@ -7,6 +7,7 @@ import {commandReason,recordBlock} from './command-guard.mjs'
 import {main,sha} from './lib.mjs'
 
 const forbidden=/web_search|search_web|knowledge|memor(?:y|ies)|mcp|browser|read_url|execute_url|subagent|search_marketplace|run_workflow|conversation_transcript/i
+const readOnlyTools=/^(?:read_file|view_file|view_file_outline|view_code_item|list_dir|find_by_name|grep_search)$/i
 const inside=(p,root)=>p===root||p.startsWith(root+sep)
 const ownId=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 const here=fileURLToPath(import.meta.url)
@@ -50,10 +51,12 @@ export function toolPolicy({provider,root,conversationId}){
  return (tool,p={},command=p.CommandLine)=>{
   if(forbidden.test(tool))return {tool,rule:'disallowed-tool'}
   if(p.BypassSandbox===true)return {tool,rule:'unsandboxed'}
+  const goDir=join(root,'go')
   for(const field of ['File','Path','Directory','Cwd','TargetFile']){
    if(typeof p[field]!=='string')continue
    const literal=resolve(cwd,p[field]),actual=realTarget(literal)
    if(actual&&[cwd,tmp].some(dir=>inside(literal,dir)&&inside(actual,dir)))continue
+   if(actual&&readOnlyTools.test(tool)&&field!=='TargetFile'&&inside(literal,goDir)&&inside(actual,goDir))continue
    if(scratch(p[field],tool==='read_file'&&(field==='File'||field==='Path')))continue
    return {tool,field,path:p[field],rule:'outside-project'}
   }

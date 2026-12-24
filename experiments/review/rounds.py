@@ -36,8 +36,8 @@ def material(key, *, final=False):
             raise ValueError("新题不能按允许修改的目录限制解法")
     fmt=None
     if CANDIDATES.get(key,{}).get("repository"):
-        from repository import runtime
-        fmt=runtime(CANDIDATES[key])/"toolkit/mac/bin/gofmt"
+        from repository import gofmt_bin
+        fmt=gofmt_bin(CANDIDATES[key])
     format_check(zipfile,task["starterSha256"],gofmt=fmt)
     data = {"starter/"+name:body for name,body in files.items()}
     data["prompt.txt"] = handout.full_prompt(key, files["TASK.md"], task.get("promptHash"))

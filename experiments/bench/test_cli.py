@@ -282,6 +282,30 @@ JS
         self.assertEqual(read(job/"files.json"),file_tree(job/"submission"))
         self.assertIsNone(read(self.out/"scores.json")["standings"][0]["rank"])
 
+    def test_completed_command_alert_keeps_private_evidence_only(self):
+        # Only emit a synthetic alert. The fixture never executes the command.
+        event=json.dumps(dict(type="item.completed",item=dict(
+            id="test",type="command_execution",command="ls ..",status="completed",exit_code=0)))
+        self.fake.write_text(FAKE.replace('    cat >/dev/null',
+            '    cat >/dev/null\n    printf submitted > verification.txt\n    echo '+shlex.quote(event)))
+        with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):
+            rc=cli.main(["run","--task","lsm-quant","--model","codex:demo","--out",str(self.out)])
+        self.assertEqual(rc,2)
+        job=self.out/"job-01"
+        attempt=read(job/"attempt.json")
+        self.assertTrue(attempt["completed"])
+        self.assertEqual(attempt["alerts"],["check-command"])
+        self.assertFalse(attempt["usable"] or attempt["sealed"])
+        self.assertFalse((job/"submission").exists() or (job/"files.json").exists())
+        self.assertIsNone(read(self.out/"scores.json")["standings"][0]["rank"])
+        review=job/"review-only"
+        self.assertEqual((review/"submission/verification.txt").read_text(),"submitted")
+        self.assertEqual(read(review/"files.json"),file_tree(review/"submission"))
+        self.assertFalse(review.stat().st_mode & 0o077)
+        self.assertFalse((job/"grade.json").exists())
+        self.assertNotIn("reviewFilesHash",(self.out/"scores.json").read_text())
+        self.assertNotIn("ls ..",(job/"attempt.json").read_text())
+
     def test_invalid_identity_is_not_zero(self):
         self.fake.write_text(FAKE.replace("demo-medium","unexpected-medium"))
         with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):

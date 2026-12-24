@@ -36,8 +36,8 @@ function filesDigest(files) {
   return sha(JSON.stringify(entries))
 }
 
-function seal(cwd) {
-  const target = join(out,'.sealing')
+function seal(cwd,base=out) {
+  const target = join(base,'.sealing')
   const files = Object.create(null)
   fs.mkdirSync(target,{mode:0o700})
   if (fs.lstatSync(cwd).isSymbolicLink()) throw Error('bad workspace')
@@ -50,10 +50,10 @@ function seal(cwd) {
     fs.copyFileSync(join(cwd,rel),dest,fs.constants.COPYFILE_EXCL)
     files[rel]=hash(dest)
   }
-  fs.renameSync(target,join(out,'submission'))
+  fs.renameSync(target,join(base,'submission'))
   const ordered = Object.create(null)
   for (const k of Object.keys(files).sort()) ordered[k] = files[k]
-  write(join(out,'files.json'),ordered)
+  write(join(base,'files.json'),ordered)
   return filesDigest(files)
 }
 
@@ -103,17 +103,29 @@ async function answer() {
     meta.isolation=session.receipt
     // Keep a completed, isolated delivery even if the client file later changes
     // or disappears. Archiving alone never authorizes a score.
-    const delivered=!!(meta.code===0 && meta.completed && !meta.timeout && !meta.failed &&
-      !meta.invalidLines && !meta.alerts.length && !meta.reroutes.length && meta.sessionHash &&
+    const complete=!!(meta.code===0 && meta.completed && !meta.timeout && !meta.failed &&
+      !meta.invalidLines && !meta.reroutes.length && meta.sessionHash &&
       meta.identity!=='mismatch' && (provider!=='agy'||meta.identity==='matched') &&
       !meta.failures.length)
     meta.sealed=false
-    if (delivered) {
+    if (complete && !meta.alerts.length) {
       try {
         meta.filesHash = seal(cwd)
         meta.sealed=true
       } catch {
         meta.failures.push('submission-seal-failed')
+      }
+    }
+    // A command-only alert blocks grading. A separate, private snapshot
+    // allows an operator to investigate before the sandbox is destroyed.
+    // Never place it at the submission path or mark the attempt as sealed.
+    if (complete && meta.alerts.length===1 && meta.alerts[0]==='check-command') {
+      const review=join(out,'review-only')
+      try {
+        fs.mkdirSync(review,{mode:0o700})
+        meta.reviewFilesHash=seal(cwd,review)
+      } catch {
+        meta.failures.push('review-archive-failed')
       }
     }
     meta.clientBinary={before:job.binary,after:null}

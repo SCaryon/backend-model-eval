@@ -253,6 +253,15 @@ class Cluster:
             self.owned.remove(name)
             setattr(self,attr,None)
 
+    def sql(self,query):
+        return docker("exec",self.pg,"psql","-XAt","-U","postgres","-d","chat","-v","ON_ERROR_STOP=1","-c",query)
+
+    def posts_reads(self):
+        raw=self.sql("SELECT pg_stat_clear_snapshot();"
+                     "SELECT coalesce(seq_tup_read,0)+coalesce(idx_tup_fetch,0) "
+                     "FROM pg_stat_user_tables WHERE relname='posts'").splitlines()
+        return int(raw[-1]) if raw else 0
+
     def __exit__(self,*exc):
         readers=[reader for reader in (self.reader,self.secondary) if reader is not None]
         for reader in readers:

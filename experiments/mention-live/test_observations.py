@@ -395,5 +395,111 @@ class PublicResult(unittest.TestCase):
         self.assertEqual([k for k,v in g.items() if not v['ok']],['rolling'])
         self.assertEqual(call.call_count,len(business.GROUPS))
 
+    def test_scale_checks_correctness_and_records_posts_reads_diagnostic(self):
+        c=self.fixture()
+        c.rooms={'scale':c.primary}
+        c.scale_keep=(self.keep,'@u1 keep')
+        c.scale_ghost=('g'*26,'@u1 ghost')
+        c.recovered=lambda *clients:None
+        c.badge=lambda *args,**kwargs:None
+        c.visible=lambda *args,**kwargs:None
+        counts=iter([100,220,100,100+82848])
+        c.c=unittest.mock.Mock(posts_reads=lambda:next(counts))
+        with patch('business.time.sleep'):
+            c.scale()
+            self.assertEqual(c.scale_diagnostics['postsReads'],120)
+            # High posts scan count is recorded as a diagnostic, not a hidden fail threshold.
+            c.scale()
+            self.assertEqual(c.scale_diagnostics['postsReads'],82848)
+            self.assertEqual(c.scale_diagnostics['seededPosts'],business.SCALE_POSTS)
+            self.assertEqual(c.scale_diagnostics['refreshRounds'],business.SCALE_REFRESH_ROUNDS)
+        # Functional wrong count during scale refresh MUST still fail.
+        c.badge=unittest.mock.Mock(side_effect=Wrong('badge mismatch'))
+        c.c=unittest.mock.Mock(posts_reads=lambda:0)
+        with patch('business.time.sleep'),self.assertRaisesRegex(Wrong,'badge mismatch'):
+            c.scale()
+        # Verify diagnostics stay out of groups so replay sameObservations stays deterministic.
+        def fake_scenario(exe,src,cache,name,diagnostics=None):
+            if diagnostics is not None and name=='scale':
+                diagnostics['scale']={'postsReads':82848}
+            return {'ok':True}
+        diag={}
+        with patch('business.scenario',side_effect=fake_scenario):
+            groups=business.verify(None,None,None,diag)
+        self.assertEqual(groups['scale'],{'ok':True})
+        self.assertEqual(diag,{'scale':{'postsReads':82848}})
+
+    def test_rolling_transition_writes_witness_even_on_zero_latency_host(self):
+        c=self.fixture()
+        c.probe='p'*26
+        c.overlap=(self.keep,'good')
+        c.witnesses=[]
+        c.last_write=0
+        seq=[0]
+        def fake_send(port,room,text,root='',*,author=0):
+            seq[0]+=1
+            return ('w'+str(seq[0]).zfill(25),text)
+        c.send=fake_send
+        c.visible=lambda *args,**kwargs:None
+        # Simulate an instantaneous transition on a fast machine with frozen monotonic clock.
+        with patch('business.time.monotonic',return_value=0.1),patch('business.time.sleep'):
+            for _ in range(3):
+                c.transition(lambda:None)
+        self.assertEqual(len(c.witnesses),3)
+
+    def test_thread_history_recovery_keeps_surviving_mention_reply(self):
+        c=self.fixture()
+        c.rooms={'thread':c.primary}
+        c.a='@u1'
+        root='r'*26
+        keep_reply='k'*26
+        del_reply='d'*26
+        c.parents={root:'',keep_reply:root,del_reply:root}
+        c.authors={root:c.ids[0],keep_reply:c.ids[0],del_reply:c.ids[0]}
+        c.viewed_replies=set()
+        c.deleted={}
+        self.msg.update(msg_count=2,mention_count=2,msg_count_root=1,mention_count_root=1)
+        self.member.update(msg_count=10,mention_count=2,msg_count_root=10,mention_count_root=1)
+        self.routes[f"/channels/{c.primary}/members/{c.ids[1]}"]=dict(self.member)
+        self.summary.update(msg_count=2,mention_count=2,msg_count_root=1,mention_count_root=1)
+        self.routes['/users/me/teams/unread?include_collapsed_threads=true']=[
+            dict(self.summary,thread_count=1,thread_mention_count=0)]
+        self.routes[f'/users/me/teams/{c.team}/threads']={
+            'total_unread_threads':1,'total_unread_mentions':0,'threads':[{'id':root,'unread_replies':1,'unread_mentions':0}]}
+        with self.assertRaisesRegex(Wrong,'折叠讨论串点名不符'):
+            c.observe(c.primary,(2,2),[(root,'@u1 root'),(keep_reply,'@u1 keep')],[(del_reply,'@u1 gone')],1,(1,1))
+
+    def test_runtime_platform_and_deterministic_tar(self):
+        import hashlib,os,tempfile
+        sys.path.insert(0,str(HERE))
+        try:
+            import runtime
+        finally:
+            sys.path.pop(0)
+        with patch('runtime.sys.platform','linux'),patch('runtime.platform.machine',return_value='x86_64'):
+            self.assertEqual(runtime.host_platform(),('linux','amd64'))
+        with patch('runtime.sys.platform','darwin'),patch('runtime.platform.machine',return_value='arm64'):
+            self.assertEqual(runtime.host_platform(),('darwin','arm64'))
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td)
+            (base/'host/bin').mkdir(parents=True)
+            (base/'mods').mkdir(parents=True)
+            f1=base/'host/bin/go'
+            f2=base/'mods/a.txt'
+            f1.write_text('#!/bin/sh\n');f1.chmod(0o755)
+            f2.write_text('mod')
+            t1,t2=base/'1.tar',base/'2.tar'
+            runtime.deterministic_tar(base,('host','mods'),t1)
+            os.utime(f1,(1000,1000));os.utime(f2,(2000,2000))
+            runtime.deterministic_tar(base,('host','mods'),t2)
+            self.assertEqual(hashlib.sha256(t1.read_bytes()).hexdigest(),
+                             hashlib.sha256(t2.read_bytes()).hexdigest())
+            self.assertEqual(runtime.mods_index_sha(base/'mods'),runtime.mods_index_sha(base/'mods'))
+            empty_cache=base/'empty-cache'
+            empty_cache.mkdir()
+            with patch('runtime.run'),patch('runtime.container_arch',return_value='arm64'):
+                with self.assertRaisesRegex(ValueError,'目标架构'):
+                    runtime.prepare_runtime(empty_cache,base/'unused.tgz',target_arch='amd64')
+
 
 if __name__=='__main__':unittest.main()

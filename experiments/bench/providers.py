@@ -59,9 +59,11 @@ class SessionProvider:
         key = job["key"]
         if task.get("repository"):
             import repository
+            from engine import sha
             root = repository.runtime(repository.CANDIDATES[key])
+            toolkit_sha = task.get("runtime", {}).get("toolkit.sha256") or sha((root/"toolkit.sha256").read_bytes())
             runtime = dict(runtime, repositoryArchive=task["archive"], toolkit=str(root/"sdk.tar"),
-                           toolkitSha=task["runtime"]["toolkit.sha256"])
+                           toolkitSha=toolkit_sha)
         client("run", {**runtime, "key":key, "model":job["label"].split(":",1)[1],
                        "starter":task["starterSha256"], "promptHash":task["promptHash"],
                        "suffix":POLICIES[key].suffix, "effort":plan["effort"], "out":str(dest)})
