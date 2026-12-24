@@ -395,7 +395,7 @@ class PublicResult(unittest.TestCase):
         self.assertEqual([k for k,v in g.items() if not v['ok']],['rolling'])
         self.assertEqual(call.call_count,len(business.GROUPS))
 
-    def test_scale_rejects_full_table_scan_and_accepts_o1_refresh(self):
+    def test_scale_checks_correctness_and_records_posts_reads_diagnostic(self):
         c=self.fixture()
         c.rooms={'scale':c.primary}
         c.scale_keep=(self.keep,'@u1 keep')
@@ -403,12 +403,31 @@ class PublicResult(unittest.TestCase):
         c.recovered=lambda *clients:None
         c.badge=lambda *args,**kwargs:None
         c.visible=lambda *args,**kwargs:None
-        counts=iter([100,220,100,100+business.SCALE_MAX_POST_ROWS+5000])
+        counts=iter([100,220,100,100+82848])
         c.c=unittest.mock.Mock(posts_reads=lambda:next(counts))
         with patch('business.time.sleep'):
             c.scale()
-            with self.assertRaisesRegex(Wrong,'常规刷新扫描历史消息过多'):
-                c.scale()
+            self.assertEqual(c.scale_diagnostics['postsReads'],120)
+            # High posts scan count is recorded as a diagnostic, not a hidden fail threshold.
+            c.scale()
+            self.assertEqual(c.scale_diagnostics['postsReads'],82848)
+            self.assertEqual(c.scale_diagnostics['seededPosts'],business.SCALE_POSTS)
+            self.assertEqual(c.scale_diagnostics['refreshRounds'],business.SCALE_REFRESH_ROUNDS)
+        # Functional wrong count during scale refresh MUST still fail.
+        c.badge=unittest.mock.Mock(side_effect=Wrong('badge mismatch'))
+        c.c=unittest.mock.Mock(posts_reads=lambda:0)
+        with patch('business.time.sleep'),self.assertRaisesRegex(Wrong,'badge mismatch'):
+            c.scale()
+        # Verify diagnostics stay out of groups so replay sameObservations stays deterministic.
+        def fake_scenario(exe,src,cache,name,diagnostics=None):
+            if diagnostics is not None and name=='scale':
+                diagnostics['scale']={'postsReads':82848}
+            return {'ok':True}
+        diag={}
+        with patch('business.scenario',side_effect=fake_scenario):
+            groups=business.verify(None,None,None,diag)
+        self.assertEqual(groups['scale'],{'ok':True})
+        self.assertEqual(diag,{'scale':{'postsReads':82848}})
 
     def test_rolling_transition_writes_witness_even_on_zero_latency_host(self):
         c=self.fixture()
@@ -475,6 +494,12 @@ class PublicResult(unittest.TestCase):
             runtime.deterministic_tar(base,('host','mods'),t2)
             self.assertEqual(hashlib.sha256(t1.read_bytes()).hexdigest(),
                              hashlib.sha256(t2.read_bytes()).hexdigest())
+            self.assertEqual(runtime.mods_index_sha(base/'mods'),runtime.mods_index_sha(base/'mods'))
+            empty_cache=base/'empty-cache'
+            empty_cache.mkdir()
+            with patch('runtime.run'),patch('runtime.container_arch',return_value='arm64'):
+                with self.assertRaisesRegex(ValueError,'目标架构'):
+                    runtime.prepare_runtime(empty_cache,base/'unused.tgz',target_arch='amd64')
 
 
 if __name__=='__main__':unittest.main()

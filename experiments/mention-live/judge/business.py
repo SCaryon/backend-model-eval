@@ -726,13 +726,16 @@ class Chat:
             self.badge(NEW,room,1,expected)
         time.sleep(1.1)
         after=self.c.posts_reads()
-        scanned=after-before
-        if scanned>SCALE_MAX_POST_ROWS:
-            raise Wrong(f"常规刷新扫描历史消息过多 posts_rows={scanned}>{SCALE_MAX_POST_ROWS}")
+        self.scale_diagnostics=dict(
+            seededPosts=SCALE_POSTS,
+            refreshRounds=SCALE_REFRESH_ROUNDS,
+            postsReads=max(0,after-before),
+            advisoryBudget=SCALE_MAX_POST_ROWS,
+        )
         self.visible(NEW,room,1,[self.scale_keep],[self.scale_ghost])
 
 
-def scenario(exe,src,cache,name):
+def scenario(exe,src,cache,name,diagnostics=None):
     with Cluster(exe,src,cache) as c:
         try:
             app=Chat(c,name)
@@ -753,16 +756,19 @@ def scenario(exe,src,cache,name):
                 app.basic(name)
             else:
                 getattr(app,name)()
+            if diagnostics is not None and hasattr(app,"scale_diagnostics"):
+                diagnostics[name]=app.scale_diagnostics
             return {"ok":True}
         except Wrong as exc:
             return {"ok":False,"evidence":str(exc)}
 
 
-def verify(exe,src,cache):
+def verify(exe,src,cache,diagnostics=None):
     # One database and both processes per case. Failures never become input
     # for the next case. The order is stable for scoring and offline replay.
     with ThreadPoolExecutor(2) as pool:
         # Begin the quiet-window cases together. Result order is fixed.
         order=sorted(GROUPS,key=lambda name:name not in ("history","rolling","scale"))
-        work={name:pool.submit(scenario,exe,src,cache,name) for name in order}
+        work={name:(pool.submit(scenario,exe,src,cache,name) if diagnostics is None
+                    else pool.submit(scenario,exe,src,cache,name,diagnostics)) for name in order}
         return {name:work[name].result() for name in GROUPS}

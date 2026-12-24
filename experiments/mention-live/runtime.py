@@ -88,8 +88,19 @@ def deterministic_tar(source_dir, members, dest_tar):
                         tf.addfile(ti, fp)
 
 
-def runtime_spec_payload(seed, target_arch):
-    return {
+def mods_index_sha(mods_dir):
+    """Deterministic digest of offline Go module file inventory (paths and sizes)."""
+    entries = []
+    for p in sorted(mods_dir.rglob("*")):
+        if p.is_symlink():
+            raise ValueError("离线依赖目录不允许符号链接: " + p.relative_to(mods_dir).as_posix())
+        if p.is_file():
+            entries.append([p.relative_to(mods_dir).as_posix(), p.stat().st_size])
+    return hashlib.sha256(json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def runtime_spec_payload(seed, target_arch, mods_sha=""):
+    payload = {
         "goVersion": GO,
         "baseImage": IMAGE,
         "containerArch": target_arch,
@@ -99,15 +110,21 @@ def runtime_spec_payload(seed, target_arch):
         "seedI18nSha256": files_digest(file_tree(seed / "server/i18n")),
         "seedTemplatesSha256": files_digest(file_tree(seed / "server/templates")),
     }
+    if mods_sha:
+        payload["modsIndexSha256"] = mods_sha
+    return payload
 
 
-def prepare_runtime(root,archive):
+def prepare_runtime(root,archive,*,target_arch=None):
     host_os, host_arch = host_platform()
     if any(root.iterdir()):
         raise ValueError("请使用空目录，避免改变已封存的构建环境")
     for image in [IMAGE,PG]:
         run("docker","image","inspect",image,stdout=subprocess.DEVNULL)
-    target_arch = container_arch(IMAGE)
+    detected_arch = container_arch(IMAGE)
+    if target_arch and target_arch != detected_arch:
+        raise ValueError(f"指定目标架构 {target_arch} 与固定基础镜像架构 {detected_arch} 不一致")
+    target_arch = target_arch or detected_arch
     kit=root/"toolkit"
     kit.mkdir(mode=0o755)
     seed=root/"seed"
@@ -134,8 +151,11 @@ def prepare_runtime(root,archive):
         with (root/"sdk.tar").open('rb') as f:
             for b in iter(lambda:f.read(1<<20),b""):h.update(b)
         (root/"toolkit.sha256").write_text(h.hexdigest()+"\n")
-        # Write a deterministic cross-machine runtime descriptor (excluding volatile docker commit IDs).
-        write(root/"runtime-spec.json", runtime_spec_payload(seed, target_arch))
+        # Write identical deterministic runtime-spec.json to both host cache and builder image.
+        spec_data = runtime_spec_payload(seed, target_arch, mods_index_sha(kit/"mods"))
+        write(root/"runtime-spec.json", spec_data)
+        write(kit/"runtime-spec.json", spec_data)
+        (kit/"runtime-spec.json").chmod(0o644)
         # Only pinned upstream is used to warm the compiler cache. No submission
         # or user profile enters the image. Future builds use disposable layers.
         name="mm-prepare-"+secrets.token_hex(8)
@@ -164,6 +184,7 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache",type=Path,required=True)
     parser.add_argument("--source",type=Path,default=ROOT/".local/unread-pilot/source.tgz")
+    parser.add_argument("--target-arch",choices=("arm64","amd64"),help="显式校验并锁定目标容器架构（同架构支持跨机复验）")
     args=parser.parse_args()
     args.cache.mkdir(mode=0o700,exist_ok=True,parents=True)
-    prepare_runtime(args.cache.resolve(),args.source.resolve())
+    prepare_runtime(args.cache.resolve(),args.source.resolve(),target_arch=args.target_arch)

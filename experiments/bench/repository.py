@@ -1,6 +1,7 @@
 """Build an entire submitted repository in a fresh offline container, then test its service."""
 import hashlib
 import importlib
+import json
 import os
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import uuid
 
-from engine import ROOT, file_tree, sha, write
+from engine import ROOT, file_tree, read, sha, write
 from go_checks import source_tar, IMAGE
 from intake import archive_files
 from registry import CANDIDATES
@@ -34,6 +35,40 @@ def builder(spec):
     return value
 
 
+def verify_builder_image(image, root):
+    """Verify the local builder image actually provides the frozen Go toolchain, arch and offline mods."""
+    spec_path = root / "runtime-spec.json"
+    if not spec_path.is_file():
+        raise ValueError("缺少本地运行时规格文件 runtime-spec.json")
+    expected = read(spec_path)
+    cmd = [
+        "docker", "run", "--rm", "--pull=never", "--network", "none",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--user=65532:65532", "--cpus=1", "--memory=256m", "--pids-limit=64",
+        image, "sh", "-ec",
+        'go version && go env GOARCH && test -d /opt/offline/mods && cat /opt/offline/runtime-spec.json',
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    if proc.returncode != 0:
+        raise ValueError("构建镜像缺少冻结 Go 工具链或离线依赖规格: " + (proc.stderr or proc.stdout).strip()[-300:])
+    lines = proc.stdout.splitlines()
+    if len(lines) < 3:
+        raise ValueError("构建镜像环境自检输出不完整")
+    go_ver_line, actual_arch = lines[0].strip(), lines[1].strip()
+    expected_ver = expected.get("goVersion")
+    expected_arch = expected.get("containerArch")
+    if not expected_ver or f"go{expected_ver} " not in go_ver_line:
+        raise ValueError(f"构建镜像 Go 版本不符: 期望 go{expected_ver}, 实际 {go_ver_line}")
+    if not expected_arch or actual_arch != expected_arch:
+        raise ValueError(f"构建镜像目标架构不符: 期望 {expected_arch}, 实际 {actual_arch}")
+    try:
+        embedded = json.loads("\n".join(lines[2:]))
+    except json.JSONDecodeError as exc:
+        raise ValueError("构建镜像内 runtime-spec.json 无效") from exc
+    if embedded != expected:
+        raise ValueError("构建镜像内冻结规格与宿主机 runtime-spec.json 不一致")
+
+
 def preflight(key, *, answering):
     spec=CANDIDATES[key]
     frozen(key)
@@ -44,6 +79,7 @@ def preflight(key, *, answering):
     image=builder(spec)
     subprocess.run(["docker","image","inspect",image,IMAGE,spec["database"]],
                    stdout=subprocess.DEVNULL,check=True,timeout=40)
+    verify_builder_image(image, root)
     if answering:
         digest=hashlib.sha256()
         with (root/"sdk.tar").open("rb") as f:
@@ -55,21 +91,32 @@ def preflight(key, *, answering):
 
 
 def changed_go_packages(src, original, directory):
-    """Return sorted Go package paths relative to `directory` whose .go files were added or edited."""
+    """Return sorted Go package paths relative to `directory` whose .go files were added, edited, or deleted."""
     current = file_tree(src)
     prefix = directory.strip("/") + "/" if directory and directory != "." else ""
-    pkgs = set()
-    for name, digest in current.items():
+    existing_pkg_dirs = set()
+    for name in current:
         if not name.endswith(".go") or (prefix and not name.startswith(prefix)):
             continue
-        if name in original and sha(original[name]) == digest:
+        rel = name[len(prefix):]
+        parts = Path(rel).parts
+        if "vendor" in parts or ".git" in parts:
+            continue
+        existing_pkg_dirs.add(Path(rel).parent.as_posix())
+    pkgs = set()
+    for name in sorted(current.keys() | original.keys()):
+        if not name.endswith(".go") or (prefix and not name.startswith(prefix)):
+            continue
+        if name in current and name in original and sha(original[name]) == current[name]:
             continue
         rel = name[len(prefix):]
         parts = Path(rel).parts
         if "vendor" in parts or ".git" in parts:
             continue
         parent = Path(rel).parent.as_posix()
-        pkgs.add("." if parent in ("", ".") else "./" + parent)
+        # Only compile tests for packages that still retain Go files after the submission's edits.
+        if parent in existing_pkg_dirs:
+            pkgs.add("." if parent in ("", ".") else "./" + parent)
     return sorted(pkgs)
 
 
@@ -163,7 +210,10 @@ def evaluate(key,dest):
         report["built_sha256"]=sha(exe.read_bytes())
         # Import only frozen judge code. Never add candidate paths to sys.path.
         sys.path.insert(0,str(ROOT/"experiments"/key/"judge"))
-        results=importlib.import_module("business").verify(exe,submitted/spec["directory"],runtime(spec))
+        business_diag={}
+        results=importlib.import_module("business").verify(exe,submitted/spec["directory"],runtime(spec),business_diag)
+        if business_diag:
+            diagnostic["business"]=business_diag
         if list(results)!=spec["groups"] or any(type(r.get("ok")) is not bool for r in results.values()):
             raise ValueError("业务验收证据不完整")
         report["groups"]=results

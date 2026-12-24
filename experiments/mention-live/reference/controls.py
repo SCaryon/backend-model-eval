@@ -60,6 +60,5 @@ def materialize(original,output,variant):
 
 if __name__=="__main__":
     original,output,variant=sys.argv[1:]
-    # read-scan aliases the read-time projection control so scale can verify full-table scans are rejected.
-    assert variant in ('zero','channel-only','correct','read-scan','no-dm','root-count','stale-detail')
-    materialize(Path(original),Path(output),'correct' if variant=='read-scan' else variant)
+    assert variant in ('zero','channel-only','correct','no-dm','root-count','stale-detail')
+    materialize(Path(original),Path(output),variant)

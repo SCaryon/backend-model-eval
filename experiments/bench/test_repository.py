@@ -152,17 +152,31 @@ class RepositoryTrial(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             src=Path(t)/"sub"
             (src/"server/channels/app").mkdir(parents=True)
+            (src/"server/channels/delpkg").mkdir(parents=True)
+            (src/"server/channels/move_src").mkdir(parents=True)
+            (src/"server/channels/move_dst").mkdir(parents=True)
             (src/"server/public/model").mkdir(parents=True)
             (src/"server/vendor/dep").mkdir(parents=True)
             (src/"server/channels/app/post.go").write_text("package app\n// modified\n")
+            # Only deleted a .go file in delpkg while keep_test.go remains.
+            (src/"server/channels/delpkg/keep_test.go").write_text("package delpkg\n")
+            # Moved helper.go from move_src to move_dst while move_src still has a_test.go.
+            (src/"server/channels/move_src/a_test.go").write_text("package move_src\n")
+            (src/"server/channels/move_dst/helper.go").write_text("package move_dst\n")
             (src/"server/public/model/post.go").write_text("package model\n// unchanged\n")
             (src/"server/vendor/dep/x.go").write_text("package dep\n")
             original={
                 "server/channels/app/post.go": b"package app\n",
+                "server/channels/delpkg/keep_test.go": b"package delpkg\n",
+                "server/channels/delpkg/removed.go": b"package delpkg\n",
+                "server/channels/move_src/a_test.go": b"package move_src\n",
+                "server/channels/move_src/helper.go": b"package move_src\n",
+                # Entirely deleted package: directory no longer has any .go file, must be excluded.
+                "server/channels/obsolete/gone.go": b"package obsolete\n",
                 "server/public/model/post.go": b"package model\n// unchanged\n",
             }
             pkgs=repository.changed_go_packages(src,original,"server")
-            self.assertEqual(pkgs,["./channels/app"])
+            self.assertEqual(pkgs,["./channels/app","./channels/delpkg","./channels/move_dst","./channels/move_src"])
             spec=dict(CANDIDATES[self.key])
             exe=Path(t)/"out.bin"
             fake_elf=b"\x7fELF"+b"\x00"*16
@@ -187,6 +201,37 @@ class RepositoryTrial(unittest.TestCase):
                     diag_ok={}
                     self.assertTrue(repository.build(spec,src,exe,diag_ok,changed_packages=pkgs))
                     self.assertTrue(diag_ok["allPackagesBuilt"] and diag_ok["changedTestsBuilt"])
+
+    def test_preflight_verify_builder_image_rejects_wrong_go_or_arch_or_spec(self):
+        import repository, subprocess
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            expected_spec={"goVersion":"1.27.5","containerArch":"arm64","modsIndexSha256":"abc123"}
+            write(root/"runtime-spec.json",expected_spec)
+            spec_text=json.dumps(expected_spec)
+            ok_out=f"go version go1.27.5 linux/arm64\narm64\n{spec_text}\n"
+            with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],0,ok_out,"")):
+                repository.verify_builder_image("sha256:"+"a"*64,root)
+            # Swapped to plain Go 1.24.3 image without /opt/offline/runtime-spec.json
+            with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","No such file")):
+                with self.assertRaisesRegex(ValueError,"离线依赖规格"):
+                    repository.verify_builder_image("sha256:"+"b"*64,root)
+            # Wrong Go version inside image
+            bad_go=f"go version go1.24.3 linux/arm64\narm64\n{spec_text}\n"
+            with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],0,bad_go,"")):
+                with self.assertRaisesRegex(ValueError,"Go 版本不符"):
+                    repository.verify_builder_image("sha256:"+"c"*64,root)
+            # Wrong target arch inside image
+            bad_arch=f"go version go1.27.5 linux/amd64\namd64\n{spec_text}\n"
+            with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],0,bad_arch,"")):
+                with self.assertRaisesRegex(ValueError,"目标架构不符"):
+                    repository.verify_builder_image("sha256:"+"d"*64,root)
+            # Embedded runtime-spec.json differs from host runtime-spec.json
+            bad_spec=json.dumps({**expected_spec,"modsIndexSha256":"tampered"})
+            bad_spec_out=f"go version go1.27.5 linux/arm64\narm64\n{bad_spec}\n"
+            with patch.object(repository.subprocess,"run",return_value=subprocess.CompletedProcess([],0,bad_spec_out,"")):
+                with self.assertRaisesRegex(ValueError,"冻结规格与宿主机"):
+                    repository.verify_builder_image("sha256:"+"e"*64,root)
 
     def test_cross_machine_bank_hash_ignores_volatile_builder_id(self):
         import zipfile
