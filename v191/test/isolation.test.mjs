@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {spawnSync} from 'node:child_process'
 import {once} from 'node:events'
 import {openSession,agyFlags,codexPermissions} from '../runner/isolation.mjs'
-import {startSandboxAnswer} from '../../experiments/takeout-v2/sandbox.mjs'
+import {startSandboxAnswer} from '../../experiments/lsm-quant/sandbox.mjs'
 const scope='assessment-sandbox'
 const open=provider=>openSession({scope,provider})
 const dir=()=>fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'check-isolation-'))
@@ -68,7 +68,7 @@ test('disallowed actions from either transport cannot be graded',()=>{
 
 test('a launch failure deletes the partially unpacked sandbox',()=>{
  let where
- assert.throws(()=>startSandboxAnswer({scope,provider:'agy',key:'takeout',executable:'/mock',model:'demo',effort:'high'},
+ assert.throws(()=>startSandboxAnswer({scope,provider:'agy',key:'lsm-quant',executable:'/mock',model:'demo',effort:'high'},
   (_,args,opts)=>{where=opts.cwd;throw Error('simulated launch failure')}),/simulated launch failure/)
  assert(where&&!fs.existsSync(where))
 })
@@ -98,7 +98,7 @@ echo changed > auth.json
   fs.rmSync(root,{recursive:true,force:true})
  })
  const run=async()=>{
-  const r=startSandboxAnswer({scope,provider:'codex',model:'mock',executable:fake,key:'takeout',effort:'medium'})
+  const r=startSandboxAnswer({scope,provider:'codex',model:'mock',executable:fake,key:'lsm-quant',effort:'medium'})
   try{
    const [code]=await once(r.child,'close')
    assert.equal(code,0)

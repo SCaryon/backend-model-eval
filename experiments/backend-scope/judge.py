@@ -5,9 +5,11 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from make import OUT,LAB,HERE,PROJECTS,put,files,compile_go,prepare,change,env
 from collections import Counter
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bench"))
+from wire import same_json
 class Mismatch(Exception):pass
 def eq(actual,want,label):
-    if actual!=want:raise Mismatch(f'{label}  expected {want!r}  got {actual!r}'[:400])
+    if not same_json(actual,want):raise Mismatch(f'{label}  expected {want!r}  got {actual!r}'[:400])
 class Node:
     def __init__(self,stack,bins,base,role,tag,stats):
         self.proc=None

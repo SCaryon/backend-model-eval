@@ -15,6 +15,8 @@ sys.dont_write_bytecode = True
 from engine import ROOT, check_system, file_tree, files_digest, read, reference, sha, write
 from scoreboard import render
 import ten
+from intake import seal
+from wire import same_json
 from ten import inputs as fingerprint
 from registry import CONTROLS
 from providers import PROVIDERS
@@ -36,6 +38,9 @@ def profile(text):
     return text
 
 
+TRIALS={name for name,spec in ten.CANDIDATES.items() if spec.get("repository")}
+
+
 def parse(argv):
     p = argparse.ArgumentParser(description="后端评测。只有 run 会调用模型。")
     commands = p.add_subparsers(dest="action", required=True)
@@ -47,12 +52,15 @@ def parse(argv):
         sub = commands.add_parser(cmd, help=help_text)
         if cmd in ("grade", "replay"):
             if cmd == "grade":
-                sub.add_argument("key", choices=ten.ALL)
+                sub.add_argument("key", choices=[*ten.ALL, *ten.CANDIDATES])
             sub.add_argument("source", type=Path)
         else:
-            sub.add_argument("--task", action="append", choices=ten.ALL if cmd in ("check","plan","run") else CONTROLS, help="可重复，默认选取基础四题")
+            sub.add_argument("--task", action="append", choices=[*ten.ALL,*sorted(TRIALS)] if cmd in ("check","plan","run") else CONTROLS, help=f"可重复，默认选取 {len(CONTROLS)} 道基础题")
         if cmd in ("check", "plan", "run"):
-            sub.add_argument("--suite", choices=("four","ten"), default="four", help="十题使用 ten")
+            sub.add_argument("--trial",action="store_true",help="独立试跑已复审的单道仓库题，不写入正式榜")
+            sub.add_argument("--suite", choices=("core", "all", "three", "seven", "four", "ten"),
+                             default="core", metavar="{core,all}",
+                             help=f"core 选基础 {len(CONTROLS)} 题（默认），all 选全部 {len(ten.ALL)} 题")
             sub.add_argument("--max-requests",type=int,help="可选，OpenCode 每题最多模型请求数")
             sub.add_argument("--budget-cny",type=float,help="可选，OpenCode 每题人民币估算上限")
             sub.add_argument("--prices",nargs=3,type=float,metavar=("INPUT","CACHE","OUTPUT"),help="单型号每百万 Token 人民币价格")
@@ -60,11 +68,25 @@ def parse(argv):
                              help="可重复，OpenCode 可用 型号@档位 显式选择已登记的思考强度")
             sub.add_argument("--effort", default="medium", choices=("low","medium","high","xhigh"))
         if cmd in ("run", "plan"):
-            sub.add_argument("--board", action="store_true", help="接入十题实时榜，按实际交付计分")
+            sub.add_argument("--board", action="store_true", help="接入正式实时榜，按实际交付计分")
             sub.add_argument("-j", "--jobs", type=int, help="作答并发数，验收串行")
         if cmd not in ("check", "plan"):
             sub.add_argument("--out", type=Path, help="新的输出目录，默认放在 .local/bench-runs")
     args = p.parse_args(argv)
+    if hasattr(args, "suite"):
+        # Older scripts may still use the original suite names. Never restore removed tasks.
+        name = args.suite
+        args.suite = "all" if name in ("all", "seven", "ten") else "core"
+        if name in ("ten", "four") and not args.task:
+            count = len(ten.ALL if args.suite == "all" else CONTROLS)
+            print(f"--suite {name} 已改为 --suite {args.suite}，当前共 {count} 题", file=sys.stderr)
+    if getattr(args,"trial",False):
+        if args.suite!="core" or len(args.task or [])!=1 or args.task[0] not in TRIALS:
+            p.error("--trial 只接受显式指定的一道仓库级试题")
+        if any(m.startswith("opencode:") for m in args.model or []):
+            p.error("本次试跑只支持带离线工程工具链的 Codex 和 agy")
+    elif any(k in TRIALS for k in getattr(args,"task",None) or []):
+        p.error("未入正式库的仓库题需显式指定 --trial")
     models = getattr(args,"model",None) or []
     oc_models = [m for m in models if m.startswith("opencode:")]
     if hasattr(args,"jobs") and args.jobs is None:
@@ -118,23 +140,29 @@ def base_plan(args):
     if mode == "replay":
         old = read(args.source/"plan.json")
         keys = list(old["tasks"])
-        if not keys or any(k not in ten.ALL for k in keys):
+        local_grade = old.get("origin", old["mode"]) == "grade"
+        trial=old.get("trial") is True
+        if trial and (len(keys)!=1 or keys[0] not in TRIALS):
+            raise ValueError("独立试跑的归档题目无效")
+        if not keys or any(k not in ten.ALL and not ((local_grade or trial) and k in ten.CANDIDATES) for k in keys):
             raise ValueError("归档题目不受支持")
-        if old.get("bankSha256") != ten.BANK_SHA:
+        if old.get("bankSha256") != (sha(ten.trial_bank(old["tasks"])) if trial else ten.BANK_SHA):
             raise ValueError("这份归档不属于当前正式题库")
-        if old.get("scoringSha256") and old.get("scoringSha256") != ten.SCORE_SHA:
+        if old.get("scoringSha256") != ten.SCORE_SHA:
             raise ValueError("这份归档不属于当前评分规则版本")
         if old["tasks"] != {k:fingerprint(k) for k in keys}:
             raise ValueError("归档的题包或裁判与当前题库不一致")
         verify_launcher(old)
         jobs = old["entries"]
+        if not jobs or {job["key"] for job in jobs}!=set(keys):
+            raise ValueError("归档题目和任务条目不一致")
         ids = set()
         for job in jobs:
             if not re.fullmatch("job-[0-9]+",job["id"]) or job["id"] in ids or job["key"] not in keys:
                 raise ValueError("归档任务清单无效")
             ids.add(job["id"])
         return {**old, "mode":"replay", "origin":old.get("origin",old["mode"]), "calls":0}
-    default = ten.ALL if getattr(args,"suite",None)=="ten" else CONTROLS
+    default = ten.ALL if getattr(args,"suite",None)=="all" else CONTROLS
     keys = [args.key] if mode=="grade" else (args.task or list(default))
     models = getattr(args,"model",None) or []
     audience = models or ["参考实现" if mode=="calibrate" else "本地交付"]
@@ -151,6 +179,8 @@ def base_plan(args):
 
 def make_plan(args):
     plan=base_plan(args)
+    if getattr(args,"trial",False):
+        plan.update(trial=True,bankSha256=sha(ten.trial_bank(plan["tasks"])))
     models=getattr(args,"model",None) or []
     if getattr(args,"board",False):
         plan["board"]=True
@@ -175,6 +205,88 @@ def timing_info(meta):
     return values
 
 
+def attempt_receipt(original, plan, job, orig_files_hash):
+    """Use the same provider, task, session, timing and seal checks at grading and replay."""
+    key = job["key"]
+    meta = read(original/"attempt.json")
+    if meta.get("usable") is not True:
+        raise RuntimeError("原客户端无效，未计入复验")
+    expected_provider, sep, expected_model = job["label"].partition(":")
+    if not sep or meta.get("provider") != expected_provider or meta.get("key") != key:
+        raise ValueError("原客户端记录与计划中的渠道或题号不符")
+    if not isinstance(meta.get("run"), str) or not meta["run"]:
+        raise ValueError("原客户端记录缺少运行编号")
+    if type(meta.get("elapsedMs")) is not int or meta["elapsedMs"] < 0:
+        raise ValueError("原客户端记录缺少有效耗时")
+    if not isinstance(meta.get("filesHash"), str) or meta["filesHash"] != orig_files_hash:
+        raise ValueError("原客户端记录与封存交付文件摘要不符")
+    req_path = original/"request.json"
+    if not req_path.is_file():
+        raise ValueError("缺少原始请求记录，未计入复验")
+    req = None
+    if req_path.is_file():
+        req = read(req_path)
+        full = ten.frozen(key)
+        if (req.get("provider") != expected_provider or req.get("key") != key
+                or req.get("archive") != full["starterSha256"]
+                or req.get("promptHash") != full["promptHash"]):
+            raise ValueError("原请求记录与计划题包或提示不符")
+        if req.get("run") != meta["run"]:
+            raise ValueError("原客户端记录与原请求运行编号不符")
+        if expected_provider != "opencode":
+            if req.get("model") != expected_model or req.get("effort") != plan.get("effort"):
+                raise ValueError("原请求记录与计划型号或档位不符")
+        else:
+            spec = plan["opencode"][job["label"]]
+            if req.get("requested") != spec["requested"] or req.get("variant") != spec["variant"]:
+                raise ValueError("原 OpenCode 请求记录与计划型号或档位不符")
+    if expected_provider == "opencode":
+        spec = plan["opencode"][job["label"]]
+        events_path = original/"events.jsonl"
+        if (any(meta.get(k) != v for k, v in spec.items())
+                or not events_path.is_file()
+                or sha(events_path.read_bytes()) != meta.get("eventsHash")):
+            raise ValueError("原 OpenCode 型号、配置或事件摘要不符")
+    else:
+        if meta.get("sealed") is not True:
+            raise ValueError("原客户端交付未完成封存")
+        isolation = meta.get("isolation")
+        if not isinstance(isolation, dict) or isolation.get("run") != meta["run"]:
+            raise ValueError("原客户端隔离凭据运行编号不符")
+        if (meta.get("requested") != expected_model or meta.get("effort") != plan.get("effort")
+                or (meta.get("observed") and any(m != expected_model for m in meta["observed"]))):
+            raise ValueError("原客户端型号或档位与计划不符")
+    return meta, req
+
+
+def verify_saved_result(source, plan, job, digest, timing):
+    scores = read(source/"scores.json")
+    entries = scores["entries"]
+    if (scores.get("finished") is not True or scores.get("bankSha256")!=plan["bankSha256"]
+            or scores.get("scoringSha256")!=plan["scoringSha256"]
+            or sorted(e["id"] for e in entries)!=sorted(e["id"] for e in plan["entries"])):
+        raise ValueError("原成绩版本或任务集合不一致")
+    row, = [r for r in entries if r["id"]==job["id"]]
+    grade = read(source/job["id"]/"grade.json")
+    if type(grade.get("passed")) is not bool or row.get("matches") is False:
+        raise ValueError("原验收未完成或前次复验已有差异")
+    expected = dict(key=job["key"], label=job["label"], filesHash=digest,
+                    status="AC" if grade["passed"] else "FAIL")
+    if job["key"] in TRIALS:
+        from scoring import validate_report
+        validate_report(job["key"],grade)
+        expected.update(points=grade["points"],failed=[k for k,v in grade["checks"].items() if not v])
+    if timing:
+        expected.update(ms=timing["ms"], run=timing["run"])
+    for name in ("score","rawScore","baselineScore","deliveryPenalty","maxScore","scoreBreakdown"):
+        if name in grade:
+            expected[name]=grade[name]
+    if any(not same_json(row.get(k),v) for k,v in expected.items()):
+        raise ValueError("汇总成绩与封存交付、耗时或原始判定不一致")
+    if grade.get("receipt",{}).get("filesHash", digest) != digest:
+        raise ValueError("原判定与交付摘要不一致")
+
+
 def prepare(args, plan, job, dest, clients):
     key = job["key"]
     sub = dest/"submission"
@@ -193,6 +305,7 @@ def prepare(args, plan, job, dest, clients):
             if meta.get("timeout"):
                 cause.append("timeout")
             raise RuntimeError("客户端无效 " + (", ".join(cause) or meta["identity"]))
+        meta,_ = attempt_receipt(dest, plan, job, files_digest(read(dest/"files.json")))
         values=timing_info(meta)
         values.update(ten.changes(archive,read(dest/"files.json")))
         return values
@@ -206,87 +319,20 @@ def prepare(args, plan, job, dest, clients):
             orig_files_hash = files_digest(orig_files)
             require_receipts = plan.get("origin") == "run"
             if (original/"attempt.json").exists():
-                meta = read(original/"attempt.json")
-                if meta.get("usable") is not True:
-                    raise RuntimeError("原客户端无效，未计入复验")
-                expected_provider, sep, expected_model = job["label"].partition(":")
-                if not sep or meta.get("provider") != expected_provider or meta.get("key") != key:
-                    raise ValueError("原客户端记录与计划中的渠道或题号不符")
-                if not isinstance(meta.get("run"), str) or not meta["run"]:
-                    raise ValueError("原客户端记录缺少运行编号")
-                if not isinstance(meta.get("elapsedMs"), int) or meta["elapsedMs"] < 0:
-                    raise ValueError("原客户端记录缺少有效耗时")
-                if not isinstance(meta.get("filesHash"), str) or meta["filesHash"] != orig_files_hash:
-                    raise ValueError("原客户端记录与封存交付文件摘要不符")
-                req_path = original/"request.json"
-                if require_receipts and not req_path.is_file():
-                    raise ValueError("缺少原始请求记录，未计入复验")
-                req = None
-                if req_path.is_file():
-                    req = read(req_path)
-                    full = ten.frozen(key)
-                    if (req.get("provider") != expected_provider or req.get("key") != key
-                            or req.get("archive") != full["starterSha256"]
-                            or req.get("promptHash") != full["promptHash"]):
-                        raise ValueError("原请求记录与计划题包或提示不符")
-                    if req.get("run") != meta["run"]:
-                        raise ValueError("原客户端记录与原请求运行编号不符")
-                    if expected_provider != "opencode":
-                        if req.get("model") != expected_model or req.get("effort") != plan.get("effort"):
-                            raise ValueError("原请求记录与计划型号或档位不符")
-                    else:
-                        spec = plan["opencode"][job["label"]]
-                        if req.get("requested") != spec["requested"] or req.get("variant") != spec["variant"]:
-                            raise ValueError("原 OpenCode 请求记录与计划型号或档位不符")
-                scores_path = source/"scores.json"
-                if require_receipts and not scores_path.is_file():
-                    raise ValueError("缺少原始成绩记录，未计入复验")
-                if scores_path.is_file():
-                    orig_scores = read(scores_path)
-                    orig_entry = next((e for e in orig_scores.get("entries", []) if e.get("id") == job["id"]), None)
-                    if require_receipts and orig_entry is None:
-                        raise ValueError("原始成绩记录缺少该任务条目")
-                    if orig_entry:
-                        if orig_entry.get("key") != key or orig_entry.get("label") != job["label"]:
-                            raise ValueError("原成绩记录与计划任务或型号不符")
-                        if orig_entry.get("ms") != meta["elapsedMs"]:
-                            raise ValueError("原客户端耗时与归档成绩记录不符")
-                        if orig_entry.get("run") != meta["run"]:
-                            raise ValueError("原客户端运行编号与归档成绩记录不符")
-                        if orig_entry.get("filesHash") != orig_files_hash:
-                            raise ValueError("原交付摘要与归档成绩记录不符")
-                if expected_provider == "opencode":
-                    spec = plan["opencode"][job["label"]]
-                    events_path = original/"events.jsonl"
-                    if (any(meta.get(k) != v for k, v in spec.items())
-                            or not events_path.is_file()
-                            or sha(events_path.read_bytes()) != meta.get("eventsHash")):
-                        raise ValueError("原 OpenCode 型号、配置或事件摘要不符")
-                    shutil.copyfile(events_path, dest/"events.jsonl")
-                else:
-                    if meta.get("sealed") is not True:
-                        raise ValueError("原客户端交付未完成封存")
-                    isolation = meta.get("isolation")
-                    if not isinstance(isolation, dict) or isolation.get("run") != meta["run"]:
-                        raise ValueError("原客户端隔离凭据运行编号不符")
-                    if (meta.get("requested") != expected_model or meta.get("effort") != plan.get("effort")
-                            or (meta.get("observed") and any(m != expected_model for m in meta["observed"]))):
-                        raise ValueError("原客户端型号或档位与计划不符")
+                meta, req = attempt_receipt(original, plan, job, orig_files_hash)
                 timing = timing_info(meta)
+                if meta["provider"]=="opencode":
+                    shutil.copyfile(original/"events.jsonl",dest/"events.jsonl")
                 write(dest/"attempt.json", meta)
-                if req is not None:
-                    write(dest/"request.json", req)
+                write(dest/"request.json", req)
             elif require_receipts:
                 raise RuntimeError("缺少原始客户端记录，未计入复验")
+            verify_saved_result(source, plan, job, orig_files_hash, timing)
             source = original/"submission"
-            if file_tree(source) != orig_files:
-                raise ValueError("原交付摘要不符")
-        initial = file_tree(source)
-        shutil.copytree(source,sub,symlinks=True,ignore=shutil.ignore_patterns(".git"))
-        if file_tree(sub)!=initial:
-            raise ValueError("复制后提交内容不一致")
-    write(dest/"files.json",file_tree(sub))
-    return timing
+        seal(source, sub, orig_files if args.action=="replay" else None)
+    files = file_tree(sub)
+    write(dest/"files.json",files)
+    return dict(timing, filesHash=files_digest(files))
 
 
 def batch(args, plan, clients):
@@ -295,7 +341,7 @@ def batch(args, plan, clients):
     write(out/"plan.json",plan)
     rows = [{**j,"status":"WAIT"} for j in plan["entries"]]
     publish = args.action=="run" and plan.get("board")
-    if publish:
+    if publish and not plan.get("trial"):
         ten.BOARD.mkdir(mode=0o700,parents=True,exist_ok=True)
     def refresh(finished=False):
         render(out,plan,rows,finished=finished)
@@ -306,21 +352,33 @@ def batch(args, plan, clients):
         write(out/row["id"]/"status.json",row)
         refresh()
         score_text = f"{row['score']}/100" if "score" in row else row.get("points","")
+        if "testDetection" in row:
+            detected = row["testDetection"].get("score")
+            score_text += " 自测检出 " + (f"{detected:g}/100" if detected is not None else "未测定")
         print(row["label"],row["key"],row["status"],score_text,row.get("error",""),flush=True)
     def grade_one(job):
         dest = out/job["id"]
         verify_launcher(plan)
+        def check_receipt():
+            if files_digest(read(dest/"files.json")) != job["filesHash"]:
+                raise ValueError("排队后交付清单发生变化")
+            if plan.get("origin", plan["mode"])=="run":
+                meta,_=attempt_receipt(dest, plan, job, job["filesHash"])
+                if meta["run"]!=job["run"] or meta["elapsedMs"]!=job["ms"]:
+                    raise ValueError("判分期间客户端凭据发生变化")
+        check_receipt()
         result = judge(job["key"],dest,plan["tasks"][job["key"]])
+        check_receipt()
         verify_launcher(plan)
         if args.action=="replay":
             old = read(args.source/job["id"]/"grade.json")
             new = read(dest/"grade.json")
-            same = all(old.get(k)==new.get(k) for k in ("passed","score","rawScore","baselineScore","deliveryPenalty","scoreBreakdown","level","tier","points","maximum","checks","reviewEvidence"))
-            if same and job["key"] == "ledger-audit":
-                ob, nb = old.get("benchmark") or {}, new.get("benchmark") or {}
-                same = all(ob.get(k)==nb.get(k) for k in (
-                    "tier1Passed","tier1Total","tier2Passed","tier2Total","tier3Passed","tier3Total","peakCorrect","tier"
-                ))
+            same = all(same_json(old.get(k),new.get(k)) for k in ("passed","score","rawScore","baselineScore","deliveryPenalty","scoreBreakdown","level","tier","points","maximum","checks","reviewEvidence","testDetection","receipt","selfTests"))
+            if job["key"] in TRIALS:
+                from scoring import validate_report
+                validate_report(job["key"],old)
+                same = same and same_json(old.get("built_sha256"),new.get("built_sha256"))
+                result["sameObservations"]=same_json(old.get("groups"),new.get("groups"))
             result["matches"] = same
         return result
     with ThreadPoolExecutor(plan["jobs"] if args.action=="run" else 1) as dev, ThreadPoolExecutor(1) as scoring:
@@ -372,6 +430,17 @@ def main(argv=None):
             print(key,"FAIL" if p.returncode else "OK",flush=True)
             if p.returncode:errors.append(key)
         return int(bool(errors))
+    for key in plan["tasks"].keys() & TRIALS:
+        import repository
+        if args.action=="run":
+            if plan.get("trial") is not True:
+                raise ValueError("只允许已复审的独立试跑")
+            sys.path.insert(0,str(ROOT/"experiments/review"))
+            import rounds
+            plan["reviewRounds"]=rounds.check(key)
+            if plan["tasks"][key]!=fingerprint(key):
+                raise ValueError("评审后材料变动")
+        repository.preflight(key,answering=args.action in ("run","check"))
     plan["system"]=check_system()
     with ExitStack() as resources:
         return run_checked(args, plan, resources)

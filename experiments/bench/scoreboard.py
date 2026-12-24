@@ -2,9 +2,9 @@
 from collections import defaultdict
 from html import escape
 from engine import read, write
-from ten import ALL as TASKS, REGISTRY
+from ten import ALL as TASKS, REGISTRY, CANDIDATES
 
-NAMES = {key: task["title"] for key, task in read(REGISTRY).items()}
+NAMES = {key: task["title"] for key, task in {**read(REGISTRY), **CANDIDATES}.items()}
 STATES = {"WAIT":"等待或开发中","JUDGE":"验收中","INVALID":"无效","AC":"AC","FAIL":"未通过"}
 TITLES = {"calibrate":"参考实现校准 · 无模型成绩","grade":"单份交付验收","run":"模型评测"}
 
@@ -53,15 +53,16 @@ def metrics(row):
         parts.append("开发 " + clock(row["ms"]))
     if row.get("identity"):
         parts.append({"matched":"型号回报匹配","mismatch":"型号不符"}.get(row["identity"],"按请求型号列示"))
-    if "tier1Total" in b:
-        for i in (1,2,3):
-            parts.append(f"第 {i} 档 {b[f'tier{i}Passed']}/{b[f'tier{i}Total']}")
-        if b.get("peakOrders"):
-            parts.append("峰值结果正确" if b.get("peakCorrect") else "峰值结果错误")
-            if b.get("peakCorrect"):
-                parts.append(f"{b['peakElapsedSec']:.3f} 秒，分配 {b['batchAllocMiB']:.1f} MiB")
     if "opsPerSec" in b:
         parts.append(f"{b['opsPerSec']:,.0f} 次/秒，P99 {b['getP99Us']:.1f} µs，堆 {b['peakHeapInuseMiB']:.1f} MiB")
+    if "testDetection" in row:
+        d = row["testDetection"]
+        parts.append(f"自测检出 {d['detected']}/{d['total']}，独立得分 {d['score']:g}/100"
+                     if d.get("score") is not None else "自测检出未测定")
+        for key, name in (("service","服务与申请"), ("migration","迁移核心")):
+            group = d.get("groups", {}).get(key)
+            if group and group.get("score") is not None:
+                parts.append(f"{name} {group['detected']}/{group['total']}")
     if "matches" in row:
         parts.append("与原验收一致" if row["matches"] else "与原验收有差异")
     return " · ".join(parts)
@@ -95,9 +96,13 @@ def render(out,plan,rows,finished=False):
                 css = state
                 title = STATES[state]
             duration = f'<br><small>{clock(r["ms"])}</small>' if "ms" in r else ""
-            cells.append(f'<td><a class="{css}" href="#{jid}">{title}{duration}</a></td>')
+            quality = ""
+            if "testDetection" in r:
+                value = r["testDetection"].get("score")
+                quality = '<br><small>自测检出 ' + (f'{value:g}/100' if value is not None else '未测定') + '</small>'
+            cells.append(f'<td><a class="{css}" href="#{jid}">{title}{duration}{quality}</a></td>')
             proof=[]
-            for name,text in (("grade.json","逐项验收"),("files.json","代码摘要"),("attempt.json","运行记录")):
+            for name,text in (("grade.json","逐项验收"),("files.json","代码摘要"),("attempt.json","运行记录"),("detection.json","自测检出证据")):
                 if (out/jid/name).is_file():
                     proof.append(f'<a href="{jid}/{name}">{text}</a>')
             breakdown_parts = [f'{b["title"]} {b["score"]}/{b["max"]}' for b in (r.get("scoreBreakdown") or [])]

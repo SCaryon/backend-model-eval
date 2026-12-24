@@ -1,6 +1,6 @@
-# 国产模型接入与十题榜
+# 国产模型接入与七题榜
 
-[Issue #2](https://github.com/SCaryon/backend-model-eval/issues/2) 的统一作答端使用 OpenCode 1.19.6。当前十题按各题原有规则验收，从统一的正式题库读取题面、起始包与裁判摘要。老订单题的双文件约束仅对 compat 生效。
+[Issue #2](https://github.com/SCaryon/backend-model-eval/issues/2) 的统一作答端使用 OpenCode 1.19.6。当前七题按各题原有规则验收，从统一的正式题库读取题面、起始包与裁判摘要。老订单题的双文件约束仅对 compat 生效。
 
 ## 首次配置
 
@@ -19,8 +19,8 @@ python3 -B experiments/bench/install_opencode.py
 下列两条命令不发题。`check` 只核对本机密钥和运行环境，不向套餐发送通用模型列表请求。需要实测时按用户指定范围将 `plan` 换成 `run`。套餐按额度抵扣，不传 `--prices` 或 `--budget-cny`，人民币估算留空。
 
 ```sh
-python3 -B experiments/bench/cli.py plan --model opencode:ark-agent/doubao-seed-2.1-pro --task ledger-audit --board
-python3 -B experiments/bench/cli.py check --model opencode:ark-agent/doubao-seed-2.1-pro --task ledger-audit
+python3 -B experiments/bench/cli.py plan --model opencode:ark-agent/doubao-seed-2.1-pro --task lsm-quant --board
+python3 -B experiments/bench/cli.py check --model opencode:ark-agent/doubao-seed-2.1-pro --task lsm-quant
 ```
 
 模型请求名为 `doubao-seed-2.1-pro`，最高档 `high`。服务端可能返回已核验版本 `doubao-seed-2-1-pro-260915`。保留原始回报名，只接受这一版本或精确请求名。其他版本须重新核对。
@@ -54,10 +54,10 @@ python3 -B experiments/bench/cli.py check --model opencode:ark-agent/doubao-seed
 
 ## 显式选择档位
 
-下列命令只预览 30 份作答，不请求推理。Kimi K3.1 Pro 和 MiniMax M4 可选 `@medium`，DeepSeek V4.1 Flash 1214 可选 `@high`。根据 [DeepSeek 的档位说明](https://api-docs.deepseek.com/guides/thinking_mode/)，其 Medium 请求会映射为 High，所以本项目拒绝把 1214 登记成 Medium。MiniMax 需要先在北京区模型广场开通[文本模型直供服务](https://help.aliyun.com/zh/model-studio/minimax-api-by-minimax)。
+下列命令只预览 21 份作答，不请求推理。Kimi K3.1 Pro 和 MiniMax M4 可选 `@medium`，DeepSeek V4.1 Flash 1214 可选 `@high`。根据 [DeepSeek 的档位说明](https://api-docs.deepseek.com/guides/thinking_mode/)，其 Medium 请求会映射为 High，所以本项目拒绝把 1214 登记成 Medium。MiniMax 需要先在北京区模型广场开通[文本模型直供服务](https://help.aliyun.com/zh/model-studio/minimax-api-by-minimax)。
 
 ```sh
-python3 -B experiments/bench/cli.py plan --suite ten --jobs 9 --board \
+python3 -B experiments/bench/cli.py plan --suite all --jobs 9 --board \
   --model opencode:bailian/deepseek-v4.1-flash-1214@high \
   --model opencode:bailian/kimi-k3.1-pro@medium \
   --model opencode:bailian/MiniMax/MiniMax-M4@medium
@@ -68,20 +68,20 @@ python3 -B experiments/bench/cli.py plan --suite ten --jobs 9 --board \
 `plan` 完全离线。`check` 验证 Docker、二进制和题包，查询百炼模型列表，方舟只检查密钥存在。模型列表可见不保证实际调用一定有权限。
 
 ```sh
-python3 -B experiments/bench/cli.py plan --model opencode:bailian/qwen4-max --suite ten --board
-python3 -B experiments/bench/cli.py check --model opencode:bailian/qwen4-max --suite ten
+python3 -B experiments/bench/cli.py plan --model opencode:bailian/qwen4-max --suite all --board
+python3 -B experiments/bench/cli.py check --model opencode:bailian/qwen4-max --suite all
 ```
 
-下面的 `run` 会产生按量调用。每个组合一次，单题限时 45 分钟。OpenCode 默认串行。用 `--jobs 9` 可让同一批次最多九份工单同时作答，谁先交卷就先进入串行验收。增加并发不会增加题数或轮数，实际吞吐受机器负载和厂商限流影响。默认不设金额或请求次数上限，发送给上游的请求不附加输出 Token 限制。服务端仍有自身上限。可选 `--max-requests` 限制单题请求数，`--budget-cny` 按估算费用预留单次输入和最多 12,288 个输出 Token。显式设置金额限制会压缩长推理可用空间，触顶未交付时记为无效。
+下面的 `run` 会产生按量调用。每个组合一次，单题限时 45 分钟。OpenCode 默认串行。用 `--jobs 9` 可让同一批次最多九份工单同时作答，单型号全套最多同时处理七份，谁先交卷就先进入串行验收。增加并发不会增加题数或轮数，实际吞吐受机器负载和厂商限流影响。默认不设金额或请求次数上限，发送给上游的请求不附加输出 Token 限制。服务端仍有自身上限。可选 `--max-requests` 限制单题请求数，`--budget-cny` 按估算费用预留单次输入和最多 12,288 个输出 Token。显式设置金额限制会压缩长推理可用空间，触顶未交付时记为无效。
 
 ```sh
-python3 -B experiments/bench/cli.py run --model opencode:bailian/qwen4-max --task ledger-audit --board
+python3 -B experiments/bench/cli.py run --model opencode:bailian/qwen4-max --task lsm-quant --board
 ```
 
-- 可重复传入 `--model`。默认四题，指定 `--task` 时仅发所选题目。将上例的 `--task ledger-audit` 换为 `--suite ten` 可发全部十题。独立评测项目也包含全部十题和局域网榜。
+- 可重复传入 `--model`。默认三题，指定 `--task` 时仅发所选题目。将上例的 `--task lsm-quant` 换为 `--suite all` 可发全部七题。独立评测项目也包含全部七题和局域网榜。
 - `--board` 将公开字段另存到 `.local/bench-board/`，仅合并同一正式题库的新作答。每个型号旁显示思考强度。单题也参加排名，未跑题目不计失败或验收进度。仅计每题首次有效交付，同题补测不会累计两次。每题满分 100 分，按总分降序、得分题累计作答毫秒升序排列，同分同用时并列。用量保留在本机作答证据中，榜单只展示分数、结果和用时。
-- 三方对账和 Raft KV 统一使用 [测试文件导入复核](README.md)。复核保留原始文件、作答用时和初判记录。仅测试代码中的指定只读导入可以进入复核，仍需通过全部正式验收。
-- 局域网榜从空榜开始，以当前题库的清单摘要区分批次。可用 `python3 -B experiments/bench/lan_board.py --snapshot .local/十题榜.html` 导出当前合并结果。批次的 `index.html` 仅列本批，`replay` 只复验已封存的有效提交，不重新调用模型。
+- Raft KV 使用 [测试文件导入复核](README.md)。复核保留原始文件、作答用时和初判记录。仅测试代码中的指定只读导入可以进入复核，仍需通过全部正式验收。
+- 局域网榜从空榜开始，以当前题库的清单摘要区分批次。可用 `python3 -B experiments/bench/lan_board.py --snapshot .local/七题榜.html` 导出当前合并结果。批次的 `index.html` 仅列本批，`replay` 只复验已封存的有效提交，不重新调用模型。
 - 每次作答只挂载临时题包和只读工具。Docker 禁用网络，模型请求经容器内回环地址和标准输入输出由宿主转发至固定地址。禁止检索外网、MCP、其他助手和跨目录读取。容器内允许本地离线终端命令（默认 `CGO_ENABLED=1`、`GOPROXY=off`，可按需进入子模块运行 `go build`、`go test -race ./...`、`gofmt`、`python3` 等，与 Codex/agy 保持对等）。
 - 每个作答目录保留 `request.json`、去敏的 `events.jsonl` 和 `attempt.json`。仅使用服务端返回的实际型号。缺报标为 unreported，改派、会话更换、计量不完整或未成功恢复的输出截断标为 INVALID。用量以每次 API 返回为主，CLI 的 step_finish 仅用于核对，避免重复计算缓存和思考。不会把密钥、原始提示、工具正文或思考内容写入事件记录。
 
@@ -94,4 +94,4 @@ BENCH_TEST_DOCKER=1 python3 -B experiments/bench/test_opencode_resume.py
 python3 -B experiments/bench/test_lan_board.py
 ```
 
-Docker 集成用本地模拟响应驱动真实 OpenCode，故意交付未完成的实现，验证原生裁判可以判错。旧订单协议的入口保留在完整仓库的 `archive/compat/opencode.py`，独立十题包不含历史协议。
+Docker 集成用本地模拟响应驱动真实 OpenCode，故意交付未完成的实现，验证原生裁判可以判错。旧订单协议的入口保留在完整仓库的 `archive/compat/opencode.py`，独立七题包不含历史协议。

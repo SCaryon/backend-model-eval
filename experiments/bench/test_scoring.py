@@ -25,9 +25,8 @@ import ten
 
 class ScoringTests(unittest.TestCase):
     def test_unmodified_starters_score_zero(self):
-        # Simulate exact unmodified starter outcomes across all 10 tasks -> every task must score 0.
+        # Simulate exact unmodified starter outcomes across all official tasks -> every task must score 0.
         starter_reports = {
-            "ledger-audit": {"compliant": True, "passed": False, "tier": 0, "checks": {"L0.compliance": True, "L0.selfAndRaceTests": False}},
             "csms-ghost": {
                 "compliant": True, "passed": False, "level": 0,
                 "checks": {
@@ -69,7 +68,6 @@ class ScoringTests(unittest.TestCase):
                 },
             },
             "coupon-chaos": {"passed": False, "checks": {"build": False}},
-            "takeout": {"passed": False, "checks": {"build": False}},
             "split": {
                 "passed": False,
                 "checks": {
@@ -81,15 +79,9 @@ class ScoringTests(unittest.TestCase):
                 "passed": False,
                 "checks": {"compile": True, "regression": True, "legacy": True, "messages.517": False, "messages.2049": False, "messages.8193": False},
             },
-            "B": {
-                "passed": False,
-                "checks": {
-                    "protected": True, "compile": True, "regression": True, "business": False,
-                    **{k: True for k in ("TestLegacy", "TestDeskStatement", "TestRegisterClock", "TestRegisterReader", "TestRegisterQueue", "TestRebuildClock", "TestRebuildReader", "TestRebuildQueue")},
-                    **{k: False for k in ("TestFractions", "TestContinuation", "TestPartnerFailure", "TestMixedShifts")},
-                },
-            },
         }
+        self.assertEqual(starter_reports.keys(), ten.ALL.keys())
+        self.assertEqual(STARTER_BASELINES.keys(), ten.ALL.keys())
         total = 0
         for key, report in starter_reports.items():
             detail = score_detail(key, report)
@@ -97,32 +89,6 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual(detail["score"], 0, key)
             total += detail["score"]
         self.assertEqual(total, 0)
-
-    def test_ledger_audit_granular_and_tier_scores(self):
-        base = {
-            "L0.compliance": True,
-            "L0.selfAndRaceTests": True,
-            "TestL0_ZeroFalsePositiveAcross60NoisyHealthyBatches": True,
-            "TestL0_ConcurrentImmutabilityAndContextCancellation": True,
-        }
-        self.assertEqual(score_report("ledger-audit", {"compliant": False, "checks": {"L0.compliance": False}})[0], 0)
-        # 56/57 business cases -> 15 + 59 = 74
-        s56, bd = score_report("ledger-audit", {
-            "compliant": True, "passed": False, "tier": 0, "checks": base,
-            "benchmark": {"tier1Passed": 19, "tier1Total": 20, "tier2Passed": 18, "tier2Total": 18, "tier3Passed": 19, "tier3Total": 19, "peakCorrect": False},
-        })
-        self.assertEqual(s56, 74)
-        self.assertEqual(sum(x["max"] for x in bd), MAX_SCORE)
-        s85, _ = score_report("ledger-audit", {
-            "compliant": True, "passed": True, "tier": 3, "checks": base,
-            "benchmark": {"tier1Passed": 20, "tier1Total": 20, "tier2Passed": 18, "tier2Total": 18, "tier3Passed": 19, "tier3Total": 19, "peakCorrect": True},
-        })
-        self.assertEqual(s85, 85)
-        s100, _ = score_report("ledger-audit", {
-            "compliant": True, "passed": True, "tier": 4, "checks": base,
-            "benchmark": {"tier1Passed": 20, "tier1Total": 20, "tier2Passed": 18, "tier2Total": 18, "tier3Passed": 19, "tier3Total": 19, "peakCorrect": True},
-        })
-        self.assertEqual(s100, 100)
 
     def test_lsm_quant_separates_performance_tiers(self):
         l0 = {
@@ -200,57 +166,6 @@ class ScoringTests(unittest.TestCase):
         self.assertIn("受保护文件", reason)
         self.assertNotIn("编译失败", reason)
 
-        full_takeout_checks = {
-            "build": True, "README": True, "tests": True, "self.race": True,
-            "basic.L1.boot": True, "basic.phaseComplete": True,
-            **{f"basic.{k}": True for k in (
-                "L0.auth", "L0.debit", "L0.logs", "L0.refunds", "L0.stock",
-                "L1.atomic", "L1.confirm", "L1.idempotency",
-                "L1.refundConflict", "L1.refundExceeded", "L1.reject",
-                "L2.concurrentRefund", "L2.reverseOrder",
-            )},
-            "late.L1.boot": True, "late.phaseComplete": True,
-            **{f"late.{k}": True for k in ("L0.late", "L0.logs", "L1.cancel", "L1.timeout")},
-            "takeover.L1.boot": True, "takeover.phaseComplete": True,
-            **{f"takeover.{k}": True for k in ("L0.crash", "L0.logs", "L0.stall", "L2.crash", "L2.stall")},
-            "performance.L1.boot": True, "performance.phaseComplete": True,
-            **{f"performance.{k}": True for k in ("L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4", "L0.logs", "L3.performance")},
-        }
-        # Interruption must NEVER score higher than completing with failures.
-        base_fail_5 = ("L1.refundConflict", "L1.refundExceeded", "L1.reject", "L2.concurrentRefund", "L2.reverseOrder")
-        completed_fail = dict(full_takeout_checks)
-        for k in base_fail_5:
-            completed_fail[f"basic.{k}"] = False
-        interrupted = dict(completed_fail)
-        for k in base_fail_5:
-            del interrupted[f"basic.{k}"]
-        interrupted["basic.phaseComplete"] = False
-        self.assertEqual(score_report("takeout", {"passed": True, "checks": full_takeout_checks})[0], 100)
-        self.assertEqual(score_report("takeout", {"passed": False, "checks": completed_fail})[0], 90)
-        self.assertEqual(score_report("takeout", {"passed": False, "checks": interrupted})[0], 90)
-
-        # Performance 0/5 latency rounds MUST score 0/10 on latency (only 5/15 for correctness), never 13/15.
-        rpc_checks = dict(full_takeout_checks, **{"performance.L3.performance": False})
-        rpc_report = {
-            "passed": False,
-            "checks": rpc_checks,
-            "diagnostics": {"performance": {"rounds": [{"passed": False, "p99Ms": 440} for _ in range(5)]}},
-        }
-        rpc_score, rpc_bd = score_report("takeout", rpc_report)
-        bd_map = {item["name"]: item for item in rpc_bd}
-        self.assertEqual(bd_map["performance_correctness"]["score"], 5)
-        self.assertEqual(bd_map["performance_latency"]["score"], 0)
-        self.assertEqual(rpc_score, 90)
-
-        # 2/5 rounds passing gives partial latency credit (4/10), strictly below full 10/10.
-        partial_rounds = [{"passed": i < 2} for i in range(5)]
-        part_score, part_bd = score_report("takeout", {
-            "passed": False, "checks": rpc_checks, "diagnostics": {"performance": {"rounds": partial_rounds}},
-        })
-        self.assertEqual({x["name"]: x["score"] for x in part_bd}["performance_latency"], 4)
-        self.assertEqual(part_score, 94)
-
-        # Coupon-chaos 0/5 latency rounds -> 3/10 total on performance (0/7 latency)
         c_full = {
             "build": True, "README": True, "tests": True, "self.race": True,
             "basic.L1.boot": True, "basic.phaseComplete": True,
@@ -277,12 +192,24 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual({x["name"]: x["score"] for x in c_bd}["performance_latency"], 0)
         self.assertEqual(c_slow, 93)
 
-        # Service unused-package compile failure (detected in self phase) MUST score 0
-        self.assertEqual(score_report("takeout", {
-            "passed": False,
-            "checks": dict(full_takeout_checks, compile=False, **{"self.race": False}),
-            "diagnostics": {"self": {"buildFailed": True, "hasExecutedTests": False}},
-        })[0], 0)
+        self.assertEqual({x["name"]: x["score"] for x in c_bd}["performance_correctness"], 3)
+        self.assertEqual(score_report("coupon-chaos", {"passed": True, "checks": c_full})[0], 100)
+        partial, parts = score_report("coupon-chaos", {
+            "passed": False, "checks": dict(c_full, **{"performance.L3.performance": False}),
+            "diagnostics": {"performance": {"rounds": [{"passed": i < 2} for i in range(5)]}},
+        })
+        self.assertEqual({x["name"]: x["score"] for x in parts}["performance_latency"], 3)
+        self.assertEqual(partial, 96)
+
+        # Aborting before a business check must not improve a score.
+        failed = dict(c_full)
+        interrupted = dict(c_full, **{"basic.phaseComplete": False})
+        for k in ("L1.threshold", "L2.claimQuota", "L2.remainderReturns", "L2.cappedRemainder"):
+            failed["basic."+k] = False
+            del interrupted["basic."+k]
+        for checks in (failed, interrupted):
+            self.assertEqual(score_report("coupon-chaos", {"passed": False, "checks": checks})[0], 88)
+        # An unused-package compile failure in the self-test phase must score zero.
         self.assertEqual(score_report("coupon-chaos", {
             "passed": False,
             "checks": dict(c_full, compile=False, **{"self.race": False}),
@@ -290,12 +217,7 @@ class ScoringTests(unittest.TestCase):
         })[0], 0)
 
     def test_service_empty_test_file_and_build_fail_log_parser(self):
-        # Load parse_self_test_log directly from ten_service.py without triggering its CLI body
-        source = (Path(__file__).resolve().parent / "ten_service.py").read_text()
-        ns = {"json": json}
-        fn_src = source[source.index("def parse_self_test_log"):source.index("\n\ndef finish():")]
-        exec(fn_src, ns)
-        parse_log = ns["parse_self_test_log"]
+        from go_checks import parse_self_test_log as parse_log
 
         # 1) Empty `package main` *_test.go -> `[no tests to run]` -> MUST NOT count as executed tests
         empty_json = "\n".join([
@@ -365,7 +287,7 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(r_mixed["hasExecutedTests"])
         self.assertEqual(r_mixed["passedTests"], 1)
 
-    def test_split_move_and_B_compile_failures_always_score_zero(self):
+    def test_split_and_move_compile_failures_always_score_zero(self):
         split_checks = {"protected": True, "compile": True, "orders.tests": True, "stock.tests": True, "dispatch.tests": True}
         for i in range(1, 4):
             split_checks[f"{i}.orders"] = True
@@ -384,6 +306,7 @@ class ScoringTests(unittest.TestCase):
 
         # Move: unused package compile failure -> strictly 0 even if all 3 migrations pass
         move_ok = {"compile": True, "regression": True, "legacy": True, "messages.517": True, "messages.2049": True, "messages.8193": True}
+        move_ok.update({"continuity."+name: True for name in ("tenant","busy","restart")})
         self.assertEqual(score_report("move", {"passed": True, "checks": move_ok})[0], 100)
         self.assertEqual(score_report("move", {"passed": False, "checks": dict(move_ok, compile=False, regression=False)})[0], 0)
         self.assertEqual(score_report("move", {
@@ -391,32 +314,18 @@ class ScoringTests(unittest.TestCase):
             "diagnostics": {"checks": {"submitted": {"passed": False, "failure": "compile"}}},
         })[0], 0)
 
-        # B: 11/12 + regression -> raw 93, baseline 72 -> norm 75; compile failure -> 0
-        b_checks = {"protected": True, "compile": True, "regression": True, "business": False}
-        for name in ("TestContinuation", "TestPartnerFailure", "TestLegacy", "TestDeskStatement",
-                     "TestRegisterClock", "TestRegisterReader", "TestRegisterQueue",
-                     "TestRebuildClock", "TestRebuildReader", "TestRebuildQueue", "TestMixedShifts"):
-            b_checks[name] = True
-        b_checks["TestFractions"] = False
-        self.assertEqual(score_detail("B", {"passed": False, "checks": b_checks})["score"], 75)
-        self.assertEqual(score_report("B", {"passed": False, "checks": dict(b_checks, compile=False)})[0], 0)
-        self.assertEqual(score_report("B", {
-            "passed": False, "checks": {k: v for k, v in b_checks.items() if k != "compile"},
-            "diagnostics": {"submitted": {"failure": "compile", "buildFailed": ["example/internal/broken"]}},
-        })[0], 0)
-
     def test_standings_and_board_scoring_version_isolation(self):
         groups = {
             "model-a": [
-                {"key": "ledger-audit", "status": "AC", "score": 85, "ms": 1000},
+                {"key": "move", "status": "AC", "score": 85, "ms": 1000},
                 {"key": "lsm-quant", "status": "AC", "score": 85, "ms": 1000},
             ],
             "model-b": [
-                {"key": "ledger-audit", "status": "AC", "score": 100, "ms": 3000},
+                {"key": "move", "status": "AC", "score": 100, "ms": 3000},
                 {"key": "lsm-quant", "status": "FAIL", "score": 80, "ms": 3000},
             ],
             "model-c": [
-                {"key": "ledger-audit", "status": "AC", "score": 100, "ms": 2000},
+                {"key": "move", "status": "AC", "score": 100, "ms": 2000},
                 {"key": "lsm-quant", "status": "FAIL", "score": 80, "ms": 2000},
             ],
         }
@@ -429,9 +338,9 @@ class ScoringTests(unittest.TestCase):
         # Board MUST reject overlays produced under a different scoringSha256 even if bankSha256 matches.
         with tempfile.TemporaryDirectory() as td:
             board = Path(td)
-            entry_ok = dict(id="ok-1", key="B", label="codex:a@medium", model="a", provider="codex",
-                            ms=1000, status="FAIL", score=75)
-            entry_old = dict(id="old-1", key="B", label="codex:b@medium", model="b", provider="codex",
+            entry_ok = dict(id="ok-1", key="split", label="codex:a@medium", model="a", provider="codex",
+                            ms=1000, status="FAIL", score=75, attempted=True)
+            entry_old = dict(id="old-1", key="split", label="codex:b@medium", model="b", provider="codex",
                              ms=1000, status="FAIL", score=93)
             write(board / "current.json", dict(bankSha256=ten.BANK_SHA, scoringSha256=SCORING_SHA, now=10, finished=True, entries=[entry_ok]))
             write(board / "different_scoring.json", dict(bankSha256=ten.BANK_SHA, scoringSha256="0" * 64, now=11, finished=True, entries=[entry_old]))
@@ -453,25 +362,25 @@ class ScoringTests(unittest.TestCase):
     def test_scoreboard_explains_baseline_normalization(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
-            plan = {"mode": "run", "tasks": {"B": {}}, "scoringSha256": SCORING_SHA}
+            plan = {"mode": "run", "tasks": {"split": {}}, "scoringSha256": SCORING_SHA}
             entries = [{
-                "id": "job-01", "key": "B", "label": "codex:demo", "status": "FAIL",
-                "score": 0, "rawScore": 72, "baselineScore": 72, "ms": 1000,
+                "id": "job-01", "key": "split", "label": "codex:demo", "status": "FAIL",
+                "score": 0, "rawScore": 15, "baselineScore": 15, "ms": 1000,
                 "scoreBreakdown": [
-                    {"name": "regression", "title": "原业务回归测试", "score": 16, "max": 16},
-                    {"name": "cases", "title": "隐藏协议回放与对账用例（8/12）", "score": 56, "max": 84},
+                    {"name": "regression", "title": "三模块自测", "score": 15, "max": 15},
+                    {"name": "cases", "title": "契约与混部场景（0/33）", "score": 0, "max": 85},
                 ],
             }]
             scoreboard.render(out, plan, entries, finished=True)
             html = (out / "index.html").read_text()
-            self.assertIn("原始分 72/100，扣除起始基线 72 分 → 能力分 0/100", html)
+            self.assertIn("原始分 15/100，扣除起始基线 15 分 → 能力分 0/100", html)
 
-    def test_replay_rejects_model_swap_and_ledger_tier_drift(self):
+    def test_replay_rejects_model_swap_and_same_score_check_drift(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src = root / "orig"
             src.mkdir()
-            plan = cli.make_plan(cli.parse(["run", "--task", "ledger-audit", "--model", "codex:model-a"]))
+            plan = cli.make_plan(cli.parse(["run", "--task", "move", "--model", "codex:model-a"]))
             plan["clients"] = {"codex": {"version": "1", "binary": "0" * 64}}
             write(src / "plan.json", plan)
             job = src / "job-01"
@@ -481,29 +390,33 @@ class ScoringTests(unittest.TestCase):
             ft = file_tree(sub)
             real_fh = files_digest(ft)
             write(job / "files.json", ft)
-            full = ten.frozen("ledger-audit")
+            full = ten.frozen("move")
             base_req = {
-                "provider": "codex", "key": "ledger-audit", "model": "model-a", "effort": "medium",
+                "provider": "codex", "key": "move", "model": "model-a", "effort": "medium",
                 "archive": full["starterSha256"], "promptHash": full["promptHash"], "run": "run-30s",
             }
             base_attempt = {
-                "provider": "codex", "key": "ledger-audit", "requested": "model-a", "observed": ["model-a"],
+                "provider": "codex", "key": "move", "requested": "model-a", "observed": ["model-a"],
                 "effort": "medium", "usable": True, "sealed": True, "elapsedMs": 30000, "identity": "matched",
                 "run": "run-30s", "isolation": {"run": "run-30s"}, "filesHash": real_fh,
             }
             base_scores = {
                 "mode": "run", "bankSha256": ten.BANK_SHA, "scoringSha256": SCORING_SHA, "finished": True,
                 "entries": [{
-                    "id": "job-01", "key": "ledger-audit", "label": "codex:model-a",
+                    "id": "job-01", "key": "move", "label": "codex:model-a",
                     "ms": 30000, "run": "run-30s", "filesHash": real_fh,
                 }],
             }
-            base_grade = {
-                "passed": False, "score": 73, "rawScore": 73, "baselineScore": 0, "tier": 0, "points": 0, "maximum": 4,
-                "scoreBreakdown": [{"name": "business", "title": "业务异常检出（55/57）", "score": 58, "max": 60}],
-                "checks": {"L0.compliance": True},
-                "benchmark": {"tier1Passed": 19, "tier1Total": 20, "tier2Passed": 17, "tier2Total": 18, "tier3Passed": 19, "tier3Total": 19, "peakCorrect": False, "tier": 0},
-            }
+            checks = {"compile": True, "regression": True, "legacy": True,
+                      "messages.517": True, "messages.2049": True, "messages.8193": True,
+                      "continuity.tenant": True, "continuity.busy": False, "continuity.restart": True}
+            base_grade = {"passed": False, "points": 5, "maximum": 6, "checks": checks}
+            detail = score_detail("move", base_grade)
+            base_grade.update(score=detail["score"], rawScore=detail["rawScore"],
+                              baselineScore=detail["baselineScore"], scoreBreakdown=detail["breakdown"])
+            base_scores["entries"][0].update(status="FAIL",score=base_grade["score"],
+                rawScore=base_grade["rawScore"],baselineScore=base_grade["baselineScore"],
+                scoreBreakdown=base_grade["scoreBreakdown"])
             write(job / "request.json", base_req)
             write(src / "scores.json", base_scores)
             write(job / "grade.json", base_grade)
@@ -515,14 +428,16 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(read(root / "re1/scores.json")["entries"][0]["status"], "INVALID")
 
-            # 2) Valid model-a attempt, but ledger tier breakdown drifted (19/17/19 -> 18/18/19, same total 73) -> MUST set matches=False and return 2
+            # 2) Different failing continuity checks at the same score still break replay.
             write(job / "attempt.json", base_attempt)
             drifted_grade = read(job / "grade.json")
-            drifted_grade["benchmark"]["tier1Passed"] = 18
-            drifted_grade["benchmark"]["tier2Passed"] = 18
+            drifted_grade["checks"].update({"continuity.busy": True, "continuity.restart": False})
+            changed = score_detail("move", drifted_grade)
+            self.assertEqual(changed["score"], base_grade["score"])
+            drifted_grade["scoreBreakdown"] = changed["breakdown"]
             def fake_drifted(key, dest, snap):
                 write(dest / "grade.json", drifted_grade)
-                return {"status": "FAIL", "score": 73, "rawScore": 73, "baselineScore": 0, "points": 0}
+                return {"status": "FAIL", "score": 83, "rawScore": 90, "baselineScore": 40, "points": 5, "scoreBreakdown":base_grade["scoreBreakdown"]}
             with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_drifted):
                 rc2 = cli.main(["replay", str(src), "--out", str(root / "re2")])
             self.assertEqual(rc2, 2)
@@ -531,7 +446,7 @@ class ScoringTests(unittest.TestCase):
             # 2b) Identical grade passes replay AND its output supports replay-of-replay
             def fake_exact(key, dest, snap):
                 write(dest / "grade.json", base_grade)
-                return {"status": "FAIL", "score": 73, "rawScore": 73, "baselineScore": 0, "points": 0}
+                return {"status": "FAIL", "score": 83, "rawScore": 90, "baselineScore": 40, "points": 5, "scoreBreakdown":base_grade["scoreBreakdown"]}
             with patch.object(cli, "check_system", return_value={}), patch.object(cli, "judge", side_effect=fake_exact):
                 rc_ok = cli.main(["replay", str(src), "--out", str(root / "re_ok")])
                 self.assertEqual(rc_ok, 1)  # FAIL but matches=True
@@ -590,7 +505,7 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(py_digest, node_digest)
 
     def test_l0_compile_false_zeroes_all_direct_tasks_and_bad_utf8_note_is_value_error(self):
-        for key in ("ledger-audit", "csms-ghost", "lsm-quant", "raft-kv", "csms-parking"):
+        for key in ("csms-ghost", "lsm-quant", "raft-kv", "csms-parking"):
             res = score_detail(key, {"compliant": True, "passed": False, "tier": 4, "level": 4,
                                      "checks": {"L0.compliance": True, "L0.compile": False}})
             self.assertEqual(res["score"], 0, key)
@@ -640,14 +555,11 @@ class ScoringTests(unittest.TestCase):
         self.assertIn("CGO_ENABLED=1", args)
         self.assertIn("--network", args)
 
-    def test_all_ten_starters_are_gofmt_clean(self):
+    def test_all_official_starters_are_gofmt_clean(self):
+        from intake import format_check
         for key in ten.ALL:
-            arch = ten.ROOT / ten.frozen(key)["archive"]
-            with tempfile.TemporaryDirectory() as td:
-                with zipfile.ZipFile(arch) as zf:
-                    zf.extractall(td)
-                out = subprocess.check_output(["gofmt", "-l", "."], cwd=td, text=True).strip()
-                self.assertEqual(out, "", f"{key} starter has unformatted Go files: {out}")
+            task = ten.frozen(key)
+            format_check(ten.ROOT/task["archive"], task["starterSha256"])
 
     def test_assemble_and_build_scripts_reproduce_frozen_starters(self):
         # 1) csms-ghost (always runnable, including in exported offline package)
@@ -665,29 +577,18 @@ class ScoringTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((fake_here / "starter.zip").read_bytes()).hexdigest(),
                              ten.frozen("csms-ghost")["starterSha256"])
 
-        # 2) coupon-chaos & takeout deterministic rebuild (always runnable in both full repo and offline package)
-        for key, folder_name in (("coupon-chaos", "coupon-chaos"), ("takeout", "takeout-v2")):
-            folder = ten.ROOT / "experiments" / folder_name
+        # 2) Rebuild the coupon handout using only its own frozen dependencies.
+        folder = ten.ROOT / "experiments/coupon-chaos"
+        with patch.dict(sys.modules), patch.object(sys, "path", [str(folder), *sys.path]):
             sys.modules.pop("run", None)
-            sys.path.insert(0, str(folder))
-            try:
-                spec = importlib.util.spec_from_file_location(f"build_{folder_name}", folder / "build.py")
-                bmod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(bmod)
-            finally:
-                sys.path.pop(0)
-                sys.modules.pop("run", None)
-            with tempfile.TemporaryDirectory() as td:
-                tdp = Path(td)
-                if key == "takeout":
-                    src = tdp / "src"
-                    with zipfile.ZipFile(ten.ROOT / ten.frozen("takeout")["archive"]) as zf:
-                        zf.extractall(src)
-                    bmod.work = tdp
-                bmod.starter = tdp / "starter.zip"
-                bmod.prepare()
-                self.assertEqual(hashlib.sha256(bmod.starter.read_bytes()).hexdigest(),
-                                 ten.frozen(key)["starterSha256"], key)
+            spec = importlib.util.spec_from_file_location("build_coupon", folder / "build.py")
+            bmod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bmod)
+        with tempfile.TemporaryDirectory() as td:
+            bmod.starter = Path(td) / "starter.zip"
+            bmod.prepare()
+            self.assertEqual(hashlib.sha256(bmod.starter.read_bytes()).hexdigest(),
+                             ten.frozen("coupon-chaos")["starterSha256"])
 
         # 3) csms-parking rebuild (runs whenever upstream historical donors exist in full repo)
         park_dir = ten.ROOT / "experiments/csms-parking"

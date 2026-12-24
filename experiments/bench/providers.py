@@ -25,7 +25,7 @@ def program(provider):
 
 def client(op, config):
     cmd = ["node", str(HERE/"client.mjs"), op, json.dumps(config)]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=70 if op=="check" else 2820)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=70 if op=="check" else (3300 if config.get("toolkit") else 2820))
     if p.returncode:
         raise RuntimeError(f"{config['provider']} {op} 未完成 " + p.stderr[-750:])
     if op == "check":
@@ -57,6 +57,11 @@ class SessionProvider:
 
     def launch(self, plan, job, task, dest, runtime):
         key = job["key"]
+        if task.get("repository"):
+            import repository
+            root = repository.runtime(repository.CANDIDATES[key])
+            runtime = dict(runtime, repositoryArchive=task["archive"], toolkit=str(root/"sdk.tar"),
+                           toolkitSha=task["runtime"]["toolkit.sha256"])
         client("run", {**runtime, "key":key, "model":job["label"].split(":",1)[1],
                        "starter":task["starterSha256"], "promptHash":task["promptHash"],
                        "suffix":POLICIES[key].suffix, "effort":plan["effort"], "out":str(dest)})

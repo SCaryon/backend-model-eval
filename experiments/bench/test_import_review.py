@@ -13,7 +13,9 @@ from registry import POLICIES
 
 class ReviewTests(unittest.TestCase):
     def test_known_auditors_and_os_only_read_access_in_tests(self):
-        for key in ("ledger-audit", "raft-kv"):
+        for key, policy in POLICIES.items():
+            if policy.review != "ledger_review":
+                continue
             with self.subTest(key=key), tempfile.TemporaryDirectory() as base:
                 self.assertEqual(POLICIES[key].review, "ledger_review")
                 spec = importlib.util.spec_from_file_location("grader", task_dir(key)/"grade.py")
@@ -45,7 +47,9 @@ class ReviewTests(unittest.TestCase):
                 self.assertFalse(review.eligible({"violations":violations}))
 
     def test_performance_switch_is_a_direct_literal_read_in_test_files_only(self):
-        for key in ("ledger-audit", "raft-kv"):
+        for key, policy in POLICIES.items():
+            if policy.review != "ledger_review":
+                continue
             with self.subTest(key=key), tempfile.TemporaryDirectory() as folder:
                 spec = importlib.util.spec_from_file_location("grader", task_dir(key)/"grade.py")
                 grader = importlib.util.module_from_spec(spec)

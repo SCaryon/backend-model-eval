@@ -62,6 +62,21 @@ class LanBoardTests(unittest.TestCase):
         self.assertNotIn(b'private-',body)
         self.assertIsNone(json.loads(body)['standings'][0]['rank'])
 
+    def test_timeout_requires_matching_receipt_and_full_duration(self):
+        common = dict(key="B", provider="opencode", channel="ark-agent", variant="max")
+        row = dict(common, status="INVALID", attempted=True, model="example", ms=2700429)
+        receipt = dict(common, requested="example", timeout=True, usable=False, identity="matched",
+                       elapsedMs=row["ms"], failures=["BrokenPipeError","incomplete-session"])
+        for change in [dict(timeout=False), dict(identity="mismatch"), dict(requested="other"),
+                       dict(failures=["provider-error"]), dict(elapsedMs=1000),dict(usable=True)]:
+            lan_board.apply_timeout(row, {**receipt, **change})
+            self.assertEqual(row["status"], "INVALID")
+        early = dict(row, ms=1000)
+        lan_board.apply_timeout(early, dict(receipt, elapsedMs=1000))
+        self.assertEqual(early["status"], "INVALID")
+        lan_board.apply_timeout(row, receipt)
+        self.assertEqual((row["status"],row["verdict"],row["score"]), ("FAIL","TLE",0))
+
     def test_interruption_categories_do_not_publish_diagnostics(self):
         for raw, expected in [('check-command','command'),('outside-project','path'),
                               ('timeout','timeout'),('待复核','pending'),('unexpected','unknown')]:

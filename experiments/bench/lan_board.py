@@ -15,8 +15,10 @@ from urllib.parse import urlsplit
 from scoring import SCORING_SHA
 
 HERE = Path(__file__).resolve().parent
-DEFAULT = HERE / "ten_tasks.json"
-OVERLAYS = HERE.parents[1] / ".local/bench-board"
+import os
+_TRIAL = os.environ.get("BENCH_TRIAL_BOARD")
+DEFAULT = (Path(_TRIAL).resolve() / "tasks.json" if _TRIAL else HERE / "ten_tasks.json")
+OVERLAYS = (DEFAULT.parent / "entries" if _TRIAL else HERE.parents[1] / ".local/bench-board")
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 FIELDS = ("id", "key", "label", "model", "provider", "status", "attempted", "attempts", "started", "ms",
           "score", "rawScore", "baselineScore","deliveryPenalty", "maxScore", "points", "maximum", "businessFiles", "packages", "tests",
@@ -26,6 +28,15 @@ TOTALS = ("label", "rank", "score", "maxScore", "fullCount", "ac", "total", "cou
 
 # Only reviewed check identifiers are public. Never forward diagnostic strings.
 CHECKS = {
+    "business.history": "升级后清理历史误报",
+    "business.channel": "频道删帖和多端刷新",
+    "business.direct": "私信逐条删除",
+    "business.mixed": "普通消息和点名混合删除",
+    "business.members": "不同成员的提醒和全局同步",
+    "business.read": "已读与未读的区分",
+    "business.thread": "讨论串未读和点名",
+    "business.rolling": "混合部署、回退和重新升级",
+    "business.restart": "重启后保留真实未读",
     'delivery.tests': '新增且实际通过的回归测试',
     'delivery.notes': '交付说明',
     'basic.L2.cappedRemainder': '单件尾差上限与逐件退款',
@@ -120,6 +131,9 @@ CHECKS = {
     'messages.2049': '2049 条消息迁移',
     'messages.517': '517 条消息迁移',
     'messages.8193': '8193 条消息迁移',
+    'continuity.tenant': '跨公司迁移单号隔离',
+    'continuity.busy': '目标区持锁期间原区收发与状态查询',
+    'continuity.restart': '中断后保留进度和继续迁移',
     'modules': '服务模块完整性',
     'orders.tests': '订单服务离线自测',
     'performance.L0.load0': '性能阶段 · 第 1 轮高并发账目守恒',
@@ -313,6 +327,49 @@ def private_address(value):
     return target
 
 
+def apply_timeout(row, receipt):
+    """Only a verified wall-clock expiration counts as a failed answer."""
+    if (row.get("status") != "INVALID" or not row.get("attempted")
+            or row.get("provider") != "opencode" or receipt.get("timeout") is not True
+            or receipt.get("usable") is not False or receipt.get("identity") != "matched"
+            or receipt.get("alerts") or receipt.get("reroutes")
+            or type(row.get("ms")) is not int or row["ms"] < 2700000
+            or receipt.get("elapsedMs") != row["ms"]
+            or receipt.get("requested") != row.get("model")
+            or any(receipt.get(k) != row.get(k) for k in ("provider","channel","variant","key"))
+            or not set(receipt.get("failures", [])) <= {
+                "BrokenPipeError","incomplete-session","incomplete-metering","timeout",
+                "opencode-exit-124","opencode-exit-137"}):
+        return
+    row.update(status="FAIL", reason="timeout", verdict="TLE", score=0, maxScore=100,
+               failureReason="作答超时（TLE）。45 分钟内未交卷，计 0 分，未执行代码验收。")
+
+
+def review_timeouts(rows, runs):
+    # Match the board writer's batch identifier. Never interpret a public ID as a path.
+    pending = {r["id"]:r for r in rows if r.get("provider") == "opencode"
+               and r.get("status") == "INVALID" and type(r.get("ms")) is int
+               and r["ms"] >= 2700000 and isinstance(r.get("id"),str)}
+    if not pending:
+        return
+    # Standard output layout is either batch/job or group/batch/job.
+    for pattern in ("*/plan.json", "*/*/plan.json"):
+        for plan in runs.glob(pattern):
+            for row in list(pending.values()):
+                slug = hashlib.sha256((row["label"]+str(plan.parent)).encode()).hexdigest()[:16]
+                match = re.fullmatch(slug+r"-(job-[0-9]+)", row["id"])
+                if not match:
+                    continue
+                try:
+                    receipt = json.loads((plan.parent/match[1]/"attempt.json").read_bytes())
+                    apply_timeout(row, receipt)
+                except (OSError,ValueError,TypeError,AttributeError):
+                    continue
+                del pending[row["id"]]
+                if not pending:
+                    return
+
+
 def public_scores(source, overlays=None):
     raw = source.read_bytes()
     data = json.loads(raw)
@@ -331,6 +388,27 @@ def public_scores(source, overlays=None):
         return {k:row[k] for k in fields if k in row and type(row[k]) in (str,int,float,bool,type(None))}
     def entry(row):
         item = selected(row, FIELDS)
+        if item.get("key") == "move" and item.get("status") == "AC":
+            # Export only complete, consistent numeric summaries. Old reports used four probes.
+            quality = row.get("testDetection")
+            if isinstance(quality, dict) or "testDetectionScore" in row:
+                score = quality.get("score") if isinstance(quality, dict) else row["testDetectionScore"]
+                total = quality.get("total",4) if isinstance(quality,dict) else row.get("testDetectionTotal",4)
+                if type(total) is int and total in (4,8) and (score is None or
+                        (type(score) in (int,float) and score in [100*i/total for i in range(total+1)])):
+                    item["testDetectionScore"] = score
+                    item["testDetectionTotal"] = total
+                    groups = quality.get("groups",{}) if isinstance(quality,dict) else {}
+                    if total == 8 and isinstance(groups, dict) and score is not None:
+                        subscores = {}
+                        for group in ("service","migration"):
+                            field = group+"DetectionScore"
+                            part = groups.get(group,{})
+                            value = part.get("score") if isinstance(quality,dict) and isinstance(part,dict) else row.get(field)
+                            if type(value) is int and value in (0,25,50,75,100):
+                                subscores[field] = value
+                        if len(subscores)==2 and sum(subscores.values())==2*score:
+                            item.update(subscores)
         effort = item.get("variant") or item.get("effort")
         if not effort and item.get("provider") in ("codex","agy"):
             effort = default
@@ -394,6 +472,14 @@ def public_scores(source, overlays=None):
                 continue
             if extra.get("scoringSha256") != data.get("scoringSha256"):
                 continue
+            if data.get("scoringSha256")==SCORING_SHA and any(
+                row.get("status") in ("AC","FAIL") and
+                (type(row.get("score")) is not int or not 0<=row["score"]<=100
+                 or row.get("attempted") is not True or row.get("identity")=="mismatch"
+                 or (row["status"]=="FAIL" and row["score"]==100))
+                for row in extra["entries"]
+            ):
+                continue
             rows = [entry(row) for row in extra["entries"]]
             group = rows[0]["label"]
             now = int(extra["now"])
@@ -415,6 +501,8 @@ def public_scores(source, overlays=None):
             continue
     if not candidates:
         return result
+    review_timeouts([r for tasks in candidates.values() for options in tasks.values() for _,r in options],
+                    overlays.resolve().parent.parent / "bench-runs")
     for group, tasks in candidates.items():
         example = next(iter(tasks.values()))[0][1]
         for key in result["tasks"]:

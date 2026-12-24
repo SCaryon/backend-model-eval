@@ -6,6 +6,7 @@ import json
 import zipfile
 
 import ten
+from intake import format_check
 from registry import CONTROLS
 
 HERE = Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ def files():
     # Only the registered tasks and their frozen judges. Never copy a result directory.
     for key in ten.ALL:
         task = ten.frozen(key)
+        format_check(ROOT/task["archive"],task["starterSha256"])
         for name in {task["archive"], *task["judges"]}:
             if not name.startswith("experiments/") or ".." in Path(name).parts:
                 raise ValueError(name)
@@ -56,6 +58,8 @@ def files():
 
 def handouts(target):
     tasks = {key:ten.frozen(key) for key in ten.ALL}
+    for task in tasks.values():
+        format_check(ROOT/task["archive"],task["starterSha256"])
     target.parent.mkdir(exist_ok=True,parents=True)
     with zipfile.ZipFile(target,"x") as z:
         for key,task in tasks.items():
@@ -90,6 +94,6 @@ def pack(target):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("output",type=Path)
-    parser.add_argument("--starters-only", action="store_true", help="仅导出十个作答起始包")
+    parser.add_argument("--starters-only", action="store_true", help="仅导出正式题库的作答起始包")
     args=parser.parse_args()
     (handouts if args.starters_only else pack)(args.output)

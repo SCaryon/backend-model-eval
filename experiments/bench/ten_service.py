@@ -1,68 +1,24 @@
 """Run the frozen contest gates on sealed submissions only. No model access."""
 import contextlib, fcntl, json, subprocess, sys, zipfile
+from go_checks import parse_self_test_log
 from delivery import new_passed_tests, text_body
 from pathlib import Path
 from engine import ROOT, read, write
 
 key, directory = sys.argv[1:]
 d = Path(directory)
-src = Path('experiments', {'coupon-chaos': 'coupon-chaos', 'takeout': 'takeout-v2'}[key]).resolve()
+if key != "coupon-chaos":
+    raise ValueError(f"未知服务工单 {key}")
+src = ROOT / "experiments" / key
 sys.path.insert(0, str(src))
 import build
 build.work.mkdir(parents=True, exist_ok=True)
-stages = ['basic', 'chaos', 'performance'] if key == 'coupon-chaos' else ['basic', 'late', 'takeover', 'performance']
+stages = build.PHASES
 submission = d / 'submission'
 checks = {}
 gates = {}
 audit = []
 diagnostics = {}
-
-
-def parse_self_test_log(msg: str) -> dict:
-    """Parse `go test -json` output (with plain-text fallback) to detect compile errors and real executed leaf tests."""
-    test_status = {}
-    build_failed = False
-    saw_json = False
-    for line in msg.splitlines():
-        s = line.strip()
-        if not s.startswith('{'):
-            continue
-        try:
-            ev = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        saw_json = True
-        act = ev.get('Action')
-        if act == 'build-fail' or ev.get('FailedBuild'):
-            build_failed = True
-        tst = ev.get('Test')
-        pkg = ev.get('Package', '')
-        if tst and act in ('pass', 'fail', 'skip'):
-            test_status[f'{pkg}/{tst}'] = act
-    if not saw_json:
-        if '[build failed]' in msg or 'build failed' in msg:
-            build_failed = True
-    all_tests = tuple(test_status)
-    passed_leaves = [
-        name for name, status in test_status.items()
-        if status == 'pass' and not any(other.startswith(name + '/') for other in all_tests)
-    ]
-    failed_tests = [name for name, status in test_status.items() if status == 'fail']
-    has_executed = (not build_failed) and (
-        len(passed_leaves) > 0 if saw_json else (
-            '[no tests to run]' not in msg and '[no test files]' not in msg and 'PASS' in msg
-        )
-    )
-    return {
-        'sawJson': saw_json,
-        'cases': test_status,
-        'buildFailed': build_failed,
-        'passedTests': len(passed_leaves),
-        'failedTests': len(failed_tests),
-        'hasExecutedTests': has_executed,
-    }
 
 
 def finish():
@@ -89,42 +45,43 @@ def rejected(reason, check='build'):
 
 def phase(name):
     dest = d / (name + '.json')
-    if not dest.exists():
-        print('begin', name, flush=True)
-        if name == 'self':
-            with (d / 'test.log').open('w') as out:
-                p = subprocess.run([sys.executable, '-B', 'dev.py', str(submission)], stdout=out, stderr=subprocess.STDOUT, cwd=src, timeout=430)
-            msg = (d / 'test.log').read_text(errors='replace')
-            # dev.py reserves 10/11/12 for a failed, timed-out or OOM-killed
-            # test inside the candidate container. Other exits are infrastructure.
-            if p.returncode not in (0, 10, 11, 12) or 'Error response from daemon' in msg:
-                raise RuntimeError('dev.py execution error')
-            parsed = parse_self_test_log(msg)
-            if p.returncode:
-                parsed['testFailure'] = {10:'failed', 11:'timeout', 12:'memory'}[p.returncode]
-            with zipfile.ZipFile(build.starter) as archive:
-                starter = {n:archive.read(n) for n in archive.namelist()
-                           if n == 'go.mod' or n.endswith('_test.go')}
-            passed = new_passed_tests(submission, starter, parsed.pop('cases'))
-            parsed['passedNewTests'] = passed
-            compile_ok = not parsed['buildFailed']
-            ran_tests = compile_ok and parsed['hasExecutedTests'] and bool(passed)
-            parsed['hasExecutedTests'] = ran_tests
-            write(dest, {
-                'checks': {
-                    'compile': compile_ok,
-                    'executed': ran_tests,
-                    'race': p.returncode == 0 and compile_ok and ran_tests,
-                },
-                'metrics': parsed,
-                'code': p.returncode,
-            })
-        else:
-            with (ROOT / '.local/bench-performance.lock').open('a') if name == 'performance' else contextlib.nullcontext() as lock:
-                if lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                result = build.trial('candidate', name, binary)
-                write(dest, result)
+    if dest.exists():
+        raise FileExistsError("拒绝复用旧阶段产物 " + name)
+    print('begin', name, flush=True)
+    if name == 'self':
+        with (d / 'test.log').open('w') as out:
+            p = subprocess.run([sys.executable, '-B', 'dev.py', str(submission)], stdout=out, stderr=subprocess.STDOUT, cwd=src, timeout=430)
+        msg = (d / 'test.log').read_text(errors='replace')
+        # dev.py reserves 10/11/12 for a failed, timed-out or OOM-killed
+        # test inside the candidate container. Other exits are infrastructure.
+        if p.returncode not in (0, 10, 11, 12):
+            raise RuntimeError('dev.py execution error')
+        parsed = parse_self_test_log(msg)
+        if p.returncode:
+            parsed['testFailure'] = {10:'failed', 11:'timeout', 12:'memory'}[p.returncode]
+        with zipfile.ZipFile(build.starter) as archive:
+            starter = {n:archive.read(n) for n in archive.namelist()
+                       if n == 'go.mod' or n.endswith('_test.go')}
+        passed = new_passed_tests(submission, starter, parsed.pop('cases'), race=True, cgo=True)
+        parsed['passedNewTests'] = passed
+        compile_ok = not parsed['buildFailed']
+        ran_tests = compile_ok and parsed['hasExecutedTests'] and bool(passed)
+        parsed['hasExecutedTests'] = ran_tests
+        write(dest, {
+            'checks': {
+                'compile': compile_ok,
+                'executed': ran_tests,
+                'race': p.returncode == 0 and compile_ok and ran_tests,
+            },
+            'metrics': parsed,
+            'code': p.returncode,
+        })
+    else:
+        with (ROOT / '.local/bench-performance.lock').open('a') if name == 'performance' else contextlib.nullcontext() as lock:
+            if lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            result = build.trial('candidate', name, binary)
+            write(dest, result)
     result = read(dest)
     if not result['checks']:
         raise RuntimeError('empty phase ' + name)
@@ -157,12 +114,11 @@ def phase(name):
     print('done', name, gates[name], flush=True)
 
 
+if any((d / n).exists() for n in ("binary", "self.json", *(k+".json" for k in stages))):
+    raise FileExistsError("拒绝复用旧服务构建或验收结果")
 try:
-    if not (d / 'binary').exists():
-        binary = build.build(submission)
-        (d / 'binary').write_text(str(binary))
-    else:
-        binary = Path((d / 'binary').read_text())
+    binary = build.build(submission)
+    (d / 'binary').write_text(str(binary))
 except subprocess.CalledProcessError as exc:
     if exc.returncode in (1, 2):
         rejected('离线编译失败')

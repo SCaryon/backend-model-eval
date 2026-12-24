@@ -61,10 +61,18 @@ async function answer() {
   if (!out || resolve(out)!==out || hash(executable)!==job.binary) throw Error('invalid run configuration')
   const {launchAnswer}=await import('../repo-triage/sandbox.mjs')
   const registry=JSON.parse(fs.readFileSync(new URL('ten_tasks.json',import.meta.url),'utf8'))
-  const {archive,starterSha256}=registry[key]
-  if (starterSha256!==job.starter || job.promptHash!==registry[key].promptHash) throw Error('task changed')
+  let profile=registry[key]
+  if (job.repositoryArchive) {
+    if (!/^[a-z0-9-]+$/.test(key)) throw Error('invalid task key')
+    const spec=JSON.parse(fs.readFileSync(new URL('../'+key+'/candidate.json',import.meta.url),'utf8'))
+    const archive='.local/bench-candidates/'+key+'/'+spec.starterSha256+'/starter.zip'
+    if (!spec.repository || job.repositoryArchive!==archive || job.suffix || !job.toolkit) throw Error('invalid trial')
+    profile={...spec,archive}
+  }
+  const {archive,starterSha256}=profile
+  if (starterSha256!==job.starter || job.promptHash!==profile.promptHash) throw Error('task changed')
   const path=resolve(fileURLToPath(new URL('../../',import.meta.url)),archive)
-  const args={...client,key,model,effort,promptHash:job.promptHash}
+  const args={...client,key,model,effort,promptHash:job.promptHash,toolkit:job.toolkit,toolkitSha:job.toolkitSha}
   const sessionInfo=launchAnswer(args,[{key,archive:path,fingerprint:starterSha256}],undefined,job.suffix)
   const {cwd,child,session,receipt,dispose}=sessionInfo
   const meta={...initial(model),provider,key,effort,run:receipt.run,started:stamp()}

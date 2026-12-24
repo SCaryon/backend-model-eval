@@ -4,9 +4,10 @@ import os
 import subprocess
 import sys
 
-from engine import HERE, ROOT, docker_ready, file_tree, read, write
+from engine import HERE, ROOT, docker_ready, read, write
 from registry import POLICIES
-from scoring import MAX_SCORE, score_detail
+from intake import InvalidDelivery, archive_files, check_layout, verify_receipt
+from scoring import MAX_SCORE, score_detail, validate_report
 from ten import inputs, frozen
 
 
@@ -16,10 +17,12 @@ def judge(key, dest, snapshot):
     files = read(dest / "files.json")
 
     def verify():
-        if inputs(key) != snapshot or file_tree(submission) != files:
+        if inputs(key) != snapshot:
             raise ValueError("验收时工单或交付文件发生变化")
 
-    verify()
+        return verify_receipt(dest, files, snapshot)
+
+    receipt = verify()
     native = dest / "native.json"
     grade = dest / "grade.json"
     if native.exists() or grade.exists():
@@ -33,21 +36,33 @@ def judge(key, dest, snapshot):
     else:
         cwd = ROOT
         args = [HERE / policy.adapter, key, dest]
-    env = {k:v for k,v in os.environ.items() if k not in ("DASHSCOPE_API_KEY", "ARK_API_KEY", "PYTHONOPTIMIZE")}
-    with (dest / "grade.log").open("w") as log:
-        proc = subprocess.run([sys.executable, "-B", *args], cwd=cwd, env=env,
-                              stdout=log, stderr=subprocess.STDOUT,
-                              timeout=1200 if policy.control else 2400)
+    env = {k:v for k,v in os.environ.items() if k not in ("DASHSCOPE_API_KEY", "ARK_API_KEY", "ARK_AGENT_PLAN_API_KEY", "PYTHONOPTIMIZE")}
+    task = frozen(key)
+    original = archive_files(ROOT/task["archive"], task["starterSha256"])
+    try:
+        if policy.adapter != 'repository.py':
+            check_layout(files, original)
+    except InvalidDelivery as exc:
+        write(native, dict(compliant=False, passed=False, points=0, maximum=policy.maximum,
+                           audit={"violations":[str(exc)]}, checks={"protected":False}))
+        (dest/"grade.log").write_text(str(exc)+"\n")
+        exit_code = int(direct)
+    else:
+        with (dest / "grade.log").open("w") as log:
+            proc = subprocess.run([sys.executable, "-B", *args], cwd=cwd, env=env,
+                                  stdout=log, stderr=subprocess.STDOUT,
+                                  timeout=1200 if policy.control else 2400)
+            exit_code = proc.returncode
     if not native.is_file():
         raise RuntimeError("未收到原生裁判结果，请检查 grade.log")
     report = read(native)
     if (type(report.get("passed")) is not bool or not report.get("checks")
-            or proc.returncode != (int(not report["passed"]) if direct else 0)):
+            or exit_code != (int(not report["passed"]) if direct else 0)):
         raise RuntimeError("裁判退出状态或报告无效")
     errors = [str(v).lower() for k,v in report.get("diagnostics", {}).items() if k.endswith("Stderr")]
     if any("docker:" in e or "error response from daemon" in e for e in errors):
         raise RuntimeError("Docker 运行异常")
-    if direct and not report["passed"]:
+    if direct and not report["passed"] and report["checks"].get("protected") is not False:
         docker_ready()
     if key == "csms-parking":
         report["points"] = sum(v for k,v in report["checks"].items() if k.startswith("Test"))
@@ -62,6 +77,8 @@ def judge(key, dest, snapshot):
             reviewer.publish_review(dest, reviewed)
             report = read(grade)
             verify()
+    validate_report(key,report)
+    report["receipt"] = receipt
     detail = score_detail(key, report)
     report["score"] = detail["score"]
     report["rawScore"] = detail["rawScore"]
@@ -81,6 +98,8 @@ def judge(key, dest, snapshot):
                   scoreBreakdown=detail["breakdown"], points=points,
                   failed=[k for k,v in report["checks"].items() if not v],
                   benchmark=report.get("benchmark"))
+    if key == "move" and report["passed"]:
+        result["testDetection"] = report["testDetection"]
     if reviewed:
         result["review"] = "test-only-imports"
     return result

@@ -1,6 +1,7 @@
 """Recompute the complete list locally. Never trust archived paths as input."""
 from engine import ROOT, sha
 from registry import POLICIES
+from scoring import SCORING_FILES
 
 
 def launcher(keys, labels):
@@ -12,6 +13,7 @@ def launcher(keys, labels):
             files.add(policy.adapter)
         if policy.review:
             files.add(policy.review + ".py")
+    files.update(SCORING_FILES)
     paths = set()
     if "split" in keys:
         paths.add("experiments/field-r2/verify_delivery.py")

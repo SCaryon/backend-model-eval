@@ -1,6 +1,6 @@
 """Trusted observer. Run external submissions only in the isolated backend."""
 import sys,os,json,tempfile,subprocess,sqlite3,select,time,threading,contextlib,importlib.util
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 ROLES=['chat','relay','views','ops']
 LAB=Path(os.environ['LAB'])
@@ -8,9 +8,13 @@ devfile=Path(os.environ.get('SCHEMA_DIR',str(Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('schema',devfile)
 dev=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dev)
+if "response_line" not in globals():
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bench"))
+    from wire import response_line, response_json, same_json
+
 class Wrong(Exception):pass
 def check(have,want,label):
-    if have!=want:raise Wrong(f'{label}: expected {want!r}, received {have!r}'[:310])
+    if not same_json(have,want):raise Wrong(f'{label}: expected {want!r}, received {have!r}'[:310])
 def sql(d,db,stmt,args=(),script=False):
     with contextlib.closing(sqlite3.connect(d/(db+'.db'),timeout=12)) as c:
         with c:
@@ -60,12 +64,13 @@ class Client:
         for attempt in range(6):
             self.p.stdin.write(json.dumps(q).encode()+b'\n');self.p.stdin.flush();self.calls+=1
             if sent:sent.set()
-            if not select.select([self.p.stdout],[],[],16)[0]:raise Wrong(self.role+'.'+op+' timeout')
             if drop:
+                if not select.select([self.p.stdout],[],[],16)[0]:raise Wrong(self.role+'.'+op+' timeout')
                 self.start();return
-            line=self.p.stdout.readline(1024*1024)
-            if not line:raise Wrong(self.role+'.'+op+' failed to return JSON')
-            a=json.loads(line)
+            try:
+                a=response_json(response_line(self.p.stdout,16))
+            except (TimeoutError,EOFError,AssertionError,UnicodeError) as err:
+                raise Wrong(self.role+'.'+op+' incomplete or invalid JSON') from err
             if not isinstance(a,dict):raise Wrong('bad JSON object')
             allowed=expect if isinstance(expect,tuple) else (expect,)
             if a.get('code') in allowed:return a
@@ -129,6 +134,142 @@ def mirror(d,z,ledger):
     versions=[v[3] for v in raw.values()]
     check(len(set(versions)),len(raw),'revision collisions')
     return raw
+@contextlib.contextmanager
+def live_lab(build="",teams=("alpha",),size=0):
+    """Fresh service processes, durable store and scheduler for each independent case."""
+    with tempfile.TemporaryDirectory(dir=LAB) as tmp,contextlib.ExitStack() as stack:
+        d=Path(tmp)/"data"
+        dev.boot(d,teams)
+        for zone in ("east","west"):
+            trace(d,zone)
+        with contextlib.closing(sqlite3.connect(d/"east.db")) as db, db:
+            for team in teams:
+                db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?)",
+                    [(team,"room",n,str(n),team+str(n),0,n*3) for n in range(1,size+1)])
+        clients=[]
+        for role in (*ROLES,"ops"):
+            c=Client(d,build,role)
+            stack.callback(c.close)
+            clients.append(c)
+        yield (d,*clients)
+
+
+def finish_move(ops,team,zone,epoch,remaining):
+    for n in range(remaining+1):
+        state=ops("status",team=team)
+        if state["zone"]==zone:
+            check(state["epoch"],epoch,"cutover count")
+            return n
+        if n<remaining:
+            ops("tick",team=team)
+    raise Wrong("migration did not finish within its maintenance budget")
+
+
+def tenant_jobs(build=""):
+    teams=("alpha","beta")
+    with live_lab(build,teams,129) as (d,chat,relay,views,ops,other):
+        for team in teams:
+            ops("move",team=team,job="ticket-52",to="west")
+        together(lambda:ops("tick",team=teams[0]),lambda:other("tick",team=teams[1]))
+        # Duplicate receipts and late writes must survive both moves independently.
+        for team in teams:
+            ops("move",team=team,job="ticket-52",to="west")
+            chat("recall",team=team,room="room",seq=1)
+            chat("send",team=team,room="room",key="late",body=team)
+        for team in reversed(teams):
+            finish_move(ops,team,"west",1,16)
+            check(records(d,"west",team),records(d,"east",team),"tenant replica")
+            ops("move",team=team,job="ticket-52",to="west")
+            ops("move",team=team,job="ticket-52",to="east",expect="conflict")
+            inbox=views("inbox",team=team)["rooms"]
+            check([(r["room"],r["last"],r["visible"],r["body"]) for r in inbox],
+                  [("room",130,129,team)],"tenant digest")
+        return {"teams":len(teams)}
+
+
+def target_busy(build=""):
+    # Hold an actual writer reservation, unlike the immediate rejection trigger.
+    # Check completion while the lock is still held, not a latency measured afterwards.
+    with live_lab(build,size=129) as (d,chat,relay,views,ops,other):
+        ops("move",job="busy",to="west")
+        def send(key):
+            return chat("send",room="online",key=key,body=key)["seq"]
+        def read():
+            return views("list",room="room",before=2,limit=1)["items"]
+        def status():
+            state=other("status")
+            return state["zone"],state["epoch"]
+        check(send("warm"),1,"warmup")
+        anchor=read()
+        check([(r["seq"],r["body"]) for r in anchor],[(1,"alpha1")],"anchor")
+        check(status(),("east",0),"initial route")
+        with ThreadPoolExecutor(max_workers=4) as pool,contextlib.closing(sqlite3.connect(d/"west.db")) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                sent=threading.Event()
+                tick=pool.submit(ops,"tick",sent=sent,expect=("ok","retry"))
+                if not sent.wait(4):
+                    raise Wrong("maintenance request not dispatched")
+                wait([tick],timeout=0.12)
+                jobs={"send":pool.submit(send,"live"),"list":pool.submit(read),
+                      "status":pool.submit(status)}
+                _,blocked=wait(jobs.values(),timeout=1.5)
+                if blocked:
+                    raise Wrong("online operations stalled behind target writer: "+
+                                ", ".join(k for k,f in jobs.items() if f in blocked))
+                check(jobs["send"].result(),2,"online sequence")
+                check(jobs["list"].result(),anchor,"read while target busy")
+                check(jobs["status"].result(),("east",0),"route while target busy")
+            finally:
+                lock.rollback()
+            tick.result()
+        finish_move(ops,"alpha","west",1,16)
+        check(send("live"),2,"online receipt after cutover")
+        check(records(d,"west","alpha"),records(d,"east","alpha"),"online writes")
+        return {"onlineBeforeUnlock":list(jobs)}
+
+
+def interrupted_tick(build=""):
+    with live_lab(build,size=257) as (d,chat,relay,views,ops,other):
+        ops("move",job="restore",to="west")
+        for _ in range(2):
+            ops("tick")
+        saved=records(d,"west","alpha")
+        # Interrupt a dispatched request without waiting for readable stdout.
+        # A writer reservation keeps the route from advancing during the cut.
+        with contextlib.closing(sqlite3.connect(d/"catalog.db")) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                ops.p.stdin.write(b'{"op":"tick","team":"alpha"}\n')
+                ops.p.stdin.flush()
+                time.sleep(.025)
+                pending=not select.select([ops.p.stdout],[],[],0)[0]
+                ops.close()
+            finally:
+                lock.rollback()
+        ops.start()
+        after=records(d,"west","alpha")
+        check(all(after.get(k)==v for k,v in saved.items()),True,"lost committed copy progress")
+        ops("move",job="restore",to="west")
+        chat("recall",room="room",seq=1)
+        check(chat("send",room="room",key="after",body="after")["seq"],258,"restart sequence")
+        finish_move(ops,"alpha","west",1,18)
+        check(records(d,"west","alpha"),records(d,"east","alpha"),"resumed replica")
+        row,=views("list",room="room",before=2,limit=1)["items"]
+        check((row["seq"],row["body"],row["recalled"]),(1,"",True),"revived recall")
+        return {"previouslyCopied":len(saved),"pendingAtStop":pending}
+
+
+def continuity(build=""):
+    result={}
+    for name,probe in (("tenant",tenant_jobs),("busy",target_busy),("restart",interrupted_tick)):
+        try:
+            result[name]={"pass":True,"observed":probe(build)}
+        except (Wrong,KeyError,IndexError,ValueError,TypeError,BrokenPipeError) as e:
+            result[name]={"pass":False,"failure":str(e)[:390]}
+    return result
+
+
 def exercise(mapping,size,nt=7,strict=True,parallel=False):
     # Isolate version gaps using the same ordered calls. Race real processes separately in full runs.
     dispatch=together if parallel else lambda *fs:[f() for f in fs]

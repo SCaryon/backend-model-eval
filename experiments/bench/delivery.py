@@ -1,4 +1,4 @@
-"""Evidence of incremental tests and notes for the three archived Go tasks."""
+"""Evidence of incremental tests and notes for the multi-module Go tasks."""
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,22 +17,46 @@ package main
 import (
     "encoding/json"
     "go/ast"
+    "go/build"
+    "io"
+    "path/filepath"
     "go/parser"
     "go/token"
     "os"
     "strings"
 )
 
+func nonempty(body *ast.BlockStmt) bool {
+    if body == nil { return false }
+    for _, stmt := range body.List {
+        switch part := stmt.(type) {
+        case *ast.EmptyStmt:
+        case *ast.BlockStmt:
+            if nonempty(part) { return true }
+        default:
+            return true
+        }
+    }
+    return false
+}
+
 func main() {
+    ctx := build.Default
+    ctx.GOOS = "linux"
+    ctx.CgoEnabled = os.Getenv("TEST_CGO") == "1"
+    if os.Getenv("TEST_RACE") == "1" { ctx.BuildTags = []string{"race"} }
     var files map[string]string
     if err := json.NewDecoder(os.Stdin).Decode(&files); err != nil { panic(err) }
     names := make(map[string][]string)
     for path, source := range files {
+        ctx.OpenFile = func(string)(io.ReadCloser,error) { return io.NopCloser(strings.NewReader(source)),nil }
+        dir, file := filepath.Split(path)
+        if ok, err := ctx.MatchFile(dir,file); err != nil || !ok { continue }
         f, err := parser.ParseFile(token.NewFileSet(), path, source, parser.SkipObjectResolution)
         if err != nil { continue }
         for _, decl := range f.Decls {
             fn, ok := decl.(*ast.FuncDecl)
-            if !ok || fn.Recv != nil || fn.Body == nil || len(fn.Body.List) == 0 ||
+            if !ok || fn.Recv != nil || !nonempty(fn.Body) ||
                 !strings.HasPrefix(fn.Name.Name, "Test") { continue }
             names[path] = append(names[path], fn.Name.Name)
         }
@@ -42,7 +66,7 @@ func main() {
 '''
 
 
-def test_declarations(files):
+def test_declarations(files, *, race=False, cgo=False):
     if not files:
         return {}
     go = os.environ.get("GO_BIN") or shutil.which("go")
@@ -50,6 +74,7 @@ def test_declarations(files):
         raise RuntimeError("Go parser unavailable")
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "GOCACHE") if k in os.environ}
     env.update(GOWORK="off", GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local", GOENV="off", CGO_ENABLED="0")
+    env.update(TEST_CGO=str(int(cgo)), TEST_RACE=str(int(race)))
     with tempfile.TemporaryDirectory() as tmp:
         helper = Path(tmp) / "declarations.go"
         helper.write_text(TEST_DECLARATIONS)
@@ -57,7 +82,7 @@ def test_declarations(files):
             [go, "run", helper], cwd=tmp, env=env, input=json.dumps(files).encode(), timeout=90))
 
 
-def new_passed_tests(src, starter, cases):
+def new_passed_tests(src, starter, cases, *, race=False, cgo=False):
     modules = {}
     for path, body in starter.items():
         if PurePosixPath(path).name != "go.mod" or path.startswith(("vendor/", "third_party/")):
@@ -79,16 +104,24 @@ def new_passed_tests(src, starter, cases):
         tests[name] = f.read_text(errors="replace")
     if not tests.keys() - starter.keys():
         return []
-    declarations = test_declarations(tests)
+    declarations = test_declarations(tests, race=race, cgo=cgo)
     known = {packages[path]+"/"+name for path in declarations if path in starter
              for name in declarations[path]}
-    parents = {name[:pos] for name in cases for pos, ch in enumerate(name) if ch == "/"}
-    passed = {name for name, status in cases.items() if status == "pass" and name not in parents}
-    def executed(name):
-        return cases.get(name) == "pass" and (name in passed or
-                any(leaf.startswith(name + "/") for leaf in passed))
+    roots = sorted(set(packages.values()), key=len, reverse=True)
+    by_package = {}
+    for name, status in cases.items():
+        owner = next((pkg for pkg in roots if name.startswith(pkg + "/")),None)
+        if owner:
+            by_package.setdefault(owner,{})[name[len(owner)+1:]] = status
+    def executed(pkg, name):
+        suite = by_package.get(pkg,{})
+        if suite.get(name) != "pass":
+            return False
+        children = [t for t in suite if t.startswith(name + "/")]
+        return not children or any(suite[t] == "pass" and not any(
+            u.startswith(t + "/") for u in children) for t in children)
     return sorted({packages[path]+"/"+name for path in declarations if path not in starter
-                   for name in declarations[path] if executed(packages[path]+"/"+name)} - known)
+                   for name in declarations[path] if executed(packages[path],name)} - known)
 
 
 def text_body(data):
@@ -98,13 +131,11 @@ def text_body(data):
         return False
 
 
-def evidence(key, src, starter, cases, appended):
-    passed = new_passed_tests(src, starter, cases)
-    notes = list(appended) if key != "B" else []
+def evidence(src, starter, cases, appended, *, cgo=False):
+    passed = new_passed_tests(src, starter, cases, cgo=cgo)
+    notes = list(appended)
     for f in src.rglob("*.md"):
         path = f.relative_to(src)
-        if key == "B" and path.as_posix() != "DIAGNOSIS.md":
-            continue
         if (path.as_posix() in starter or not f.is_file() or
                 any(part in ("vendor", "third_party", "testdata") or part.startswith(".")
                     for part in path.parts)):
@@ -114,30 +145,27 @@ def evidence(key, src, starter, cases, appended):
     return {"passedNewTests": passed, "notes": sorted(notes)}
 
 
-def forbidden_legacy_additions(submission, starter):
-    """Legacy B permits internal Go sources, cmd tests, docs and textual test data."""
-    denied = []
-    for name in submission.keys() - starter.keys():
-        p = PurePosixPath(name)
-        if "testdata" in p.parts and not name.startswith("vendor/"):
-            if p.suffix.lower() in {"", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".ndjson",
-                                    ".xml", ".yaml", ".yml", ".golden", ".log", ".md"}:
-                try:
-                    submission[name].decode("utf-8")
-                    if b"\0" not in submission[name]:
-                        continue
-                except UnicodeError:
-                    pass
-        elif name.startswith("internal/") and name.endswith(".go"):
+def missing_regressions(starter, cases, *, race=False, cgo=False):
+    """Check protected top-level tests by module + package, never by name alone."""
+    modules = {}
+    tests = {}
+    for path, raw in starter.items():
+        rel = PurePosixPath(path)
+        if any(part in ("vendor","testdata","third_party") or part.startswith(("_","."))
+               for part in rel.parts):
             continue
-        elif name.startswith("cmd/") and name.endswith("_test.go"):
+        if rel.name=="go.mod":
+            match = re.search(r"(?m)^module\s+(\S+)",raw.decode())
+            if match:
+                modules[rel.parent] = match[1].strip('"')
+        elif rel.name.endswith("_test.go"):
+            tests[path] = raw.decode(errors="replace")
+    required = set()
+    for path, names in test_declarations(tests, race=race, cgo=cgo).items():
+        package = PurePosixPath(path).parent
+        root = next((m for m in (package,*package.parents) if m in modules),None)
+        if root is None:
             continue
-        elif name.endswith(".md") and not name.startswith("vendor/"):
-            try:
-                if b"\0" not in submission[name]:
-                    submission[name].decode("utf-8")
-                    continue
-            except UnicodeError:
-                pass
-        denied.append(name)
-    return sorted(denied)
+        prefix = "/".join([modules[root],*package.relative_to(root).parts])
+        required.update(prefix+"/"+name for name in names)
+    return sorted(name for name in required if cases.get(name)!="pass")

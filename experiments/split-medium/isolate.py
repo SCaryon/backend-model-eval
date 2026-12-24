@@ -4,7 +4,7 @@ The grading process never runs a submitted executable or Go test on the host.
 Only preselected source files for ONE module and its unmodified predecessor enter
 each read-only mount. No model calls, benchmark answers or deployment schedule in the mount.
 """
-import json,os,sys,subprocess,tempfile,hashlib,time,shutil,itertools,select,threading,uuid
+import shlex,json,os,sys,subprocess,tempfile,hashlib,time,shutil,itertools,select,threading,uuid
 from pathlib import Path
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,9 @@ from contextlib import ExitStack
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
-WORK=ROOT/'experiments/backend-scope'
+sys.path.insert(0,str(ROOT/'experiments/bench'))
+import go_checks as go
+WORK=ROOT/"experiments/backend-scope"
 BASE=ROOT/'.local/split-medium-01'
 IMAGE='golang:1.24.3-bookworm@sha256:29d97266c1d341b7424e2f5085440b74654ae0b61ecdba206bc12d6264844e21'
 ENTRY=BASE/'starter'
@@ -34,7 +36,7 @@ sys.path.insert(0,str(WORK))
 os.environ['TRIAL']=str(BASE)
 import judge
 from make import materialize
-SH=r'''
+SH=rf'''
 set -eu
 cd /stage
 go build -trimpath -buildvcs=false -o /tmp/supervisor bridge.go
@@ -42,18 +44,17 @@ cd /stage/old
 go build -trimpath -buildvcs=false -o /tmp/old .
 cd /stage/new
 echo BUILDING_MODULE >&2
-go build -trimpath -buildvcs=false -o /dev/null ./...
-go build -trimpath -buildvcs=false -o /tmp/ref .
+{go.build_script(output="/tmp/ref")}
 echo COMPILED >&2
 cd /tmp
 /tmp/supervisor
 cd /stage/new
 echo RUNNING_TESTS >&2
-timeout 75s go test -json -trimpath -buildvcs=false -count=1 -timeout=45s ./... > /tmp/result 2>&1 || {
-    head -c 2000000 /tmp/result
+timeout 75s {shlex.join(go.test_command(seconds=45))} > /tmp/result 2>&1 || {{
+    cat /tmp/result
     exit 43
-}
-head -c 2000000 /tmp/result
+}}
+cat /tmp/result
 '''
 class Infra(RuntimeError):pass
 class Service:
@@ -74,9 +75,9 @@ class Service:
         self.err=root/(role+'.log')
         self.meta={'role':role,'image':IMAGE,'network':'none','readonly':True,'legacy':files(self.d/'old'),'submitted':files(self.d/'new')}
     def launch(self):
-        args=['docker','run','--rm','-i','--pull=never','--name',self.id,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user','65532:65532','--cpus','2','--memory','768m','--memory-swap','768m','--pids-limit','128','--tmpfs','/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777','--mount',f'type=bind,src={self.d},dst=/stage,readonly']
-        for item in ['HOME=/tmp','TMPDIR=/tmp','GOENV=off','GOMAXPROCS=2','GOPROXY=off','GOSUMDB=off','GOTOOLCHAIN=local','GOCACHE=/tmp/cache','GOWORK=off','CGO_ENABLED=0']:
-            args+=['-e',item]
+        args=['docker','run','--rm','-i','--name',self.id,
+              *go.sandbox(cpus=2, memory=768, tmp=512, pids=128), '--memory-swap','768m',
+              '--mount',f'type=bind,src={self.d},dst=/stage,readonly']
         with self.err.open('wb') as fp:
             self.proc=subprocess.Popen([*args,IMAGE,'sh','-c',SH],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=fp)
         if not select.select([self.proc.stdout],[],[],220)[0]:raise Infra(self.role+' compile timed out')
@@ -111,16 +112,9 @@ class Service:
                 data,_=self.proc.communicate(timeout=122)
                 logs=data.decode(errors='replace')
                 if self.proc.returncode not in (0,43):raise Infra(self.role+' docker exit '+str(self.proc.returncode)+self.err.read_text(errors='replace')[-330:])
-                cases={}
-                test_build_failed=False
-                for line in logs.splitlines():
-                    try:x=json.loads(line)
-                    except Exception:continue
-                    if isinstance(x,dict) and (x.get('Action')=='build-fail' or x.get('FailedBuild')):
-                        test_build_failed=True
-                    if isinstance(x,dict) and x.get('Test') and x.get('Action') in ['pass','fail','skip']:
-                        cases[x['Package']+'/'+x['Test']]=x['Action']
-                self.meta.update(tests=self.proc.returncode==0,cases=cases,testBuildFailed=test_build_failed)
+                parsed=go.parse_self_test_log(logs)
+                self.meta.update(tests=self.proc.returncode==0 and parsed["hasExecutedTests"],
+                                 cases=parsed["cases"],testBuildFailed=parsed["buildFailed"])
                 if self.proc.returncode:self.meta['testDiagnostic']=logs[-2800:]
             else:self.proc.wait(timeout=10)
         finally:

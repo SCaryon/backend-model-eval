@@ -65,8 +65,8 @@ class RunnerTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(cli.main(["plan","--model","codex:demo","--model","agy:demo-medium"]),0)
         plan=json.loads(buf.getvalue())
-        self.assertEqual((plan["calls"],len(plan["entries"])),(8,8))
-        self.assertEqual(len({(x["key"],x["label"]) for x in plan["entries"]}),8)
+        self.assertEqual((plan["calls"],len(plan["entries"])),(6,6))
+        self.assertEqual(len({(x["key"],x["label"]) for x in plan["entries"]}),6)
 
     def test_input_validation(self):
         for argv in [["run"],["run","--model","agy:demo-high"],["plan","-j","0"],
@@ -75,6 +75,15 @@ class RunnerTests(unittest.TestCase):
                 cli.parse(argv)
         with self.assertRaises(ValueError):
             cli.new_output(cli.parse(["grade","raft-kv",str(self.dir),"--out",str(self.out)]))
+
+    def test_retired_tasks_cannot_be_selected(self):
+        for key in ("B", "takeout", "ledger-audit"):
+            for action in ("plan", "check", "run", "grade", "selftest", "calibrate"):
+                args = [action, key, "."] if action == "grade" else [action, "--task", key]
+                if action == "run":
+                    args.extend(["--model", "codex:demo"])
+                with self.subTest(action=action, key=key), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    cli.parse(args)
 
     def test_clients_use_real_isolation_and_judge_replay(self):
         def stub(key,dest,plan):
@@ -172,22 +181,24 @@ JS
             self.assertEqual(request["promptHash"], handout["promptHash"])
             self.assertEqual(task, bank.inputs(key))
             self.assertNotIn("ten_tasks.json", read(dest/"files.json"))
-            return {"status":"AC","points":bank.ALL[key]}
+            return {"status":"AC","points":bank.ALL[key],"score":100}
         board.mkdir()
         for name, digest in [("stale","abc"), ("unversioned",None)]:
             write(board/(name+".json"), dict(bankSha256=digest, now=1, finished=True,
-                entries=[dict(id=name,key="B",label=name,model=name,provider="opencode",ms=1,status="AC")]))
+                entries=[dict(id=name,key="split",label=name,model=name,provider="opencode",ms=1,status="AC")]))
         def results():
             return lan_board.public_scores(lan_board.DEFAULT,board)
         self.assertEqual(list(results()["tasks"]), list(bank.ALL))
         self.assertEqual(results()["standings"], [])
         with patch.object(cli,"check_system",return_value={}), patch.object(bank,"BOARD",board), \
                 patch.object(cli,"judge",side_effect=grade):
-            code = cli.main(["run","--suite","ten","--board","--model","codex:demo",
+            code = cli.main(["run","--suite","all","--board","--model","codex:demo",
                              "--model","agy:demo-medium","--out",str(self.out)])
         self.assertEqual(code,0)
-        self.assertEqual([r["ac"] for r in results()["standings"]],[10,10])
-        self.assertEqual(len(results()["entries"]),20)
+        self.assertEqual([r["ac"] for r in results()["standings"]],[7,7])
+        self.assertEqual(len(results()["entries"]),14)
+        self.assertEqual([r["maxScore"] for r in results()["standings"]],[700,700])
+        self.assertEqual({r["key"] for r in results()["entries"]}, set(bank.ALL))
         self.assertEqual({r["provider"] for r in results()["entries"]},{"codex","agy"})
         archived = read(self.out/"plan.json")
         archived.pop("bankSha256")
@@ -211,7 +222,7 @@ JS
             self.assertEqual(read(dest/"files.json"),file_tree(dest/"submission"))
             return {"status":"AC","points":4}
         with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=grade):
-            rc=cli.main(["run","--task","ledger-audit","--task","raft-kv","--jobs","1",
+            rc=cli.main(["run","--task","lsm-quant","--task","raft-kv","--jobs","1",
                          "--model","agy:demo-medium","--out",str(self.out)])
         self.assertEqual(rc,0)
         paths=trace.read_text().splitlines()
@@ -238,7 +249,7 @@ JS
             '    chmod 500 "$0.new"\n    mv -f "$0.new" "$0"\n'
             + marker))
         with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=AssertionError):
-            rc=cli.main(["run","--task","ledger-audit","--model","agy:demo-medium","--out",str(self.out)])
+            rc=cli.main(["run","--task","lsm-quant","--model","agy:demo-medium","--out",str(self.out)])
         self.assertEqual(rc, 2)
         attempt=read(self.out/"job-01/attempt.json")
         self.assertEqual(attempt["identity"], "matched")
@@ -259,7 +270,7 @@ JS
         self.fake.write_text(FAKE.replace('    cat >/dev/null',
             '    cat >/dev/null\n    printf submitted > verification.txt\n    mv "$0" "$0.old"'))
         with patch.object(cli,"check_system",return_value={}), patch.object(cli,"judge",side_effect=AssertionError):
-            rc=cli.main(["run","--task","ledger-audit","--model","codex:demo","--out",str(self.out)])
+            rc=cli.main(["run","--task","lsm-quant","--model","codex:demo","--out",str(self.out)])
         self.assertEqual(rc,2)
         job=self.out/"job-01"
         meta=read(job/"attempt.json")
@@ -274,7 +285,7 @@ JS
     def test_invalid_identity_is_not_zero(self):
         self.fake.write_text(FAKE.replace("demo-medium","unexpected-medium"))
         with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):
-            rc=cli.main(["run","--task","ledger-audit","--model","agy:demo-medium","--out",str(self.out)])
+            rc=cli.main(["run","--task","lsm-quant","--model","agy:demo-medium","--out",str(self.out)])
         self.assertEqual(rc,2)
         result=read(self.out/"scores.json")
         self.assertEqual(result["entries"][0]["status"],"INVALID")
@@ -286,7 +297,7 @@ JS
         self.fake.write_text(FAKE.replace('    cat >/dev/null',
             '    cat >/dev/null\n    ln -s TASK.md z-link'))
         with patch.object(cli,"check_system",return_value={}),patch.object(cli,"judge",side_effect=AssertionError):
-            rc=cli.main(["run","--task","ledger-audit","--model","codex:demo","--out",str(self.out)])
+            rc=cli.main(["run","--task","lsm-quant","--model","codex:demo","--out",str(self.out)])
         self.assertEqual(rc,2)
         job=self.out/"job-01"
         attempt=read(job/"attempt.json")
@@ -296,8 +307,11 @@ JS
         self.assertFalse((job/"files.json").exists())
 
     def test_grader_failure_not_a_candidate_failure(self):
-        (self.dir/"submission").mkdir()
-        write(self.dir/"files.json",{})
+        import zipfile
+        import engine
+        with zipfile.ZipFile(engine.task_dir("raft-kv")/"starter.zip") as z:
+            z.extractall(self.dir/"submission")
+        write(self.dir/"files.json",engine.file_tree(self.dir/"submission"))
         with patch("engine.subprocess.run") as command:
             command.return_value.returncode=2
             command.return_value.stderr="fixture environment unavailable"
@@ -305,15 +319,15 @@ JS
                 judge("raft-kv",self.dir,fingerprint("raft-kv"))
 
     def test_raw_points_do_not_override_cross_task_ac(self):
-        plan={"mode":"run","tasks":{"ledger-audit":{}}}
-        entries=[{"label":"codex:a","key":"ledger-audit","status":"FAIL","points":3,"id":"job-01"},
-                 {"label":"agy:b","key":"ledger-audit","status":"AC","points":3,"id":"job-02"}]
+        plan={"mode":"run","tasks":{"lsm-quant":{}}}
+        entries=[{"label":"codex:a","key":"lsm-quant","status":"FAIL","points":3,"id":"job-01"},
+                 {"label":"agy:b","key":"lsm-quant","status":"AC","points":3,"id":"job-02"}]
         render(self.dir,plan,entries,True)
         order=read(self.dir/"scores.json")["standings"]
         self.assertEqual([(r["label"],r["ac"]) for r in order],[("agy:b",1),("codex:a",0)])
 
     def test_live_ranks_use_only_accepted_elapsed_milliseconds(self):
-        plan={"mode":"run","tasks":{"ledger-audit":{},"raft-kv":{}}}
+        plan={"mode":"run","tasks":{"lsm-quant":{},"raft-kv":{}}}
         entries=[]
         groups=[
             ("a",("AC",1001),("JUDGE",100)),

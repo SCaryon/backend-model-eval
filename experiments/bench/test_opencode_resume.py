@@ -151,12 +151,12 @@ class ResumeTests(unittest.TestCase):
             # An intentionally incomplete solution should receive a real FAIL
             # after the final stop, never an INVALID for the earlier length.
             replies=[cut(reasoning_only=True),
-                     fixture(MODEL,("write",dict(filePath="/work/internal/audit/extra.go",
-                                                 content="package audit\n"))),
+                     fixture(MODEL,("write",dict(filePath="/work/internal/engine/extra.go",
+                                                 content="package engine\n"))),
                      fixture(MODEL)]
             with patch.object(m,"api",side_effect=replies) as calls, patch.object(oc,"verify_models"), \
                     patch.object(m,"credential",side_effect=AssertionError),patch.object(ten,"BOARD",board):
-                code=cli.main(["run","--task","ledger-audit","--model",DOUBAO,"--board","--out",str(out)])
+                code=cli.main(["run","--task","lsm-quant","--model",DOUBAO,"--board","--out",str(out)])
             self.assertEqual(code,1)
             self.assertEqual(calls.call_count,3)
             job=out/"job-01"
@@ -187,7 +187,7 @@ class ResumeTests(unittest.TestCase):
                 oc.save_workspace(work,dest,initial)
             self.assertEqual(list(dest.iterdir()),[])
             (work/"link").unlink()
-            (work/"saved.go").write_text("package audit\n")
+            (work/"saved.go").write_text("package engine\n")
             self.assertTrue(oc.save_workspace(work,dest,initial))
             self.assertEqual(read(dest/"draft-files.json"),file_tree(dest/"draft"))
             self.assertFalse((dest/"submission").exists())
@@ -197,7 +197,7 @@ class ResumeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/"result"
             board=Path(tmp)/"board"
-            complete=("write",dict(filePath="/work/internal/audit/saved.go",content="package audit\n"))
+            complete=("write",dict(filePath="/work/internal/engine/saved.go",content="package engine\n"))
             cancelled=("write",dict(filePath="/work/cut.txt",content="unconfirmed"))
             requests=[]
             def mock(channel,body):
@@ -214,7 +214,7 @@ class ResumeTests(unittest.TestCase):
             with patch.object(m,"api",side_effect=mock), patch.object(oc,"verify_models"), \
                     patch.object(m,"credential",side_effect=AssertionError),patch.object(ten,"BOARD",board), \
                     patch.object(cli,"judge",side_effect=AssertionError) as judge:
-                code=cli.main(["run","--task","ledger-audit","--model",DOUBAO,"--board","--out",str(out)])
+                code=cli.main(["run","--task","lsm-quant","--model",DOUBAO,"--board","--out",str(out)])
                 judge.assert_not_called()
             self.assertEqual((code,len(requests)),(2,4))
             job=out/"job-01"
@@ -223,7 +223,7 @@ class ResumeTests(unittest.TestCase):
             self.assertFalse(a["usable"] or a["completed"])
             self.assertIn("output-limit",a["failures"])
             self.assertEqual(a["continuations"],2)
-            self.assertEqual((job/"draft/internal/audit/saved.go").read_text(),"package audit\n")
+            self.assertEqual((job/"draft/internal/engine/saved.go").read_text(),"package engine\n")
             self.assertEqual(read(job/"draft-files.json"),file_tree(job/"draft"))
             for name in ("submission","files.json","grade.json","draft/cut.txt"):
                 self.assertFalse((job/name).exists())
@@ -249,7 +249,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(len(meter.records),1)
 
     def test_elapsed_time_is_not_reset_at_turn_boundary(self):
-        spec = cli.make_plan(cli.parse(["plan","--model",DOUBAO,"--task","ledger-audit"]))["opencode"][DOUBAO]
+        spec = cli.make_plan(cli.parse(["plan","--model",DOUBAO,"--task","lsm-quant"]))["opencode"][DOUBAO]
         client = dict(binary="cli",relay="relay",rg="rg")
         versions = dict(opencode="cli",relay="relay",rg="rg")
         clock = MagicMock()
@@ -274,7 +274,7 @@ class ResumeTests(unittest.TestCase):
             work.mkdir()
             dest.mkdir()
             (work/"TASK.md").write_text("Offline fixture")
-            a=oc.answer(work,"Offline fixture",dest,"ledger-audit","dummy",spec,client)
+            a=oc.answer(work,"Offline fixture",dest,"lsm-quant","dummy",spec,client)
             self.assertTrue(a["timeout"])
             self.assertFalse(a["usable"])
             self.assertEqual(a["continuations"],0)
@@ -284,7 +284,7 @@ class ResumeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("BENCH_TEST_DOCKER")=="1","offline Docker integration")
     def test_actual_opencode_recovers_only_inside_original_container(self):
-        spec=cli.make_plan(cli.parse(["plan","--model",DOUBAO,"--task","ledger-audit"]))["opencode"][DOUBAO]
+        spec=cli.make_plan(cli.parse(["plan","--model",DOUBAO,"--task","lsm-quant"]))["opencode"][DOUBAO]
         with patch.object(oc,"verify_models"), patch.object(m,"credential",side_effect=AssertionError):
             client=oc.check([spec])
         for case in ("recover","limit","normal"):
@@ -325,7 +325,7 @@ class ResumeTests(unittest.TestCase):
                     self.assertEqual(n,5)
                     return fixture(MODEL)
                 with patch.object(m,"api",side_effect=mock),patch.object(m,"credential",side_effect=AssertionError):
-                    a=oc.answer(work,"Offline fixture",dest,"ledger-audit","fixture",spec,client)
+                    a=oc.answer(work,"Offline fixture",dest,"lsm-quant","fixture",spec,client)
                 events=[json.loads(l) for l in (dest/"events.jsonl").read_bytes().splitlines()]
                 expected={"recover":1,"limit":m.DOUBAO_CONTINUATIONS,"normal":0}[case]
                 self.assertEqual(a["continuations"],expected)

@@ -2,9 +2,12 @@
 import hashlib, io, os, shutil, subprocess, sys, tarfile, tempfile, zipfile
 from pathlib import Path
 from run import PHASES, here, images, trial, work
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"bench"))
+import go_checks as go
 
 starter = here / "starter.zip"
-vendor_donor = here.parent / "takeout-v2/starter.zip"
+# Reuse only the frozen Go modules and vendor tree, including in standalone exports.
+vendor_donor = starter
 
 
 def _gofmt_bytes(raw: bytes) -> bytes:
@@ -25,12 +28,15 @@ def prepare():
                 entries[n] = raw
     for doc in ("TASK.md", "PRD.md", "BOUNDS.md"):
         entries[doc] = (here / doc).read_bytes()
-    with zipfile.ZipFile(starter, "w", compression=zipfile.ZIP_DEFLATED) as z:
+    # Finish reading the dependency archive before replacing it.
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for n in sorted(entries):
             info = zipfile.ZipInfo(n, (2026, 1, 1, 0, 0, 0))
             info.external_attr = 0o644 << 16
             z.writestr(info, entries[n], compress_type=zipfile.ZIP_DEFLATED)
-    digest = hashlib.sha256(starter.read_bytes()).hexdigest()
+    starter.write_bytes(output.getvalue())
+    digest = hashlib.sha256(output.getvalue()).hexdigest()
     print("starter.zip entries:", len(entries), "sha256:", digest)
     return digest
 
@@ -57,7 +63,7 @@ def build(candidate=None):
     else:
         candidate = Path(candidate).resolve()
         for n, b in files.items():
-            if (candidate / n).read_bytes() != b:
+            if not (candidate/n).is_file() or (candidate / n).read_bytes() != b:
                 raise ValueError("protected file changed: " + n)
         for p in candidate.rglob("*"):
             if p.is_symlink():
@@ -71,37 +77,14 @@ def build(candidate=None):
                 raise ValueError(n)
             files[n] = p.read_bytes()
         out = Path(tempfile.mkdtemp(prefix="coupon-answers-", dir=work))
-    data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w") as archive:
-        for n, b in files.items():
-            if n.startswith("/") or ".." in Path(n).parts:
-                raise ValueError(n)
-            f = tarfile.TarInfo(n)
-            f.size = len(b)
-            archive.addfile(f, io.BytesIO(b))
-    r = subprocess.run(
-        [
-            "docker", "run", "--rm", "--pull=never", "-i", "--network", "none",
-            "--user", "65532", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--read-only", "--cpus", "3", "--memory", "1500m", "--pids-limit", "150",
-            "--tmpfs", "/tmp:rw,exec,nosuid,size=1000m,mode=1777",
-            "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/cache", "-e", "GOPROXY=off",
-            "-e", "CGO_ENABLED=0", "-e", "GOTOOLCHAIN=local", "-e", "GOMAXPROCS=3",
-            images["go"],
-            "sh", "-ec",
-            "cd /tmp; mkdir build; cd build; tar xf -; go build -buildvcs=false -mod=vendor -trimpath ./... && go build -buildvcs=false -mod=vendor -trimpath -o /tmp/server ./cmd/server; cat /tmp/server",
-        ],
-        input=data.getvalue(),
-        stdout=subprocess.PIPE,
-        check=True,
-        timeout=300,
-    )
-    if not r.stdout.startswith(b"\x7fELF"):
-        raise ValueError("missing ELF binary")
-    binary = out / "server"
-    binary.write_bytes(r.stdout)
-    print("built", binary, hashlib.sha256(r.stdout).hexdigest(), flush=True)
-    return binary
+    with tempfile.TemporaryDirectory(prefix="coupon-src-") as tmp:
+        root = Path(tmp)
+        for name, data in files.items():
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError(name)
+            (root/name).parent.mkdir(parents=True,exist_ok=True)
+            (root/name).write_bytes(data)
+        return go.build_binary(root, "./cmd/server", out / "server")
 
 
 if __name__ == "__main__":

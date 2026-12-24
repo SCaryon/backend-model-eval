@@ -1,0 +1,234 @@
+--- a/quicktunnelauth/handler.go
++++ b/quicktunnelauth/handler.go
+@@ -24,6 +24,7 @@
+ // QuickTunnelAuthHandler intercepts protected Quick Tunnel requests before
+ // ingress selection.
+ type QuickTunnelAuthHandler struct {
++	bridge             mobileBridge
+ 	stateManager       *QuickTunnelAuthStateManager
+ 	assertionValidator *QuickTunnelAuthAssertionValidator
+ 	sessionManager     *QuickTunnelAuthSessionManager
+@@ -87,6 +88,9 @@
+ 	}
+ 
+ 	if r.URL.EscapedPath() == QuickTunnelAuthCallbackPath {
++		if h.mobileContinue(w, r) {
++			return connection.HTTPRequestAuthorizationHandled, "mobile_continue", nil
++		}
+ 		if err := h.handleCallback(w, r); err != nil {
+ 			return connection.HTTPRequestAuthorizationHandled, quickTunnelAuthOutcomeCallbackRejected, err
+ 		}
+@@ -116,6 +120,10 @@
+ 	}
+ 
+ 	http.SetCookie(w, login.Cookie)
++	if wantsLoginPage(r) {
++		mobilePage(w, login.RedirectURL.String(), "")
++		return connection.HTTPRequestAuthorizationHandled, "mobile_login", nil
++	}
+ 	w.Header().Set("Location", login.RedirectURL.String())
+ 	w.WriteHeader(http.StatusFound)
+ 	return connection.HTTPRequestAuthorizationHandled, quickTunnelAuthOutcomeLoginRedirect, nil
+--- /dev/null
++++ b/quicktunnelauth/mobile.go
+@@ -0,0 +1,120 @@
++package quicktunnelauth
++
++import (
++	"bytes"
++	"crypto/rand"
++	"encoding/hex"
++	"html/template"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++)
++
++// A continuation is an unverified form, never a session. Keep the broker
++// assertion out of URLs, logs, and HTML. Expire even if no visitor returns.
++type mobileBridge struct {
++	mu    sync.Mutex
++	forms map[string][]byte
++}
++
++func (b *mobileBridge) take(key string) []byte {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	body := b.forms[key]
++	delete(b.forms, key)
++	return body
++}
++func (b *mobileBridge) put(body []byte) string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if len(b.forms) >= 32 {
++		return ""
++	}
++	if b.forms == nil {
++		b.forms = make(map[string][]byte)
++	}
++	var token [24]byte
++	rand.Read(token[:])
++	key := hex.EncodeToString(token[:])
++	b.forms[key] = body
++	time.AfterFunc(time.Minute, func() { b.take(key) })
++	return key
++}
++func wantsLoginPage(r *http.Request) bool {
++	return r.Method == "GET" && (r.URL.Path == "/" || r.URL.Path == "/index.html") && strings.Contains(r.Header.Get("Accept"), "text/html")
++}
++
++// If a browser omits the state cookie on the cross-site form POST, give
++// it one same-origin navigation. Never fabricate or restore cookie headers.
++// For a continuation, feed the original bytes through the entire upstream
++// callback validator with the cookies supplied by the browser at this step.
++func (h *QuickTunnelAuthHandler) mobileContinue(w http.ResponseWriter, r *http.Request) bool {
++	if h.stateManager.validateCallbackRequest(r) != nil || r.Body == nil {
++		return false
++	}
++	site, origin := r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Origin")
++	same := site == "same-origin" || (site == "" && origin == "https://"+h.stateManager.hostname)
++	broker := origin == "https://login.trycloudflare.com" || ((origin == "" || origin == "null") && (site == "cross-site" || site == "same-site"))
++	if !same && !broker {
++		return false
++	}
++	body, err := io.ReadAll(io.LimitReader(r.Body, quickTunnelAuthCallbackMaxBodyBytes+1))
++	r.Body.Close()
++	if err != nil || len(body) > quickTunnelAuthCallbackMaxBodyBytes || r.ContentLength > quickTunnelAuthCallbackMaxBodyBytes {
++		http.Error(w, "Bad Request", http.StatusBadRequest)
++		return true
++	}
++	if same && bytes.HasPrefix(body, []byte("continue=")) {
++		original := h.bridge.take(string(body[len("continue="):]))
++		if original == nil {
++			http.Error(w, "登录确认已过期，请重新从首页登录。", http.StatusBadRequest)
++			return true
++		}
++		body = original
++	}
++	r.Body = io.NopCloser(bytes.NewReader(body))
++	r.ContentLength = int64(len(body))
++	if same {
++		return false
++	}
++	copyReq := r.Clone(r.Context())
++	copyReq.Body = io.NopCloser(bytes.NewReader(body))
++	state, _, err := parseQuickTunnelAuthCallbackForm(copyReq)
++	if err != nil || !isCanonicalQuickTunnelAuthState(state) || len(r.CookiesNamed(quickTunnelAuthStateCookieName(state))) != 0 {
++		return false
++	}
++	key := h.bridge.put(body)
++	if key == "" {
++		http.Error(w, "稍后再试", http.StatusTooManyRequests)
++		return true
++	}
++	mobilePage(w, "", key)
++	return true
++}
++
++var mobileTemplate = template.Must(template.New("login").Parse(`<!doctype html>
++<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>实时榜 · 登录</title>
++<style>
++*{box-sizing:border-box}body{margin:0;background:#eff3f7;color:#172435;font:16px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;display:grid;min-height:90vh;place-items:center;padding:20px}
++main{width:min(100%,390px);background:white;border:1px solid #dde5ee;border-radius:20px;padding:30px;box-shadow:0 10px 30px #143a6010}
++strong{color:#166765;font-size:14px}h1{font-size:25px;margin:16px 0 4px}p{color:#536176;margin:8px 0 24px}
++button,a{display:block;font:inherit;font-weight:600;color:white;background:#146964;border-radius:11px;text-align:center;text-decoration:none;width:100%;padding:12px;border:0;cursor:pointer}form{margin:0}
++</style>
++<main><strong>后端模型评测 · 实时榜</strong>
++{{if .Key}}<h1>继续登录</h1><p>请在 60 秒内点击下方按钮，在当前页面完成验证。</p>
++<form action="/.cloudflared/qt-auth/callback" method="POST" autocomplete="off"><input type="hidden" name="continue" value="{{.Key}}"><button type="submit">继续登录</button></form>
++{{else}}<h1>登录实时榜单</h1><p>使用已授权的邮箱接收验证码，回到当前标签页输入。</p>
++<a href="{{.Login}}">前往邮箱验证</a>{{end}}</main></html>`))
++
++func mobilePage(w http.ResponseWriter, login, key string) {
++	w.Header().Set("Content-Type", "text/html; charset=utf-8")
++	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
++	w.Header().Set("X-Content-Type-Options", "nosniff")
++	w.Header().Set("X-Frame-Options", "DENY")
++	// cloudflared's HTTP/2 writer serializes response headers only on WriteHeader.
++	w.WriteHeader(http.StatusOK)
++	_ = mobileTemplate.Execute(w, struct{ Login, Key string }{login, key})
++}
+--- /dev/null
++++ b/quicktunnelauth/mobile_test.go
+@@ -0,0 +1,77 @@
++package quicktunnelauth
++
++import (
++	"github.com/cloudflare/cloudflared/connection"
++	"github.com/stretchr/testify/require"
++	"net/http"
++	"net/http/httptest"
++	"regexp"
++	"testing"
++)
++
++func TestMobileStart(t *testing.T) {
++	h := newTestQuickTunnelAuthHandlerHarness(t, []string{"visitor@example.com"})
++	r := httptest.NewRequest("GET", "https://test-tunnel.trycloudflare.com/", nil)
++	r.Header.Set("Accept", "text/html")
++	w := httptest.NewRecorder()
++	d, _, e := h.handler.AuthorizeHTTP(w, r)
++	require.NoError(t, e)
++	require.Equal(t, connection.HTTPRequestAuthorizationHandled, d)
++	require.Equal(t, 200, w.Code)
++	require.Contains(t, w.Body.String(), "https://login.trycloudflare.com/authorize?")
++	require.Len(t, w.Result().Cookies(), 1)
++	require.Equal(t, QuickTunnelAuthCallbackPath, w.Result().Cookies()[0].Path)
++}
++func TestMobileCallback(t *testing.T) {
++	for _, tc := range []struct {
++		name, mail string
++		code       int
++	}{
++		{"valid", "visitor@example.com", 303},
++		{"missing", "visitor@example.com", 400},
++		{"wrong_browser", "visitor@example.com", 400},
++		{"not_allowed", "other@example.com", 403},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newTestQuickTunnelAuthHandlerHarness(t, []string{"visitor@example.com"})
++			r, login := h.newCallbackRequest(t, "/", tc.mail)
++			r.Header.Del("Cookie")
++			r.Header.Set("Sec-Fetch-Site", "cross-site")
++			r.Header.Set("Origin", "null")
++			w := httptest.NewRecorder()
++			d, _, e := h.handler.AuthorizeHTTP(w, r)
++			require.NoError(t, e)
++			require.Equal(t, connection.HTTPRequestAuthorizationHandled, d)
++			require.Equal(t, 200, w.Code)
++			require.Empty(t, w.Result().Cookies())
++			require.NotContains(t, w.Body.String(), login.State)
++			require.NotContains(t, w.Body.String(), "assertion")
++			m := regexp.MustCompile(`value="([a-f0-9]{48})"`).FindStringSubmatch(w.Body.String())
++			require.Len(t, m, 2)
++			var ck *http.Cookie = login.Cookie
++			if tc.name == "missing" {
++				ck = nil
++			}
++			if tc.name == "wrong_browser" {
++				other, err := NewQuickTunnelAuthStateManager(h.stateManager.hostname)
++				require.NoError(t, err)
++				ck = beginTestQuickTunnelLogin(t, other, "/").Cookie
++			}
++			for _, want := range []int{tc.code, 400} {
++				second := newTestQuickTunnelAuthCallbackRequestWithBody(ck, "continue="+m[1])
++				second.Header.Set("Sec-Fetch-Site", "same-origin")
++				resp := httptest.NewRecorder()
++				decision, _, _ := h.handler.AuthorizeHTTP(resp, second)
++				require.Equal(t, connection.HTTPRequestAuthorizationHandled, decision)
++				require.Equal(t, want, resp.Code)
++				issued := false
++				for _, c := range resp.Result().Cookies() {
++					if c.Name == quickTunnelAuthSessionCookieName {
++						issued = true
++					}
++				}
++				require.Equal(t, want == 303, issued)
++			}
++		})
++	}
++}

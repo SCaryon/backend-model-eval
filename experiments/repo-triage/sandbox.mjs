@@ -57,6 +57,23 @@ export function launchAnswer(job,inputs,spawnClient=spawn,suffix=''){
   fs.mkdirSync(cwd)
   execFileSync('/usr/bin/unzip',['-q',input.archive,'-d',cwd],{stdio:'pipe'})
   assert(walk(cwd).every(f=>f.regular),'invalid starter entry')
+  if(job.toolkit){
+   assert.equal(suffix,'')
+   const digest=execFileSync('/usr/bin/shasum',['-a','256',job.toolkit],{encoding:'utf8'}).split(' ')[0]
+   assert.equal(sha(digest+'\n'),job.toolkitSha)
+   // Go module archives contain read-only directories. Only the new session's
+   // private copy needs writable directories for deterministic cleanup.
+   try{
+    execFileSync('/usr/bin/tar',['-xf',job.toolkit,'-C',env.GOPATH],{timeout:480000,stdio:'pipe'})
+   }finally{
+    execFileSync('/usr/bin/find',[env.GOPATH,'-type','d','-exec','/bin/chmod','u+w','{}','+'],{timeout:120000})
+   }
+   env.GOROOT=join(env.GOPATH,'mac')
+   env.GOMODCACHE=join(env.GOPATH,'mods')
+   env.PATH=join(env.GOROOT,'bin')+':'+env.PATH
+   env.GOWORK='auto'
+   env.CGO_ENABLED='0'
+  }
   const task=fs.readFileSync(join(cwd,'TASK.md'),'utf8')+suffix
   const config=request({...job,task,log,env})
   if(job.promptHash)assert.equal(config.promptHash,job.promptHash,'prompt mismatch')

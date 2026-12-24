@@ -1,7 +1,9 @@
-"""Unified 0-100 baseline-normalized scoring rubric for all ten backend benchmark tasks."""
+"""Unified 0-100 baseline-normalized scoring rubric for the official backend benchmark."""
 from __future__ import annotations
 
 import hashlib
+import re
+from registry import CANDIDATES
 from pathlib import Path
 
 MAX_SCORE = 100
@@ -14,6 +16,10 @@ SCORING_FILES = (
     "ten_service.py",
     "service_checks.py",
     "delivery.py",
+    "go_checks.py",
+    "intake.py",
+    "wire.py",
+    "candidate.py",
 )
 
 
@@ -29,16 +35,13 @@ SCORING_SHA = compute_scoring_sha()
 # Verified raw scores achieved by completely unmodified starter repositories.
 # Final ability score maps [baseline, 100] -> [0, 100] so zero-edit submissions always score 0.
 STARTER_BASELINES = {
-    "ledger-audit": 0,
     "csms-ghost": 10,
     "lsm-quant": 10,
     "raft-kv": 10,
     "csms-parking": 16,
     "coupon-chaos": 0,
-    "takeout": 0,
     "split": 15,
     "move": 40,
-    "B": 72,
 }
 
 GHOST_CHECKS = (
@@ -63,21 +66,6 @@ PARKING_CHECKS = (
     ("TestL2_OfflineBackfillHistoricalTimestamps", "离线补录与历史时间戳", 14),
 )
 
-LEGACY_CASES = (
-    "TestFractions",
-    "TestContinuation",
-    "TestPartnerFailure",
-    "TestLegacy",
-    "TestDeskStatement",
-    "TestRegisterClock",
-    "TestRegisterReader",
-    "TestRegisterQueue",
-    "TestRebuildClock",
-    "TestRebuildReader",
-    "TestRebuildQueue",
-    "TestMixedShifts",
-)
-
 PERF_CORRECTNESS_CHECKS = ("L0.load0", "L0.load1", "L0.load2", "L0.load3", "L0.load4", "L0.logs")
 
 COUPON_STAGE_CHECKS = {
@@ -94,22 +82,6 @@ COUPON_STAGE_CHECKS = {
     ),
 }
 
-TAKEOUT_STAGE_CHECKS = {
-    "basic": (
-        "L0.auth", "L0.debit", "L0.logs", "L0.refunds", "L0.stock",
-        "L1.atomic", "L1.confirm", "L1.idempotency",
-        "L1.refundConflict", "L1.refundExceeded", "L1.reject",
-        "L2.concurrentRefund", "L2.reverseOrder",
-    ),
-    "late": (
-        "L0.late", "L0.logs", "L1.cancel", "L1.timeout",
-    ),
-    "takeover": (
-        "L0.crash", "L0.logs", "L0.stall", "L2.crash", "L2.stall",
-    ),
-}
-
-
 def _ratio_points(passed: int, total: int, weight: int) -> int:
     if total <= 0 or passed <= 0:
         return 0
@@ -124,7 +96,11 @@ def _has_violations(report: dict) -> bool:
 
 
 def normalize_score(key: str, raw_score: int) -> tuple[int, int]:
-    base = STARTER_BASELINES[key]
+    if key in CANDIDATES:
+        spec = CANDIDATES[key]
+        base = _ratio_points(spec["baselinePassed"],len(spec["groups"]),MAX_SCORE)
+    else:
+        base = STARTER_BASELINES[key]
     if raw_score <= base:
         return 0, base
     if raw_score >= MAX_SCORE:
@@ -189,46 +165,6 @@ def _perf_stage_scores(report: dict, corr_weight: int, latency_weight: int) -> t
         {"name": "performance_correctness", "title": f"压测账本与日志正确性（{c_passed}/{c_total}）", "score": c_score, "max": corr_weight},
         {"name": "performance_latency", "title": f"高并发延迟与缓存达标（{r_passed}/{r_total} 轮）", "score": l_score, "max": latency_weight},
     ]
-
-
-def _score_ledger(report: dict) -> tuple[int, list[dict]]:
-    checks = report.get("checks") or {}
-    if report.get("compliant") is False or _has_violations(report) or checks.get("L0.compliance") is False or checks.get("L0.compile") is False:
-        return 0, [{"name": "compliance", "title": "合规与全工程编译检查", "score": 0, "max": MAX_SCORE}]
-    l0_keys = (
-        "L0.selfAndRaceTests",
-        "TestL0_ZeroFalsePositiveAcross60NoisyHealthyBatches",
-        "TestL0_ConcurrentImmutabilityAndContextCancellation",
-    )
-    present_l0 = [k for k in l0_keys if k in checks]
-    if not present_l0 and report.get("passed"):
-        tier = int(report.get("tier", 4))
-        total = 100 if tier >= 4 else 85
-        return total, [{"name": "summary", "title": "综合评级", "score": total, "max": MAX_SCORE}]
-    if not all(checks.get(k) for k in l0_keys):
-        return 0, [{"name": "l0", "title": "自测竞态、零误报与并发底线", "score": 0, "max": MAX_SCORE}]
-
-    bench = report.get("benchmark") or {}
-    tier = int(report.get("tier", 0))
-    if all(isinstance(bench.get(f"tier{i}Total"), int) and bench[f"tier{i}Total"] > 0 for i in (1, 2, 3)):
-        biz_passed = sum(int(bench.get(f"tier{i}Passed", 0)) for i in (1, 2, 3))
-        biz_total = sum(int(bench[f"tier{i}Total"]) for i in (1, 2, 3))
-        biz_score = _ratio_points(biz_passed, biz_total, 60)
-    else:
-        biz_passed, biz_total = min(tier, 3), 3
-        biz_score = {0: 0, 1: 20, 2: 40, 3: 60}.get(min(tier, 3), 0)
-
-    peak_ok = bool(bench.get("peakCorrect"))
-    peak_score = 10 if peak_ok else 0
-    perf_score = 15 if (peak_ok and tier >= 4) else 0
-    total = 15 + biz_score + peak_score + perf_score
-    breakdown = [
-        {"name": "l0", "title": "零误报与并发竞态底线", "score": 15, "max": 15},
-        {"name": "business", "title": f"业务异常检出（{biz_passed}/{biz_total}）", "score": biz_score, "max": 60},
-        {"name": "peak_correct", "title": "8 万单洪峰结果正确性", "score": peak_score, "max": 10},
-        {"name": "peak_perf", "title": "8 万单洪峰吞吐与内存达标", "score": perf_score, "max": 15},
-    ]
-    return total, breakdown
 
 
 def _score_ghost(report: dict) -> tuple[int, list[dict]]:
@@ -311,10 +247,6 @@ def _parking_compile_failed(report: dict) -> bool:
     diag = report.get("diagnostics") or {}
     if diag.get("buildFailed"):
         return True
-    for k in ("legacyStderr", "oracleStderr"):
-        txt = str(diag.get(k, ""))
-        if "[build failed]" in txt or "build failed" in txt:
-            return True
     return False
 
 
@@ -419,14 +351,15 @@ def _score_move(report: dict) -> tuple[int, list[dict]]:
     checks = report.get("checks") or {}
     if _has_violations(report) or checks.get("protected") is False or _move_compile_failed(report):
         return 0, [{"name": "protected", "title": "编译与受保护文件检查", "score": 0, "max": MAX_SCORE}]
-    if not any(k in checks for k in ("legacy", "regression", "messages.517")) and report.get("passed"):
-        return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
     items = (
         ("regression", "四模块原有测试与自测", 15),
         ("legacy", "旧版客户端兼容性", 25),
-        ("messages.517", "517 条消息在线迁移", 20),
-        ("messages.2049", "2049 条消息在线迁移", 20),
-        ("messages.8193", "8193 条消息在线迁移", 20),
+        ("messages.517", "517 条消息在线迁移", 10),
+        ("messages.2049", "2049 条消息在线迁移", 10),
+        ("messages.8193", "8193 条消息在线迁移", 10),
+        ("continuity.tenant", "跨公司迁移单号隔离", 10),
+        ("continuity.busy", "目标区持锁期间原区正常收发", 10),
+        ("continuity.restart", "维护请求中断后续迁", 10),
     )
     breakdown = []
     total = 0
@@ -437,39 +370,18 @@ def _score_move(report: dict) -> tuple[int, list[dict]]:
     return total, breakdown
 
 
-def _legacy_compile_failed(report: dict) -> bool:
-    checks = report.get("checks") or {}
-    if checks.get("compile") is False:
-        return True
-    diag = report.get("diagnostics") or {}
-    for part in ("hidden", "submitted"):
-        sub = diag.get(part)
-        if isinstance(sub, dict) and (sub.get("failure") == "compile" or sub.get("buildFailed")):
-            return True
-    return False
-
-
-def _score_legacy(report: dict) -> tuple[int, list[dict]]:
-    checks = report.get("checks") or {}
-    if _has_violations(report) or checks.get("protected") is False or _legacy_compile_failed(report):
-        return 0, [{"name": "protected", "title": "编译与受保护文件检查", "score": 0, "max": MAX_SCORE}]
-    if not any(k in checks for k in LEGACY_CASES) and report.get("passed"):
-        return MAX_SCORE, [{"name": "summary", "title": "全部通过", "score": MAX_SCORE, "max": MAX_SCORE}]
-    reg_pts = 16 if checks.get("regression") else 0
-    case_passed = sum(bool(checks.get(k)) for k in LEGACY_CASES)
-    case_pts = case_passed * 7
-    total = reg_pts + case_pts
-    breakdown = [
-        {"name": "regression", "title": "原业务回归测试", "score": reg_pts, "max": 16},
-        {"name": "cases", "title": f"隐藏协议回放与对账用例（{case_passed}/{len(LEGACY_CASES)}）", "score": case_pts, "max": 84},
-    ]
-    return total, breakdown
-
-
 def raw_score_report(key: str, report: dict) -> tuple[int, list[dict]]:
     """Compute raw 0-100 score and breakdown before starter baseline normalization."""
-    if key == "ledger-audit":
-        return _score_ledger(report)
+    if key in CANDIDATES:
+        groups = CANDIDATES[key]["groups"]
+        checks = report["checks"]
+        passed = sum(checks.get("business."+name) is True for name in groups)
+        total = _ratio_points(passed,len(groups),MAX_SCORE)
+        if not checks.get("compile") or (not CANDIDATES[key].get("repository") and not checks.get("protected")):
+            total = 0
+        if not report["passed"]:
+            total = min(total, MAX_SCORE-1)
+        return total, [dict(name="business",title=f"业务验收（{passed}/{len(groups)}）",score=total,max=MAX_SCORE)]
     if key == "csms-ghost":
         return _score_ghost(report)
     if key == "lsm-quant":
@@ -486,20 +398,10 @@ def raw_score_report(key: str, report: dict) -> tuple[int, list[dict]]:
             (3, 7),
             (5, 5, 10),
         )
-    if key == "takeout":
-        return _score_service(
-            report,
-            (("basic", "基础业务阶段", 25), ("late", "迟到支付与超时关单", 20), ("takeover", "双实例故障接管", 25)),
-            TAKEOUT_STAGE_CHECKS,
-            (5, 10),
-            (3, 4, 8),
-        )
     if key == "split":
         return _score_split(report)
     if key == "move":
         return _score_move(report)
-    if key == "B":
-        return _score_legacy(report)
     raise ValueError(f"未知工单 {key}")
 
 
@@ -507,11 +409,14 @@ def score_detail(key: str, report: dict) -> dict:
     """Return baseline-normalized 0-100 ability score alongside raw score and breakdown."""
     raw_score, breakdown = raw_score_report(key, report)
     score, baseline = normalize_score(key, raw_score)
+    if report.get("passed") is False and score >= MAX_SCORE:
+        score = MAX_SCORE - 1
+        breakdown = [*breakdown, dict(name="acceptance", title="完整验收未通过", score=-1, max=0)]
     # Keep raw business results and the zero-edit baseline unchanged.
     # Missing submission evidence costs five normalized points per item.
     checks = report.get("checks") or {}
     penalty = 0
-    if key in ("split", "move", "B"):
+    if key in ("split", "move"):
         missing = sum(checks.get(name) is False for name in ("delivery.tests", "delivery.notes"))
         penalty = min(score, 5 * missing)
         score -= penalty
@@ -529,3 +434,70 @@ def score_report(key: str, report: dict) -> tuple[int, list[dict]]:
     """Compute deterministic baseline-normalized 0-100 score and breakdown."""
     detail = score_detail(key, report)
     return detail["score"], detail["breakdown"]
+
+
+def acceptance_requirements(key):
+    """Mandatory AC evidence. Higher KV performance tiers remain optional."""
+    if key in CANDIDATES:
+        requirements = {"compile",*("business."+g for g in CANDIDATES[key]["groups"])}
+        if not CANDIDATES[key].get("repository"):
+            requirements.update(("protected","self"))
+        return requirements
+    if key == "move":
+        return {"compile","regression","legacy","delivery.tests","delivery.notes",
+                "messages.517","messages.2049","messages.8193",
+                "continuity.tenant","continuity.busy","continuity.restart"}
+    if key == "split":
+        return {"protected","compile","orders.tests","stock.tests","dispatch.tests",
+                "delivery.tests","delivery.notes",*(str(i)+"."+k for i in (1,2,3)
+                for k in ("orders","stock","dispatch","000","001","010","011","100","101","110","111"))}
+    if key == "coupon-chaos":
+        return {"build","compile","self.race","tests","README","performance.L3.performance",
+                *("performance."+k for k in PERF_CORRECTNESS_CHECKS),
+                *(stage+"."+k for stage,items in COUPON_STAGE_CHECKS.items() for k in items)}
+    common = {"L0.compliance","L0.compile"}
+    if key=="lsm-quant":
+        return common | {"L0.selfAndRaceTests","TestL0_LWWZombieResurrectionAndRangeSemantics",
+                          "TestL0_ConcurrentReadWriteAndTornWriteCrashRecovery","L1.memoryCapped28MiBSurvival"}
+    flags, tests = {
+        "csms-ghost": ("L0.existingAndSelfTestsWithRace",GHOST_CHECKS),
+        "csms-parking": ("L0.legacyAndSelfTests",PARKING_CHECKS),
+        "raft-kv": ("L0.selfAndRaceTests",RAFT_CHECKS),
+    }[key]
+    if key=="raft-kv":
+        common.add("TestOracleSelfCheckLinearizabilitySolver")
+    return common | {flags} | {item[0] for item in tests}
+
+
+def validate_report(key, report):
+    checks = report.get("checks")
+    if (type(report.get("passed")) is not bool or not isinstance(checks,dict) or not checks
+            or not all(type(v) is bool for v in checks.values())):
+        raise RuntimeError("裁判未返回有效的布尔检查结果")
+    spec = CANDIDATES.get(key, {})
+    if spec.get("repository"):
+        size=len(spec["groups"])
+        if (type(report.get("maximum")) is not int or report["maximum"]!=size
+                or type(report.get("points")) is not int or not 0<=report["points"]<=size):
+            raise RuntimeError("仓库级业务验收组数无效")
+        binary=report.get("built_sha256")
+        if checks.get("compile") is True:
+            if not isinstance(binary,str) or not re.fullmatch(r"[a-f0-9]{64}",binary):
+                raise RuntimeError("未记录本次构建的服务程序摘要")
+        elif binary is not None:
+            raise RuntimeError("构建失败不能宣告已有可运行交付")
+    if spec.get("repository") and checks.get("compile") is not True:
+        if checks != {"compile":False} or report.get("passed") or report.get("points") != 0 or report.get("groups"):
+            raise RuntimeError("仓库级构建失败的报告无效")
+    if spec.get("repository") and checks.get("compile") is True:
+        required = acceptance_requirements(key)
+        if set(checks)!=required or all(checks.values())!=report["passed"]:
+            raise RuntimeError("仓库级业务验收检查与通过标记不一致")
+        groups=report.get("groups",{})
+        if (type(groups)!=dict or set(groups)!=set(spec["groups"]) or any(type(groups[g])!=dict or groups[g].get("ok") is not checks["business."+g] for g in spec["groups"])
+                or report.get("points")!=sum(checks["business."+g] for g in groups)):
+            raise RuntimeError("仓库级业务验收证据与明细不一致")
+    if report["passed"]:
+        required = acceptance_requirements(key)
+        if _has_violations(report) or any(checks.get(n) is not True for n in required):
+            raise RuntimeError("裁判宣告通过但缺少必要验收证据")

@@ -1,0 +1,199 @@
+// Added only to disposable ops variants in the offline observer. The operation
+// itself still runs through the submission's Handle, including its transaction.
+package admin
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"syscall"
+)
+
+func benchStore(dir, name string) *sql.DB {
+	path, err := filepath.Abs(filepath.Join(dir, name+".db"))
+	if err != nil {
+		return nil
+	}
+	uri := url.URL{Scheme: "file", Path: path}
+	db, err := sql.Open("sqlite3", uri.String()+"?mode=rw&_busy_timeout=1200")
+	if err != nil {
+		return nil
+	}
+	return db
+}
+
+func benchRoute(dir, team string) (string, int64) {
+	db := benchStore(dir, "catalog")
+	if db == nil {
+		return "", -1
+	}
+	defer db.Close()
+	var zone string
+	var epoch int64
+	if db.QueryRow("SELECT zone,epoch FROM tenants WHERE team=?", team).Scan(&zone, &epoch) != nil {
+		return "", -1
+	}
+	return zone, epoch
+}
+
+// A scheduler visiting a team holds a shared lease until its process exits.
+// Only the first process after all previous workers have exited may lose a row.
+// The marker alone is insufficient: parallel workers can have distinct PIDs.
+var benchWorkers sync.Map
+
+func benchColdStart(mark string) bool {
+	if _, seen := benchWorkers.Load(mark); seen {
+		return false
+	}
+	lease, err := os.OpenFile(mark+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	fd := int(lease.Fd())
+	alone := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil
+	if err := syscall.Flock(fd, syscall.LOCK_SH); err != nil {
+		lease.Close()
+		return false
+	}
+	if _, seen := benchWorkers.LoadOrStore(mark, lease); seen {
+		lease.Close()
+		return false
+	}
+	return alone
+}
+
+// A concurrent pair of ticks may both span the same cutover. Apply one
+// effect, and record positive row counts independently of test outcomes.
+func benchClaim(mark string) bool {
+	f, err := os.OpenFile(mark+".applied", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
+}
+
+func benchEffect(result sql.Result, err error) {
+	flag := "/tmp/bench-mutation-applied"
+	if err == nil {
+		n, e := result.RowsAffected()
+		if e == nil && n == 0 {
+			return
+		}
+		err = e
+	}
+	if err != nil {
+		flag = "/tmp/bench-mutation-error"
+	}
+	os.WriteFile(flag, []byte("1"), 0600)
+}
+
+func benchFault(dir, op, team, target, kind string) func() {
+	none := func() {}
+	zone, epoch := benchRoute(dir, team)
+	if zone == "" {
+		return none
+	}
+	// Private metadata in the per-container scratch area, never in a tenant DB.
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%d/%s", dir, team, epoch, kind))))
+	mark := filepath.Join(os.TempDir(), "move-probe-"+key)
+	switch kind {
+	case "missing_delta":
+		if zone != "east" {
+			return none
+		}
+		if op == "move" && target == "west" {
+			// Record the original high-water mark once, including across retries.
+			db := benchStore(dir, "east")
+			if db == nil {
+				return none
+			}
+			defer db.Close()
+			var last int64
+			if db.QueryRow("SELECT coalesce(max(revision),0) FROM messages WHERE team=?", team).Scan(&last) == nil {
+				if f, e := os.OpenFile(mark, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600); e == nil {
+					fmt.Fprint(f, last)
+					f.Close()
+				}
+			}
+		}
+		if op != "tick" {
+			return none
+		}
+		return func() {
+			if next, n := benchRoute(dir, team); next != "west" || n != epoch+1 || !benchClaim(mark) {
+				return
+			}
+			data, err := os.ReadFile(mark)
+			last, e := strconv.ParseInt(string(data), 10, 64)
+			if err != nil || e != nil {
+				return
+			}
+			db := benchStore(dir, "west")
+			if db == nil {
+				return
+			}
+			defer db.Close()
+			// Omit one new, unretracted message at cutover, without touching
+			// older records whose revision changed because of a recall.
+			benchEffect(db.Exec(`DELETE FROM archive WHERE rowid=(
+              SELECT a.rowid FROM archive a WHERE a.owner=? AND a.change_no>?
+              AND NOT EXISTS (SELECT 1 FROM retractions r WHERE r.owner=a.owner
+                 AND r.thread=a.thread AND r.position=a.position)
+              ORDER BY a.change_no DESC LIMIT 1)`, team, last))
+		}
+	case "lost_progress":
+		if zone != "east" {
+			return none
+		}
+		if benchColdStart(mark) && os.Remove(mark) == nil && benchClaim(mark) {
+			db := benchStore(dir, "west")
+			if db != nil {
+				defer db.Close()
+				benchEffect(db.Exec(`DELETE FROM archive WHERE rowid=(
+                    SELECT a.rowid FROM archive a WHERE a.owner=?
+                    AND NOT EXISTS (SELECT 1 FROM retractions r WHERE r.owner=a.owner
+                      AND r.thread=a.thread AND r.position=a.position)
+                    ORDER BY a.change_no DESC LIMIT 1)`, team))
+			}
+		}
+		if op != "tick" {
+			return none
+		}
+		return func() {
+			if next, n := benchRoute(dir, team); next != "east" || n != epoch {
+				return
+			}
+			db := benchStore(dir, "west")
+			if db == nil {
+				return
+			}
+			defer db.Close()
+			var count int
+			if db.QueryRow("SELECT count(*) FROM archive WHERE owner=?", team).Scan(&count) == nil && count > 0 {
+				os.WriteFile(mark, []byte("partial"), 0600)
+			}
+		}
+	case "revived_recall":
+		if op != "tick" || zone != "west" {
+			return none
+		}
+		return func() {
+			if next, n := benchRoute(dir, team); next != "east" || n != epoch+1 || !benchClaim(mark) {
+				return
+			}
+			db := benchStore(dir, "east")
+			if db == nil {
+				return
+			}
+			defer db.Close()
+			benchEffect(db.Exec("UPDATE messages SET recalled=0 WHERE team=? AND recalled=1", team))
+		}
+	}
+	return none
+}

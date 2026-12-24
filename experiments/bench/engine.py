@@ -1,4 +1,4 @@
-"""Common runner for the four Go tasks. Their own graders define all scoring."""
+"""Common runner for the core Go tasks. Their own graders define all scoring."""
 import ast
 import hashlib
 import json
@@ -6,12 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from registry import CONTROLS
 import zipfile
+from registry import CONTROLS
+from go_checks import IMAGE
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-IMAGE = "golang:1.24.3-bookworm@sha256:29d97266c1d341b7424e2f5085440b74654ae0b61ecdba206bc12d6264844e21"
 
 
 def task_dir(key):
@@ -115,7 +115,5 @@ def reference(key, work):
         with zipfile.ZipFile(HERE.parent / "csms-parking/starter.zip") as z:
             for filename in literal("PATCHED_FILES"):
                 (work / filename).write_bytes(z.read(filename))
-    elif key == "ledger-audit":
-        (work / "internal/audit/auditor.go").write_text(literal("REF_AUDITOR_GO"))
     else:
         (work / "internal/engine/engine.go").write_text(literal("TRUE_LSM_REF_GO"))

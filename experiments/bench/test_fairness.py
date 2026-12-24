@@ -18,8 +18,9 @@ import ledger_review
 import service_checks
 from scoring import score_detail
 from ten import frozen
+from registry import POLICIES
 
-SERVICES = ("takeout-v2", "coupon-chaos")
+SERVICES = tuple(key for key, policy in POLICIES.items() if policy.adapter == "ten_service.py")
 
 
 def load(folder, name):
@@ -46,6 +47,7 @@ class FairnessTests(unittest.TestCase):
                     path.parent.mkdir(exist_ok=True,parents=True)
                     path.write_bytes(body)
                 with patch.object(build.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+                    run.return_value.returncode=0
                     run.return_value.stdout=b"\x7fELF"
                     build.build(source)
                     data = run.call_args.kwargs["input"]
@@ -114,18 +116,14 @@ func TestFresh(t *testing.T) { if 3 < 2 { t.Fatal() } }
             cases["example.org/m/TestFresh"]="pass"
             self.assertEqual(delivery.new_passed_tests(src,original,cases),["example.org/m/TestFresh"])
 
-    def test_legacy_file_policy_and_text_notes(self):
-        allowed={"internal/a.go":b"package a","cmd/x/new_test.go":b"package x",
-                 "internal/testdata/rows.json":b"[]","DIAGNOSIS.md":b"diagnosis"}
-        bad={"internal/demo.py":b"pass","internal/testdata/sample.py":b"pass",
-             "cmd/new.go":b"package main","internal/testdata/log.txt":b"\x00","out.bin":b"\xff"}
-        self.assertEqual(delivery.forbidden_legacy_additions({**allowed,**bad},{}),sorted(bad))
+    def test_text_notes(self):
         self.assertFalse(delivery.text_body(b"\xef\xbb\xbf   \n"))
         self.assertFalse(delivery.text_body(b"\x00"))
         self.assertTrue(delivery.text_body("复验方法".encode()))
 
     def test_delivery_deduction_after_normalization_and_floor(self):
         checks={"regression":True,"legacy":True,**{"messages."+n:True for n in ("517","2049","8193")}}
+        checks.update({"continuity."+name: True for name in ("tenant","busy","restart")})
         for notes,tests,want in [(False,False,90),(True,False,95),(False,True,95),(True,True,100)]:
             flags={"delivery.notes":notes,"delivery.tests":tests}
             result=score_detail("move",{"checks":dict(checks,**flags)})
@@ -133,12 +131,12 @@ func TestFresh(t *testing.T) { if 3 < 2 { t.Fatal() } }
             self.assertEqual(result["score"],want)
             self.assertEqual(result["deliveryPenalty"],100-want)
             self.assertEqual(score_detail("move",{"checks":flags})["score"],0)
-        for key in ("B","move","split"):
+        for key in ("move","split"):
             with zipfile.ZipFile(HERE.parents[1]/frozen(key)["archive"]) as z:
                 self.assertIn("各扣 5 分",z.read("README.md").decode())
 
     def test_no_log_or_document_only_service_points(self):
-        for key in ("takeout", "coupon-chaos"):
+        for key in SERVICES:
             for boot in (False, True):
                 checks = {"README": True, "tests": True, "self.race": True,
                           "basic.L1.boot": boot, "basic.L0.logs": True, "basic.L0.auth": False,
@@ -223,7 +221,9 @@ func TestFresh(t *testing.T) { if 3 < 2 { t.Fatal() } }
                         self.assertTrue(any(v.startswith(kind + ":") for v in violations), violations)
 
     def test_test_only_read_only_os_and_shadowed_names(self):
-        for key in ("ledger-audit", "raft-kv"):
+        for key, policy in POLICIES.items():
+            if policy.review != "ledger_review":
+                continue
             g = load(key, "grade")
             g.AST_AUDITOR_GO = ledger_review.test_auditor(g.AST_AUDITOR_GO, True)
             with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:

@@ -56,11 +56,11 @@ class MeterTests(unittest.TestCase):
     def test_explicit_efforts_match_provider_and_board_without_aliasing(self):
         choices={"deepseek-v4.1-flash-1214":"high","kimi-k3.1-pro":"medium",
                  "MiniMax/MiniMax-M4":"medium"}
-        args=["plan","--suite","ten","--jobs","9","--board"]
+        args=["plan","--suite","all","--jobs","9","--board"]
         for model,effort in choices.items():
             args.extend(["--model","opencode:bailian/"+model+"@"+effort])
         plan=cli.make_plan(cli.parse(args))
-        self.assertEqual((plan["calls"],plan["jobs"]),(30,9))
+        self.assertEqual((plan["calls"],plan["jobs"]),(21,9))
         for label,spec in plan["opencode"].items():
             model=spec["requested"]
             self.assertEqual(label,"opencode:bailian/"+model)
@@ -78,13 +78,14 @@ class MeterTests(unittest.TestCase):
             cli.parse(args+["--model","opencode:bailian/kimi-k3.1-pro"])
 
     def test_nine_workers_preserve_tasks_and_budget(self):
-        args = ["plan", "--suite", "ten", "--model", LABEL, "--board",
+        args = ["plan", "--suite", "all", "--model", LABEL, "--board",
                 "--budget-cny", "3", "--max-requests", "8"]
         serial = cli.make_plan(cli.parse(args))
         parallel = cli.make_plan(cli.parse(args + ["--jobs", "9"]))
         self.assertEqual(serial["jobs"], 1)
-        self.assertEqual(parallel["jobs"], 9)
-        self.assertEqual(dict(serial, jobs=9), parallel)
+        self.assertEqual(parallel["jobs"], 7)
+        self.assertEqual(dict(serial, jobs=7), parallel)
+        self.assertEqual((parallel["openCodeMaxRequests"], parallel["openCodeBudgetCny"]), (56, 21))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.parse(args + ["--jobs", "10"])
 
@@ -148,7 +149,7 @@ class MeterTests(unittest.TestCase):
     def test_agent_plan_only_uses_the_opencode_subscription(self):
         model="doubao-seed-2.1-pro"
         label="opencode:ark-agent/"+model
-        args=["run","--model",label,"--task","ledger-audit","--board"]
+        args=["run","--model",label,"--task","lsm-quant","--board"]
         p=cli.make_plan(cli.parse(args))["opencode"][label]
         self.assertEqual((p["channel"],p["variant"],p["prices"]),("ark-agent","high",[]))
         with patch.dict(os.environ,{"ARK_API_KEY":"should-not-be-used","ARK_AGENT_PLAN_API_KEY":SECRET}):
@@ -194,17 +195,17 @@ class MeterTests(unittest.TestCase):
 
     def test_existing_board_review_only_covers_specific_test_imports(self):
         from ledger_review import eligible
-        reflect = "banned_import:internal/audit/auditor_test.go:reflect"
+        reflect = "banned_import:internal/engine/engine_test.go:reflect"
         self.assertEqual(eligible({"violations":[reflect]}),["reflect"])
         for issue in (reflect.replace("_test.go",".go"),reflect.replace("reflect","unsafe"),
-                      "banned_directive:internal/audit/test.go"):
+                      "banned_directive:internal/engine/test.go"):
             self.assertEqual(eligible({"violations":[reflect,issue]}),[])
 
     def test_plan_and_prompt(self):
         import zipfile
         with patch.object(m,"api",side_effect=AssertionError):
-            plan=cli.make_plan(cli.parse(["plan","--suite","ten","--model",LABEL,"--board"]))
-        self.assertEqual([plan[k] for k in ("calls","openCodeMaxRequests","openCodeBudgetCny","jobs")],[10,None,None,1])
+            plan=cli.make_plan(cli.parse(["plan","--suite","all","--model",LABEL,"--board"]))
+        self.assertEqual([plan[k] for k in ("calls","openCodeMaxRequests","openCodeBudgetCny","jobs")],[7,None,None,1])
         for key in ten.ALL:
             task=ten.frozen(key)
             with tempfile.TemporaryDirectory() as d, zipfile.ZipFile(oc.ROOT/task["archive"]) as z:
@@ -213,8 +214,8 @@ class MeterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("BENCH_TEST_DOCKER")=="1","offline Docker integration")
     def test_real_cli_with_fixture_and_docker_grade(self):
-        tools=[("glob",dict(pattern="**/*.go")),("grep",dict(pattern="Auditor")),("read",dict(filePath="/work/TASK.md")),
-               ("write",dict(filePath="/work/internal/audit/one.go",content="package audit\n")),
+        tools=[("glob",dict(pattern="**/*.go")),("grep",dict(pattern="Engine")),("read",dict(filePath="/work/TASK.md")),
+               ("write",dict(filePath="/work/internal/engine/one.go",content="package engine\n")),
                ("bash",dict(command="go test ./...",description="test"))]
         bodies=[]
         def fake(channel,body):
@@ -224,7 +225,7 @@ class MeterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(m,"api",side_effect=fake), \
                 patch.object(oc,"verify_models"), patch.object(ten,"BOARD",Path(tmp)/"board"):
             dest=Path(tmp)/"local"
-            args=["run","--task","ledger-audit","--model",LABEL,"--out",str(dest)]
+            args=["run","--task","lsm-quant","--model",LABEL,"--out",str(dest)]
             args.append("--board")
             self.assertEqual(cli.main(args),1)
             a=read(dest/"job-01/attempt.json")
@@ -234,7 +235,7 @@ class MeterTests(unittest.TestCase):
             self.assertEqual(a["usage"]["output_tokens"],84)
             self.assertEqual(len(bodies),6)
             self.assertTrue(all("max_steps" not in b and "max_tokens" not in b and "max_completion_tokens" not in b for b in bodies))
-            self.assertIn("/work/internal/audit/auditor.go", bodies[1]["messages"][-1]["content"])
+            self.assertIn("/work/internal/engine/engine.go", bodies[1]["messages"][-1]["content"])
             self.assertIn("matches", bodies[2]["messages"][-1]["content"])
             self.assertTrue(all(b["reasoning_effort"]=="xhigh" for b in bodies))
             self.assertTrue(any(msg.get("reasoning_content")==SECRET for msg in bodies[-1]["messages"]))

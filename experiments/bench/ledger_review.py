@@ -1,4 +1,4 @@
-"""Narrow test-import review for the two pure-Go tasks. Never edit a submission."""
+"""Narrow test-import review for Raft KV. Never edit a submission."""
 import importlib.util
 import json
 import re
@@ -8,8 +8,6 @@ from engine import file_tree, fingerprint, read, sha, task_dir, write
 # Pin the complete reviewer, including everything it inherits from the native grader.
 TEST_IMPORTS = ("go/ast", "go/parser", "go/token", "io/fs", "path/filepath", "reflect", "regexp", "regexp/syntax")
 AUDITORS = {
-    ("ledger-audit", False): "d97efca9636193e911693ad7410c4145d9c934574ba1b5698a11efdc597fa7b7",
-    ("ledger-audit", True): "c34b66c11d094528b961358e2d9c64d13455b7c358504f11a269f66251911b4e",
     ("raft-kv", False): "ca9baf73d4d7ea2736dcf77c2dd5e56e8f56a5fcf1d6820070710851649d69ed",
     ("raft-kv", True): "d58d8eb2711eced55fbf34bf1fa93f2bf5a6d6cbeb59f1a354263f917a32f2e0",
 }
@@ -94,7 +92,7 @@ def test_auditor(source, allow_read):
     return source
 
 
-def review(dest, frozen, *, key="ledger-audit"):
+def review(dest, frozen, *, key):
     original = read(dest/"grade.json")
     used = eligible(original.get("audit", {}))
     if not used:
@@ -117,7 +115,7 @@ def review(dest, frozen, *, key="ledger-audit"):
     auditor = test_auditor(grader.AST_AUDITOR_GO, allow_read)
     digest = sha(auditor.encode())
     if digest != AUDITORS[key, allow_read]:
-        raise ValueError("与十题榜的测试文件复核器不一致")
+        raise ValueError("与正式榜的测试文件复核器不一致")
     grader.AST_AUDITOR_GO = auditor
     result = grader.grade(str(src), use_docker=True, race=True)
     verify()
@@ -129,10 +127,9 @@ def review(dest, frozen, *, key="ledger-audit"):
     proof = dict(testOnlyImports=used, originalAudit=original["audit"], allOriginalFiles=True,
                  treeSha256=sha(json.dumps(files, sort_keys=True).encode()), auditorSha256=digest,
                  elapsedMs=elapsed(dest))
-    if key != "ledger-audit":
-        proof["task"] = key
+    proof["task"] = key
     result["reviewEvidence"] = proof
-    write(dest/("review-ledger.json" if key == "ledger-audit" else "review-raft.json"), result)
+    write(dest/"review-raft.json", result)
     return result
 
 
@@ -140,7 +137,7 @@ def publish_review(dest, result):
     """Keep the first decision next to the verified, full original submission."""
     original = read(dest/"grade.json")
     proof = result["reviewEvidence"]
-    key = proof.get("task", "ledger-audit")
+    key = proof["task"]
     used = eligible(original["audit"])
     if (not used or used != proof["testOnlyImports"] or not proof["allOriginalFiles"]
             or original["audit"] != proof["originalAudit"] or not result["compliant"]

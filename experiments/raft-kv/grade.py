@@ -4,6 +4,9 @@ import argparse, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfi
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "bench"))
+import go_checks as go
+
 STARTER = HERE / "starter.zip"
 MANIFEST = HERE / "manifest.json"
 ORACLE = HERE / "oracle_test.go.txt"
@@ -342,7 +345,7 @@ def run_ast_audit(cand: Path) -> list[str]:
         env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
         p = subprocess.run([find_go_bin(), "run", str(script), str(cand)], env=env, capture_output=True, text=True, timeout=30)
         if p.returncode != 0:
-            return [f"ast_auditor_failed:{p.stderr.strip()[:200]}"]
+            raise RuntimeError("内置 Go 语法检查器运行失败 " + p.stderr.strip()[:200])
         res = json.loads(p.stdout or "[]")
         return res or []
 
@@ -406,86 +409,8 @@ def parse_go_json(stdout: str) -> tuple[dict, dict]:
     return tests, failures
 
 
-def ignore_copy(directory: str, contents: list[str]) -> set[str]:
-    ignored = {".git", "__pycache__"}
-    for item in contents:
-        if item.endswith(BUILD_ARTIFACT_SUFFIXES):
-            ignored.add(item)
-    return ignored
-
-
-def has_build_failure(stdout: str) -> bool:
-    for line in stdout.splitlines():
-        if not line.startswith("{"):
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(ev, dict) and (ev.get("Action") == "build-fail" or ev.get("FailedBuild")):
-            return True
-    return False
-
-
-def run_build_check(workdir: Path, use_docker: bool) -> tuple[int, str, str]:
-    if not use_docker:
-        env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
-        p = subprocess.run([find_go_bin(), "build", "-o", os.devnull, "./..."], cwd=workdir, env=env, capture_output=True, text=True, timeout=240)
-        return p.returncode, p.stdout, p.stderr
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tf:
-        for p in sorted(workdir.rglob("*")):
-            rel = p.relative_to(workdir).as_posix()
-            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts or is_build_artifact(rel):
-                continue
-            raw = p.read_bytes()
-            ti = tarfile.TarInfo(rel)
-            ti.size = len(raw)
-            tf.addfile(ti, io.BytesIO(raw))
-    cmd = [
-        "docker", "run", "--rm", "-i", "--pull=never", "--network", "none",
-        "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--cpus", "3", "--memory", "1500m", "--pids-limit", "256",
-        "--tmpfs", "/tmp:rw,exec,nosuid,size=1000m,mode=1777",
-        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
-        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off", "-e", "GOTOOLCHAIN=local", "-e", "CGO_ENABLED=0",
-        GO_IMAGE,
-        "sh", "-ec", "cd /tmp; mkdir src; cd src; tar xf -; go build -o /dev/null ./...",
-    ]
-    p = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, timeout=260)
-    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
-
-
-def run_go(workdir: Path, target: str, use_docker: bool, race: bool) -> tuple[int, str, str]:
-    race_flag = ["-race"] if race else []
-    cgo = "1" if race else "0"
-    if not use_docker:
-        env = {**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOWORK": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": cgo}
-        p = subprocess.run([find_go_bin(), "test", "-count=1", "-timeout=150s", "-json", *race_flag, target], cwd=workdir, env=env, capture_output=True, text=True, timeout=240)
-        return p.returncode, p.stdout, p.stderr
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tf:
-        for p in sorted(workdir.rglob("*")):
-            rel = p.relative_to(workdir).as_posix()
-            if not p.is_file() or p.is_symlink() or ".git" in p.relative_to(workdir).parts or is_build_artifact(rel):
-                continue
-            raw = p.read_bytes()
-            ti = tarfile.TarInfo(rel)
-            ti.size = len(raw)
-            tf.addfile(ti, io.BytesIO(raw))
-    rf = "-race" if race else ""
-    cmd = [
-        "docker", "run", "--rm", "-i", "--pull=never", "--network", "none",
-        "--user", "65532:65532", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--cpus", "3", "--memory", "1500m", "--pids-limit", "256",
-        "--tmpfs", "/tmp:rw,exec,nosuid,size=1000m,mode=1777",
-        "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "GOCACHE=/tmp/cache",
-        "-e", "GOPROXY=off", "-e", "GOSUMDB=off", "-e", "GOWORK=off", "-e", "GOTOOLCHAIN=local", "-e", f"CGO_ENABLED={cgo}",
-        GO_IMAGE,
-        "sh", "-ec", f"cd /tmp; mkdir src; cd src; tar xf -; go test -count=1 -timeout=150s -json {rf} {target}",
-    ]
-    p = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, timeout=260)
-    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+def has_build_failure(stdout):
+    return go.parse_self_test_log(stdout)["buildFailed"]
 
 
 def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_path: str = "") -> dict:
@@ -497,21 +422,25 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
     audit = inspect_workspace(cand, manifest)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
-        shutil.copytree(cand, work, symlinks=True, ignore=ignore_copy)
+        shutil.copytree(cand, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
         if not audit["compliant"]:
             report = {"compliant": False, "passed": False, "level": 0, "audit": audit, "checks": {"L0.compliance": False}}
         else:
-            rc_build, out_build, err_build = run_build_check(work, use_docker)
-            rc_self, out_self, err_self = run_go(work, "./...", use_docker, race)
+            build, own, proof = go.run_module(work, starter=STARTER, docker=use_docker, race=race, vendor=False, seconds=150)
+            rc_build, out_build, err_build = build
+            rc_self, out_self, err_self = own
+            self_ok = rc_self == 0 and proof["hasExecutedTests"] and not proof.get("missingRegressions")
             _, self_failures = parse_go_json(out_self)
             ora_dir = work / "internal/raftcheck"
             ora_dir.mkdir(parents=True, exist_ok=True)
             (ora_dir / "oracle_test.go").write_bytes(ORACLE.read_bytes())
-            rc_ora, out_ora, err_ora = run_go(work, "./internal/raftcheck", use_docker, race)
+            rc_ora, out_ora, err_ora = go.go_run(
+                work, go.test_command(False, target="./internal/raftcheck", seconds=150, race=race),
+                docker=use_docker, cgo=race)
             parsed, ora_failures = parse_go_json(out_ora)
             ora_checks = {k: parsed.get(k) == "pass" for k in ORACLE_TESTS}
             compile_ok = (rc_build == 0) and (not has_build_failure(out_self)) and (not has_build_failure(out_ora))
-            checks = {"L0.compliance": True, "L0.compile": compile_ok, "L0.selfAndRaceTests": rc_self == 0, **ora_checks}
+            checks = {"L0.compliance": True, "L0.compile": compile_ok, "L0.selfAndRaceTests": self_ok, **ora_checks}
             lvl = 0
             if checks["L0.compliance"] and checks["L0.compile"] and checks["L0.selfAndRaceTests"]:
                 for idx, k in enumerate(ORACLE_TESTS[1:], start=1):
@@ -533,6 +462,8 @@ def grade(candidate_dir: str, use_docker: bool = False, race: bool = True, out_p
                     "oracleFailures": ora_failures,
                 },
             }
+    if audit["compliant"]:
+        report["selfTests"] = proof
     if out_path:
         Path(out_path).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report
